@@ -23,13 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now exits 2. The weekly drift issue no longer shows a healthy snapshot as
   drifted.
 - The weekly `upstream-drift.yml` issue step now builds `issue-body.md` with a
-  bounded builder. It removes the repeated `[scorecard]` progress lines, keeps
-  every JSON summary, comparison, A/A verdict and `Exit status` line, and holds
-  the body at or below 60,000 characters; GitHub rejects a comment body above
-  65,536 characters, which is how run `45225090027` failed. When the body is
-  still too long, it cuts the scorecard first and the contract report second,
-  always keeps the drift report, the verdict lines and the triage
-  instructions, and names the workflow run that holds the full report.
+  bounded builder. It removes the repeated `[scorecard]` progress lines and
+  holds the body at or below 60,000 characters; GitHub rejects a comment body
+  above 65,536 characters, which is how run `45225090027` failed. When the body
+  is still too long, it keeps short sections intact, splits the remaining budget
+  across oversized sections, preserves the verdict lines (`Exit status:` and
+  `A/A non-zero differences:`) and triage instructions, and names the workflow
+  run that holds the full report.
 - `MNEMOSYNE_SLEEP_VERIFY` now allows genuine paraphrased LLM consolidation
   summaries while preserving every source's key tokens (entities, numbers,
   versions, identifiers), lowercase content substance, structured labels,

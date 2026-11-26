@@ -121,6 +121,8 @@ jobs:
 
           def clip(text: str, budget: int, run_url: str) -> str:
               """Cut `text` to `budget`, keeping its verdict lines and flagging the cut."""
+              if budget <= 0:
+                  return ""
               if len(text) <= budget:
                   return text
               tail = verdicts(text)
@@ -168,20 +170,38 @@ jobs:
 
           body = render(drift, contract, scorecard)
           if len(body) > LIMIT:
-              # The scorecard is the long section, so it is cut first.
-              scorecard = clip(scorecard, LIMIT - len(render(drift, contract, "")), run_url)
-              body = render(drift, contract, scorecard)
-          if len(body) > LIMIT:
-              # Then the contract report.
-              contract = clip(contract, LIMIT - len(render(drift, "", scorecard)), run_url)
-              body = render(drift, contract, scorecard)
-          if len(body) > LIMIT:
-              # Last, the drift report: the triage instructions point at it.
-              drift = clip(drift, LIMIT - len(render("", contract, scorecard)), run_url)
+              # Keep short sections intact and split the remaining budget across
+              # oversized sections so one huge report never starves a short one.
+              sections = {"drift": drift, "contract": contract, "scorecard": scorecard}
+              avail = max(0, LIMIT - len(render("", "", "")))
+              remaining = avail
+              unsized = list(sections)
+              budgets: dict[str, int] = {}
+              while unsized:
+                  share = remaining // len(unsized)
+                  small = [name for name in unsized if len(sections[name]) <= share]
+                  if not small:
+                      extra = remaining % len(unsized)
+                      for index, name in enumerate(unsized):
+                          budgets[name] = share + (1 if index < extra else 0)
+                      break
+                  for name in small:
+                      budgets[name] = len(sections[name])
+                      remaining -= budgets[name]
+                      unsized.remove(name)
+              for name in sections:
+                  sections[name] = clip(sections[name], budgets[name], run_url)
+              drift = sections["drift"]
+              contract = sections["contract"]
+              scorecard = sections["scorecard"]
               body = render(drift, contract, scorecard)
           if len(body) > LIMIT:
               # The ceiling is absolute; real reports never reach this line.
-              body = body[: LIMIT - len(notice(len(body), run_url))] + notice(len(body), run_url)
+              cut = notice(len(body), run_url)
+              if len(cut) >= LIMIT:
+                  body = "The weekly upstream check found drift; see the workflow run artifacts.\n"
+              else:
+                  body = body[: LIMIT - len(cut)] + cut
 
           Path("issue-body.md").write_text(body, encoding="utf-8")
           print(f"issue body: {len(body)} characters")

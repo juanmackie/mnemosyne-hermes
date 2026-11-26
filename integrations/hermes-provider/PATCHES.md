@@ -434,6 +434,7 @@ scripts/vendor-provider-sync.sh /path/to/site-packages/hermes_memory_provider
 #    - upstream-only change -> re-vendor the file, update VENDORED_FROM.json
 #    - local patch lost    -> re-apply it with the marker, keep the entry below
 #    - new local need       -> add the marker + an entry here
+#    - local addition       -> list it in VENDORED_FROM.json "local_additions"
 
 # 3. Prove it
 python tests/test_vendored_provider.py

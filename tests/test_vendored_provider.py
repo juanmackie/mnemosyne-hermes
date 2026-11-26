@@ -73,8 +73,8 @@ def test_local_additions_are_manifested():
     # removals. The list is the sync script's only source for that distinction,
     # so a stale entry is caught here instead of in a triage decision.
     additions = MANIFEST.get("local_additions")
-    assert isinstance(additions, list) and additions, (
-        "VENDORED_FROM.json must list the provider files that never existed upstream"
+    assert isinstance(additions, list), (
+        "VENDORED_FROM.json must define local_additions as a list (use [] if none)"
     )
     # The sync script greps this list by file name, so a repeated entry passes
     # silently; one path listed twice is a typo, not two files.

@@ -255,13 +255,19 @@ def create_issue_stubs(tmp_path: Path) -> tuple[Path, Path, Path]:
 
 
 def run_issue_step(
-    script: str, tmp_path: Path, *, scorecard: str, issue: str = "58"
+    script: str,
+    tmp_path: Path,
+    *,
+    scorecard: str,
+    contract: str = CONTRACT_REPORT,
+    issue: str = "58",
+    include_run_env: bool = True,
 ) -> tuple[subprocess.CompletedProcess[str], str, str]:
     """Run the issue step over report fixtures; return the body `gh` received."""
     (tmp_path / "drift-report.md").write_text(DRIFT_REPORT, encoding="utf-8")
     (tmp_path / "drift-artifacts").mkdir()
     (tmp_path / "drift-artifacts" / "contract-latest-engine.md").write_text(
-        CONTRACT_REPORT, encoding="utf-8"
+        contract, encoding="utf-8"
     )
     (tmp_path / "scorecard-artifacts").mkdir()
     (tmp_path / "scorecard-artifacts" / "scorecard.md").write_text(scorecard, encoding="utf-8")
@@ -275,9 +281,13 @@ def run_issue_step(
         "GH_TOKEN": "stub-token",
         "TITLE": "Upstream drift: an upstream release needs triage",
         "GITHUB_REPOSITORY": "juanmackie/mnemosyne-hermes",
-        "GITHUB_SERVER_URL": "https://github.com",
-        "GITHUB_RUN_ID": RUN_ID,
     }
+    if include_run_env:
+        env["GITHUB_SERVER_URL"] = "https://github.com"
+        env["GITHUB_RUN_ID"] = RUN_ID
+    else:
+        env.pop("GITHUB_SERVER_URL", None)
+        env.pop("GITHUB_RUN_ID", None)
     result = subprocess.run(
         [str(BASH), "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
         cwd=tmp_path,
@@ -350,5 +360,31 @@ def test_weekly_issue_step_caps_an_oversized_body_and_keeps_the_verdicts(tmp_pat
     assert "ENGINE_CONTRACT_SENTINEL" in body
     assert "Exit status: 1" in body, "the scorecard verdict line must survive"
     assert body.index("Exit status: 1") < body.index(FOOTER_MARKERS[0])
+    for marker in FOOTER_MARKERS:
+        assert marker in body
+
+
+@pytest.mark.skipif(not BASH.exists(), reason="weekly workflow runs on Ubuntu")
+def test_weekly_issue_step_clips_oversized_contract_without_run_url(tmp_path):
+    contract = "\n".join(f"[contract] {'y' * 90}" for _ in range(800)) + "\nExit status: 2\n"
+    assert len(contract) > 70_000, len(contract)
+
+    result, body, calls = run_issue_step(
+        issue_step(WORKFLOW.read_text(encoding="utf-8")),
+        tmp_path,
+        scorecard="A/A non-zero differences: none\nExit status: 0\n",
+        contract=contract,
+        include_run_env=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "issue comment 58" in calls
+    assert len(body) <= BODY_LIMIT
+    assert "see the workflow run artifacts" in body
+    assert RUN_URL not in body
+    assert body.count("[contract]") < 800
+    assert "newest 3.15.9 (drift)" in body
+    assert "Exit status: 2" in body
+    assert "A/A non-zero differences: none" in body
     for marker in FOOTER_MARKERS:
         assert marker in body

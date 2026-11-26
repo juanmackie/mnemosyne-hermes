@@ -94,7 +94,7 @@ PY
 fi
 
 is_local_addition() {
-    printf '%s\n' "$additions" | grep -qxF -- "$1"
+    grep -qxF -- "$1" <<< "$additions"
 }
 
 drift=0
