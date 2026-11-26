@@ -76,6 +76,11 @@ def test_local_additions_are_manifested():
     assert isinstance(additions, list) and additions, (
         "VENDORED_FROM.json must list the provider files that never existed upstream"
     )
+    # The sync script greps this list by file name, so a repeated entry passes
+    # silently; one path listed twice is a typo, not two files.
+    assert len(set(additions)) == len(additions), (
+        f"VENDORED_FROM.json repeats a local addition: {additions}"
+    )
     for rel in additions:
         assert rel in MANIFEST["files"], f"local addition {rel} is not in VENDORED_FROM.json files"
         assert (VENDOR / rel).is_file(), f"local addition {rel} is missing from the snapshot"

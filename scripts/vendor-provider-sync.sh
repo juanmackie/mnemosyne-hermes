@@ -56,7 +56,8 @@ fi
 
 # The local-addition list is owned by the manifest, so the report cannot hold a
 # second copy of it. A manifest this script cannot read is a hard error: a clean
-# report from an unread list would call every local addition a removal.
+# report from an unread list would call every local addition a removal. The key
+# is required: only an explicit empty list means "no local additions".
 if [[ ! -f "$MANIFEST" ]]; then
     printf 'Error: manifest not found: %s\n' "$MANIFEST" >&2
     exit 2
@@ -69,7 +70,11 @@ import sys
 try:
     with open(sys.argv[1], encoding="utf-8") as handle:
         manifest = json.load(handle)
-    entries = manifest.get("local_additions", [])
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest is not a JSON object")
+    if "local_additions" not in manifest:
+        raise ValueError("missing local_additions")
+    entries = manifest["local_additions"]
     if not isinstance(entries, list):
         raise ValueError("local_additions is not a list")
     for entry in entries:

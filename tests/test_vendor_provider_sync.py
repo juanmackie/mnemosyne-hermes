@@ -87,17 +87,48 @@ def test_new_upstream_file_is_still_drift(tmp_path):
     assert ("NEW UPSTREAM", "brand_new.py") in _report(result.stdout)
 
 
-def test_unreadable_manifest_fails_loudly(tmp_path):
-    root = tmp_path / "repo"
+def _stub_repo(root: Path, manifest_text: str) -> Path:
+    """A copy of the script next to a snapshot and the given manifest text."""
     (root / "scripts").mkdir(parents=True)
     vendor = root / "integrations" / "hermes-provider"
     package = vendor / "hermes_memory_provider"
     package.mkdir(parents=True)
-    shutil.copyfile(SCRIPT, root / "scripts" / "vendor-provider-sync.sh")
-    shutil.copyfile(PACKAGE / "audit.py", package / "audit.py")
-    (vendor / "VENDORED_FROM.json").write_text("{not json", encoding="utf-8")
+    script = root / "scripts" / "vendor-provider-sync.sh"
+    shutil.copyfile(SCRIPT, script)
+    for path in PACKAGE.glob("*.py"):
+        shutil.copyfile(path, package / path.name)
+    (vendor / "VENDORED_FROM.json").write_text(manifest_text, encoding="utf-8")
+    return script
 
-    result = _run(root / "scripts" / "vendor-provider-sync.sh", _upstream(tmp_path))
+
+def test_unreadable_manifest_fails_loudly(tmp_path):
+    script = _stub_repo(tmp_path / "repo", "{not json")
+
+    result = _run(script, _upstream(tmp_path))
     assert result.returncode == 2, result.stdout + result.stderr
     assert "local_additions" in result.stderr
     assert result.stdout == ""
+
+
+def test_manifest_without_local_additions_fails_loudly(tmp_path):
+    # A missing key is not "no local additions": reading it as empty would
+    # report every local addition as a removal. Only an explicit [] says that.
+    script = _stub_repo(tmp_path / "repo", json.dumps({"files": {}}))
+
+    result = _run(script, _upstream(tmp_path))
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "local_additions" in result.stderr
+    assert result.stdout == ""
+
+
+def test_empty_local_additions_list_is_accepted(tmp_path):
+    script = _stub_repo(tmp_path / "repo", json.dumps({"files": {}, "local_additions": []}))
+    upstream = _upstream(tmp_path)
+    # Every vendored file is upstream once the local additions are dropped.
+    for name in LOCAL_ADDITIONS:
+        shutil.copyfile(PACKAGE / name, upstream / "hermes_memory_provider" / name)
+
+    result = _run(script, upstream)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "REMOVED UPSTREAM" not in result.stdout
+    assert "LOCAL ADDITION" not in result.stdout

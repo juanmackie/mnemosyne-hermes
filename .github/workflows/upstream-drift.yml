@@ -63,31 +63,129 @@ jobs:
           TITLE: "Upstream drift: an upstream release needs triage"
         run: |
           set -euo pipefail
-          cat > issue-body.md <<EOF
-          The weekly upstream check found something to look at.
+          # Bounded body builder. GitHub rejects a comment above 65,536
+          # characters, and the scorecard's per-life progress lines alone pushed
+          # the weekly report past that (run 45225090027). Trim here, so the
+          # triage text is delivered instead of a GraphQL error.
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
 
-          $(cat drift-report.md)
+          LIMIT = 60_000  # below GitHub's 65,536-character comment limit
+          PROGRESS = re.compile(r"^\s*\[scorecard\]\s")
+          VERDICT = re.compile(r"^\s*(?:Exit status:|A/A non-zero differences:)\s*\S")
 
-          ---
-          Engine contract against the newest mnemosyne-memory
-          (ignoring the pin; see the contract-latest-engine job):
+          INTRO = "The weekly upstream check found something to look at.\n\n"
+          CONTRACT_HEADER = (
+              "\n---\n"
+              "Engine contract against the newest mnemosyne-memory\n"
+              "(ignoring the pin; see the contract-latest-engine job):\n\n"
+          )
+          SCORECARD_HEADER = (
+              "\n---\n"
+              "Memory-quality scorecard (A/A control must be flat; a non-zero A/A\n"
+              "means the instrument, not the product, regressed):\n\n"
+          )
+          FOOTER = (
+              "\n\n---\n"
+              "Run: `python scripts/upstream-drift-check.py`\n\n"
+              "Triage per `integrations/hermes-provider/PATCHES.md`. The sync\n"
+              "procedure is `scripts/vendor-provider-sync.sh`, documented in\n"
+              "`integrations/hermes-provider/README.md`. A re-vendor or pin change\n"
+              "must pass `./test-all.sh --require-engine`.\n"
+          )
 
-          $(cat drift-artifacts/contract-latest-engine.md 2>/dev/null || echo "(contract-latest-engine did not report)")
+          def read(name: str, fallback: str) -> str:
+              try:
+                  return Path(name).read_text(encoding="utf-8", errors="replace")
+              except OSError:
+                  return fallback
 
-          ---
-          Memory-quality scorecard (A/A control must be flat; a non-zero A/A
-          means the instrument, not the product, regressed):
+          def strip_progress(text: str) -> str:
+              """Drop the per-life progress lines; the JSON summaries stay."""
+              return "\n".join(line for line in text.splitlines() if not PROGRESS.match(line))
 
-          $(cat scorecard-artifacts/scorecard.md 2>/dev/null || echo "(scorecard did not report)")
+          def verdicts(text: str) -> str:
+              """The verdict lines a truncation must keep, in report order."""
+              return "".join(
+                  "\n" + line.strip() for line in text.splitlines() if VERDICT.match(line)
+              )
 
-          ---
-          Run: \`python scripts/upstream-drift-check.py\`
+          def notice(dropped: int, run_url: str) -> str:
+              where = f"see {run_url}" if run_url else "see the workflow run artifacts"
+              return (
+                  f"\n\n[... {dropped} characters truncated to keep this body under"
+                  f" GitHub's comment limit; {where} for the full report ...]\n\n"
+              )
 
-          Triage per \`integrations/hermes-provider/PATCHES.md\`. The sync
-          procedure is \`scripts/vendor-provider-sync.sh\`, documented in
-          \`integrations/hermes-provider/README.md\`. A re-vendor or pin change
-          must pass \`./test-all.sh --require-engine\`.
-          EOF
+          def clip(text: str, budget: int, run_url: str) -> str:
+              """Cut `text` to `budget`, keeping its verdict lines and flagging the cut."""
+              if len(text) <= budget:
+                  return text
+              tail = verdicts(text)
+              keep = budget - len(tail) - 200  # room for the notice itself
+              while keep > 0:
+                  head = text[:keep]
+                  boundary = head.rfind("\n")
+                  if boundary > len(head) // 2:
+                      head = head[:boundary]
+                  cut = notice(len(text) - len(head), run_url)
+                  if len(head) + len(cut) + len(tail) <= budget:
+                      return head + cut + tail
+                  keep -= len(head) + len(cut) + len(tail) - budget
+              return notice(len(text), run_url) + tail
+
+          def render(drift: str, contract: str, scorecard: str) -> str:
+              return (
+                  INTRO
+                  + drift
+                  + "\n"
+                  + CONTRACT_HEADER
+                  + contract
+                  + "\n"
+                  + SCORECARD_HEADER
+                  + scorecard
+                  + FOOTER
+              )
+
+          server = os.environ.get("GITHUB_SERVER_URL")
+          repository = os.environ.get("GITHUB_REPOSITORY")
+          run_id = os.environ.get("GITHUB_RUN_ID")
+          run_url = (
+              f"{server}/{repository}/actions/runs/{run_id}"
+              if server and repository and run_id
+              else ""
+          )
+
+          drift = read("drift-report.md", "(drift report did not run)").rstrip("\n")
+          contract = read(
+              "drift-artifacts/contract-latest-engine.md", "(contract-latest-engine did not report)"
+          ).rstrip("\n")
+          scorecard = strip_progress(
+              read("scorecard-artifacts/scorecard.md", "(scorecard did not report)")
+          ).rstrip("\n")
+
+          body = render(drift, contract, scorecard)
+          if len(body) > LIMIT:
+              # The scorecard is the long section, so it is cut first.
+              scorecard = clip(scorecard, LIMIT - len(render(drift, contract, "")), run_url)
+              body = render(drift, contract, scorecard)
+          if len(body) > LIMIT:
+              # Then the contract report.
+              contract = clip(contract, LIMIT - len(render(drift, "", scorecard)), run_url)
+              body = render(drift, contract, scorecard)
+          if len(body) > LIMIT:
+              # Last, the drift report: the triage instructions point at it.
+              drift = clip(drift, LIMIT - len(render("", contract, scorecard)), run_url)
+              body = render(drift, contract, scorecard)
+          if len(body) > LIMIT:
+              # The ceiling is absolute; real reports never reach this line.
+              body = body[: LIMIT - len(notice(len(body), run_url))] + notice(len(body), run_url)
+
+          Path("issue-body.md").write_text(body, encoding="utf-8")
+          print(f"issue body: {len(body)} characters")
+          PY
 
           existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
             --search "in:title \"$TITLE\"" \

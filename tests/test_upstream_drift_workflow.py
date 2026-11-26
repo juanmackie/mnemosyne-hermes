@@ -1,4 +1,4 @@
-"""Exercise the weekly latest-engine workflow step with local command stubs."""
+"""Exercise the weekly latest-engine and issue steps with local command stubs."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 
@@ -14,6 +15,16 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "upstream-drift.yml"
 LATEST_ENGINE = "3.15.9"
+# The cap the issue step enforces, below GitHub's 65,536-character limit.
+BODY_LIMIT = 60_000
+RUN_ID = "45225090027"
+RUN_URL = f"https://github.com/juanmackie/mnemosyne-hermes/actions/runs/{RUN_ID}"
+DRIFT_REPORT = "mnemosyne-memory pinned 3.15.1; newest 3.15.9 (drift)\n"
+CONTRACT_REPORT = "ENGINE_CONTRACT_SENTINEL\nExit status: 2\n"
+FOOTER_MARKERS = (
+    "Triage per `integrations/hermes-provider/PATCHES.md`",
+    "must pass `./test-all.sh --require-engine`",
+)
 BASH = (
     Path(r"C:\Program Files\Git\bin\bash.exe")
     if os.name == "nt" and Path(r"C:\Program Files\Git\bin\bash.exe").exists()
@@ -21,17 +32,46 @@ BASH = (
 )
 
 
-def contract_step(workflow_text: str) -> str:
+def run_block(workflow_text: str, anchor: str) -> str:
+    """The `run: |` script of the step whose stripped line equals `anchor`."""
     lines = workflow_text.splitlines()
-    step = next(index for index, line in enumerate(lines) if line.strip() == "id: contract")
+    # `- name:` and `name:` are the same anchor; the step dash is not part of it.
+    step = next(
+        index
+        for index, line in enumerate(lines)
+        if line.strip().removeprefix("- ").strip() == anchor
+    )
     run = next(index for index in range(step, len(lines)) if lines[index].strip() == "run: |")
     body = []
     for line in lines[run + 1 :]:
         if line.strip() and not line.startswith("          "):
             break
         body.append(line[10:] if line.startswith("          ") else "")
-    script = textwrap.dedent("\n".join(body))
+    return textwrap.dedent("\n".join(body))
+
+
+def contract_step(workflow_text: str) -> str:
+    script = run_block(workflow_text, "id: contract")
     return re.sub(r"\$\{\{\s*steps\.latest\.outputs\.version\s*\}\}", LATEST_ENGINE, script)
+
+
+def issue_step(workflow_text: str) -> str:
+    return run_block(workflow_text, "name: Open or update an issue")
+
+
+def bash_path(path: Path) -> str:
+    """A path bash can use; Git Bash on Windows does not share the native one."""
+    if os.name != "nt":
+        return str(path)
+    cygpath = BASH.parent.parent / "usr" / "bin" / "cygpath.exe"
+    return subprocess.check_output([str(cygpath), "-u", str(path)], text=True).strip()
+
+
+def command_path(bin_dir: Path) -> str:
+    """PATH with the stubs first, in the form bash uses on this host."""
+    if os.name == "nt":
+        return bash_path(bin_dir) + ":/usr/bin:/bin"
+    return str(bin_dir) + os.pathsep + os.environ["PATH"]
 
 
 def create_command_stubs(tmp_path: Path) -> tuple[Path, Path]:
@@ -82,28 +122,11 @@ def run_contract_step(
     github_env = tmp_path / "github-env"
     github_output.touch()
     github_env.touch()
-    if os.name == "nt":
-        cygpath = BASH.parent.parent / "usr" / "bin" / "cygpath.exe"
-
-        def shell_path(path: Path) -> str:
-            return subprocess.check_output([cygpath, "-u", str(path)], text=True).strip()
-
-        command_path = shell_path(bin_dir)
-        log_path = shell_path(log)
-        output_path = shell_path(github_output)
-        github_env_path = shell_path(github_env)
-        shell_path_env = f"{command_path}:/usr/bin:/bin"
-    else:
-        command_path = str(bin_dir)
-        log_path = str(log)
-        output_path = str(github_output)
-        github_env_path = str(github_env)
-        shell_path_env = command_path + os.pathsep + os.environ["PATH"]
     env = os.environ | {
-        "PATH": shell_path_env,
-        "COMMAND_LOG": log_path,
-        "GITHUB_OUTPUT": output_path,
-        "GITHUB_ENV": github_env_path,
+        "PATH": command_path(bin_dir),
+        "COMMAND_LOG": bash_path(log),
+        "GITHUB_OUTPUT": bash_path(github_output),
+        "GITHUB_ENV": bash_path(github_env),
         "UV_FAIL_AT": str(uv_fail_at),
         "UV_EXIT": str(uv_exit),
         "PATCH_EXIT": str(patch_exit),
@@ -194,3 +217,138 @@ def test_weekly_scorecard_job_reinstalls_vendored_provider_and_uses_live_flags()
     assert "MNEMOSYNE_CAPTURE_SUPERSEDE" not in workflow
     assert "MNEMOSYNE_RECALL_CORRECTION_PRIORITY=1" in workflow
     assert "provider_import" not in workflow
+
+
+def create_issue_stubs(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """`gh` and `python3` stubs; the issue step finds both on PATH."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "commands.log"
+    body_capture = tmp_path / "captured-body.md"
+    gh = bin_dir / "gh"
+    gh.write_text(
+        "#!/bin/bash\n"
+        'printf "gh %s\\n" "$*" >> "$COMMAND_LOG"\n'
+        'case "$1 $2" in\n'
+        "  'issue list') printf '%s\\n' \"${GH_ISSUE_NUMBER:-}\" ;;\n"
+        "  'issue comment')\n"
+        '    previous=""\n'
+        '    for argument in "$@"; do\n'
+        '      if [[ "$previous" == "--body-file" ]]; then cp "$argument" "$BODY_CAPTURE"; fi\n'
+        '      previous="$argument"\n'
+        "    done\n"
+        "    echo COMMENT_SENTINEL ;;\n"
+        "  'issue create') echo CREATE_SENTINEL ;;\n"
+        "esac\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    # The step calls python3; use this interpreter so the test never depends on
+    # what the host calls it.
+    python3 = bin_dir / "python3"
+    python3.write_text(
+        f'#!/bin/bash\nexec "{bash_path(Path(sys.executable))}" "$@"\n', encoding="utf-8"
+    )
+    python3.chmod(0o755)
+    return bin_dir, log, body_capture
+
+
+def run_issue_step(
+    script: str, tmp_path: Path, *, scorecard: str, issue: str = "58"
+) -> tuple[subprocess.CompletedProcess[str], str, str]:
+    """Run the issue step over report fixtures; return the body `gh` received."""
+    (tmp_path / "drift-report.md").write_text(DRIFT_REPORT, encoding="utf-8")
+    (tmp_path / "drift-artifacts").mkdir()
+    (tmp_path / "drift-artifacts" / "contract-latest-engine.md").write_text(
+        CONTRACT_REPORT, encoding="utf-8"
+    )
+    (tmp_path / "scorecard-artifacts").mkdir()
+    (tmp_path / "scorecard-artifacts" / "scorecard.md").write_text(scorecard, encoding="utf-8")
+
+    bin_dir, log, body_capture = create_issue_stubs(tmp_path)
+    env = os.environ | {
+        "PATH": command_path(bin_dir),
+        "COMMAND_LOG": bash_path(log),
+        "BODY_CAPTURE": bash_path(body_capture),
+        "GH_ISSUE_NUMBER": issue,
+        "GH_TOKEN": "stub-token",
+        "TITLE": "Upstream drift: an upstream release needs triage",
+        "GITHUB_REPOSITORY": "juanmackie/mnemosyne-hermes",
+        "GITHUB_SERVER_URL": "https://github.com",
+        "GITHUB_RUN_ID": RUN_ID,
+    }
+    result = subprocess.run(
+        [str(BASH), "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    captured = body_capture.read_text(encoding="utf-8") if body_capture.exists() else ""
+    return result, captured, log.read_text(encoding="utf-8")
+
+
+def progress_heavy_scorecard() -> str:
+    """A scorecard over 70,000 characters, mostly `[scorecard]` progress lines."""
+    lines = ["{", '  "arm": "baseline",', '  "answerable_recall": {"tool": 1.0},', "}"]
+    for index in range(1, 1801):
+        lives = min(index * 2, 2512)
+        lines.append(f"  [scorecard] {lives}/2512 lives, {lives * 5} probes, 0 errors")
+    lines += ["A/A non-zero differences: none", "Exit status: 0"]
+    return "\n".join(lines) + "\n"
+
+
+def detail_heavy_scorecard() -> str:
+    """A scorecard over 70,000 characters with no progress lines to strip."""
+    lines = [f"[detail] {'x' * 90}" for _ in range(800)]
+    lines.append("Exit status: 1")
+    return "\n".join(lines) + "\n"
+
+
+@pytest.mark.skipif(not BASH.exists(), reason="weekly workflow runs on Ubuntu")
+def test_weekly_issue_step_strips_scorecard_progress_lines(tmp_path):
+    scorecard = progress_heavy_scorecard()
+    assert len(scorecard) > 70_000, len(scorecard)
+
+    result, body, calls = run_issue_step(
+        issue_step(WORKFLOW.read_text(encoding="utf-8")), tmp_path, scorecard=scorecard
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "issue comment 58" in calls
+    assert "issue create" not in calls
+    assert len(body) <= BODY_LIMIT
+    assert "truncated" not in body, "the stripped report should fit without a cut"
+    assert "[scorecard]" not in body
+    assert '  "arm": "baseline",' in body, "the JSON summary must survive"
+    assert "newest 3.15.9 (drift)" in body
+    assert "ENGINE_CONTRACT_SENTINEL" in body
+    assert "A/A non-zero differences: none" in body
+    assert "Exit status: 0" in body
+    for marker in FOOTER_MARKERS:
+        assert marker in body
+
+
+@pytest.mark.skipif(not BASH.exists(), reason="weekly workflow runs on Ubuntu")
+def test_weekly_issue_step_caps_an_oversized_body_and_keeps_the_verdicts(tmp_path):
+    scorecard = detail_heavy_scorecard()
+    assert len(scorecard) > 70_000, len(scorecard)
+
+    result, body, calls = run_issue_step(
+        issue_step(WORKFLOW.read_text(encoding="utf-8")), tmp_path, scorecard=scorecard
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "issue comment 58" in calls
+    assert len(body) <= BODY_LIMIT
+    assert "truncated" in body and RUN_URL in body, "the cut must be visible and traceable"
+    assert body.count("[detail]") < 800, "the long section was cut"
+    assert "newest 3.15.9 (drift)" in body
+    assert "ENGINE_CONTRACT_SENTINEL" in body
+    assert "Exit status: 1" in body, "the scorecard verdict line must survive"
+    assert body.index("Exit status: 1") < body.index(FOOTER_MARKERS[0])
+    for marker in FOOTER_MARKERS:
+        assert marker in body
