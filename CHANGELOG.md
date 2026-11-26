@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `scripts/vendor-provider-sync.sh` reports the four provider files that never
+  existed upstream (`configuration.py`, `evidence.py`, `review_ledger.py`,
+  `source_check.py`) as `LOCAL ADDITION` instead of `REMOVED UPSTREAM`, and
+  records no drift for them. `VENDORED_FROM.json` declares them in a new
+  `local_additions` list, a snapshot gate keeps that list in step with `files`
+  and the vendored tree, and an unreadable manifest now exits 2. The weekly
+  drift issue no longer shows a healthy snapshot as drifted.
 - `MNEMOSYNE_SLEEP_VERIFY` now allows genuine paraphrased LLM consolidation
   summaries while preserving every source's key tokens (entities, numbers,
   versions, identifiers), lowercase content substance, structured labels,

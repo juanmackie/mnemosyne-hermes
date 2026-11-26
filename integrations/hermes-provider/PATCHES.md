@@ -407,11 +407,24 @@ supported range for now.** `scripts/upstream-drift-check.py` reports `vendored
 3.15.1, latest 4.0.0`. The 4.0.0 provider tree has substantial module and API
 drift, and the newest-engine contract fails on `core/beam.py` before provider
 contract tests. Keep the pin at `>=3.15.1,<3.16`; do not widen it or re-vendor
-4.0.0 as part of unrelated work. Issue [#42](https://github.com/juanmackie/mnemosyne-hermes/issues/42)
-records the decision. Revisit through a separate compatibility port that maps
-the changed and removed modules, preserves local patch behavior, and passes
-`CONTRACT_AUDIT.md` plus `./test-all.sh --require-engine` against 4.0.0. Keep
-issue #42 open until that evidence is green.
+4.0.0 as part of unrelated work. Issue
+[#58](https://github.com/juanmackie/mnemosyne-hermes/issues/58) records the
+decision; issue #42 was closed early, before the port evidence existed. Revisit
+through a separate compatibility port that maps the changed and removed
+modules, preserves local patch behavior, and passes `CONTRACT_AUDIT.md` plus
+`./test-all.sh --require-engine` against 4.0.0. Keep issue #58 open until that
+evidence is green.
+
+**Re-triage (2026-11-27): 4.0.0 is still the latest stable release.** The four
+files the sync script printed as `REMOVED UPSTREAM` — `configuration.py` (P31),
+`evidence.py` (P28), `review_ledger.py` (P42), `source_check.py` (P41) — never
+existed upstream. They are local additions, declared in `VENDORED_FROM.json`
+and reported as `LOCAL ADDITION`, so they are not drift. Already upstream in
+4.0.0: P5 (`sync_turn(messages)`), the engine half of P20, and the `dr-recovery`
+engine patch (raw sqlite3 backup). 4.0.0 drops the `seed_config` parameter from
+`BeamMemory`/`Mnemosyne`; that is the newest-engine contract failure. A 3.15.1
+store opened by 4.0.0 gains two additive tables (`media_assets`,
+`media_moments`), and 3.15.1 still reads it.
 
 ```bash
 # 1. Get the new artifact, then diff vendored vs upstream

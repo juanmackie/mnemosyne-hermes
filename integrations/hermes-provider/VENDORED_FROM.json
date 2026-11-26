@@ -72,6 +72,12 @@
       "lines": 487
     }
   },
+  "local_additions": [
+    "hermes_memory_provider/configuration.py",
+    "hermes_memory_provider/evidence.py",
+    "hermes_memory_provider/review_ledger.py",
+    "hermes_memory_provider/source_check.py"
+  ],
   "engine_dependency": {
     "pin": "mnemosyne-memory[embeddings]>=3.15.1,<3.16",
     "reason": "The provider imports engine internals (mnemosyne.core.*, mnemosyne.batch_tool, mnemosyne.hermes_config, mnemosyne.integrations.hermes_persona_prompt). The upper bound is a real contract: widen it only after re-running the contract audit.",
