@@ -400,6 +400,78 @@ Candidates that deliberately were **not** patched live in `CONTRACT_AUDIT.md`
 | Verification | `tests/test_provider_consolidation.py` (retry path, log content, no double consolidation); injecting a `TypeError` into `summarize_memories` aborted `sleep()` before the patch and consolidates via AAAK after it. |
 | Upstream | Not sent; the engine-side half is carried as an audited engine patch, so keep both halves together. |
 
+### P59 — align prefetch overfetch with the default output budget
+
+| | |
+|---|---|
+| File | `hermes_memory_provider/__init__.py` |
+| Date | 2026-11-27 |
+| Reason | Prefetch requested 16 candidates for a default five-row output. On frozen real conversations, the larger window admitted weaker neighbors and lowered automatic-context precision. |
+| Behaviour | The overfetch floor is ten candidates, matching `profile.top_k * 2` for the default profile. Larger configured output budgets still scale normally. Filtering, deduplication, source policy, character limits and response contracts are unchanged. |
+| Verification | `tests/test_provider_prefetch.py::test_prefetch_uses_ten_candidate_overfetch` pins the engine request. A predefined real-conversation dev sweep measured prefetch recall 0.26 -> 0.28, entry precision 0.112 -> 0.139, mean context 1151.7 -> 959.16 characters, with a small p50 improvement. Holdout confirmation is required before release. |
+| Upstream | Not sent. |
+| Numbering | P54 remains reserved; P59 follows P58. |
+
+### P61 — lexically connected recent session context
+
+| | |
+|---|---|
+| File | `hermes_memory_provider/__init__.py` |
+| Date | 2026-11-27 |
+| Reason | Semantic recall can miss a recent same-session user message that shares meaningful query vocabulary, weakening conversation continuity. |
+| Behaviour | Prefetch may reserve one of its existing output slots for the most recent visible, unexpired, non-superseded `scope='session'` user row when it shares at least one meaningful token with the query. Global rows are excluded, exact duplicates are not re-added, and `MNEMOSYNE_PREFETCH_RECENT_USER=0` disables the source. Source text, output caps and character budgets are unchanged. |
+| Verification | `tests/test_provider_prefetch.py::test_prefetch_adds_lexically_connected_recent_session_user` covers admission, no-overlap abstention, global-row exclusion and the disable switch. `test_prefetch_cache_observes_recent_user_changes` pins cache invalidation. Session-scoped and global real-conversation workloads check relevance and non-regression; holdout confirmation is required. |
+| Upstream | Not sent. |
+| Numbering | P54 remains reserved; P61 follows P60 (P60 was discarded). |
+
+### P62 — two-row lexical session continuity
+
+| | |
+|---|---|
+| File | `hermes_memory_provider/__init__.py` |
+| Date | 2026-11-27 |
+| Reason | P61's single recent user row improved continuity, but a predefined dev probe found one additional recoverable turn when a second lexically connected row was available. |
+| Behaviour | The recent-session source returns up to `MNEMOSYNE_PREFETCH_RECENT_USER_LIMIT` rows, default two and clamped to 0–3. Each row must independently share a meaningful query token. Exact duplicates are removed across semantic and recent results, and the existing profile output cap still applies. Global rows remain excluded. The limit is part of prefetch cache identity. |
+| Verification | `tests/test_provider_prefetch.py::test_prefetch_adds_lexically_connected_recent_session_user` now requires both connected rows. `test_prefetch_cache_observes_recent_user_changes` also varies the limit. Session and global real-conversation workloads decide effectiveness and non-regression; holdout confirmation is required. |
+| Upstream | Not sent. |
+| Numbering | P54 remains reserved; P62 follows P61. |
+
+### P63 — semantic recent-session continuity
+
+| | |
+|---|---|
+| File | `hermes_memory_provider/__init__.py` |
+| Date | 2026-11-27 |
+| Reason | Lexical continuity cannot recover a recent user row that is semantically related but uses different vocabulary. A predefined dev probe found five additional recoverable turns with a local cosine gate. |
+| Behaviour | Within P62's existing session/validity/source/row-limit guards, a recent user row may qualify through meaningful lexical overlap or cosine similarity at least `MNEMOSYNE_PREFETCH_RECENT_USER_MIN_SIMILARITY` (default 0.6). The query embedding is the already-cached local engine vector; stored vectors are read from `memory_embeddings`. Zero disables only the semantic path. No LLM, network call, new store or global-row path is added. The threshold is part of prefetch cache identity. |
+| Verification | `tests/test_provider_prefetch.py::test_prefetch_recent_user_accepts_strong_semantic_similarity` covers semantic-only admission and the zero-disable path. The cache test varies the threshold. Session/global real-conversation workloads and holdout confirmation decide effectiveness and non-regression. |
+| Upstream | Not sent. |
+| Numbering | P54 remains reserved; P63 follows P62. |
+
+### P64 — calibrate the semantic continuity default to 0.55
+
+| | |
+|---|---|
+| File | `hermes_memory_provider/__init__.py` (`_prefetch_recent_user_similarity`) |
+| Date | 2026-11-27 |
+| Reason | A predefined development sweep found that the 0.6 default left one additional recoverable turn behind. Lowering the cutoff to 0.55 improved both automatic-context recall and entry precision; 0.5 added no further recall. |
+| Behaviour | The semantic recent-session gate defaults to `MNEMOSYNE_PREFETCH_RECENT_USER_MIN_SIMILARITY=0.55`. Explicit overrides, the zero-disable path, bounded local cosine comparison, and all P61–P63 session/global guards remain unchanged. The marker at the function also declares P63's previously unmarked site. |
+| Verification | `tests/test_provider_prefetch.py::test_recent_user_semantic_similarity_default_boundaries_and_fallback` pins the default, just-above/just-below cosine admission, and invalid-value fallback. The fixed winner raised dev prefetch recall from 0.52 to 0.54 and holdout recall from 0.44 to 0.50 without changing explicit recall. Session/global workloads remain hard guards. |
+| Upstream | Not sent. |
+| Numbering | P54 remains reserved; P64 follows P63. |
+
+### P66 — calibrate the semantic continuity default to 0.45
+
+| | |
+|---|---|
+| File | `hermes_memory_provider/__init__.py` (`_prefetch_recent_user_similarity`) |
+| Date | 2026-11-27 |
+| Reason | A miss audit found one additional reachable development turn below the 0.55 cutoff. A predefined lower-band probe found that 0.45 improved automatic-context recall and entry precision; 0.40 added no further benefit. |
+| Behaviour | The semantic recent-session gate defaults to `MNEMOSYNE_PREFETCH_RECENT_USER_MIN_SIMILARITY=0.45`. Explicit overrides, the zero-disable path, bounded local cosine comparison, and all P61–P64 session/global guards remain unchanged. |
+| Verification | `tests/test_provider_prefetch.py::test_recent_user_semantic_similarity_default_boundaries_and_fallback` pins the default, just-above/just-below cosine admission, and invalid-value fallback. The fixed winner raised dev prefetch recall from 0.54 to 0.56 and holdout recall from 0.50 to 0.52 without changing explicit recall or precision. Session/global workloads remain hard guards. |
+| Upstream | Not sent. |
+| Numbering | P54 remains reserved; P66 follows P65 (P65 was discarded). |
+
 ## Sync procedure (run on every upstream release)
 
 **Triage decision (2026-11-10): keep `mnemosyne-memory 4.0.0` outside the

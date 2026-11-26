@@ -30,9 +30,11 @@ class RecallBeam:
         self.canonical_owner_id = "owner-a"
         self.rows = list(rows or [])
         self.recall_calls = 0
+        self.recall_kwargs: list[dict] = []
 
     def recall(self, **kwargs):
         self.recall_calls += 1
+        self.recall_kwargs.append(dict(kwargs))
         return list(self.rows)
 
 
@@ -112,6 +114,119 @@ def _real_provider(tmp_path):
             local = getattr(module, "_thread_local", None)
             if local is not None:
                 local.conn = None
+
+
+def test_prefetch_uses_ten_candidate_overfetch():
+    beam = RecallBeam(rows=[_row()])
+    provider = _provider(beam)
+
+    provider.prefetch("summaries", session_id="session-a")
+
+    assert beam.recall_kwargs[-1]["top_k"] == 10
+
+
+def test_prefetch_adds_lexically_connected_recent_session_user(monkeypatch):
+    beam = RecallBeam()
+    beam.conn.executescript(
+        """
+        CREATE TABLE working_memory (
+            id TEXT, content TEXT, source TEXT, timestamp TEXT, importance REAL,
+            trust_tier TEXT, scope TEXT, veracity TEXT, valid_until TEXT,
+            superseded_by TEXT, session_id TEXT
+        );
+        CREATE TABLE memory_embeddings (memory_id TEXT, embedding_json TEXT)
+        """
+    )
+    beam.conn.execute(
+        "INSERT INTO working_memory VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "recent-user",
+            "[USER] User prefers concise summaries",
+            "conversation",
+            "2026-11-27T10:00:00",
+            0.65,
+            "STATED",
+            "session",
+            "stated",
+            None,
+            None,
+            "session-a",
+        ),
+    )
+    beam.conn.execute(
+        "INSERT INTO working_memory VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "earlier-user",
+            "[USER] Earlier concise planning notes",
+            "conversation",
+            "2026-11-27T09:00:00",
+            0.65,
+            "STATED",
+            "session",
+            "stated",
+            None,
+            None,
+            "session-a",
+        ),
+    )
+    provider = _provider(beam)
+    monkeypatch.delenv("MNEMOSYNE_PREFETCH_RECENT_USER", raising=False)
+    monkeypatch.delenv("MNEMOSYNE_PREFETCH_RECENT_USER_LIMIT", raising=False)
+
+    context = provider.prefetch("concise summaries", session_id="session-a")
+    assert "User prefers concise summaries" in context
+    assert "Earlier concise planning notes" in context
+    assert provider.prefetch("unrelated topic", session_id="session-a") == ""
+
+    beam.conn.execute("UPDATE working_memory SET scope='global'")
+    assert provider.prefetch("concise summaries", session_id="session-a") == ""
+
+    beam.conn.execute("UPDATE working_memory SET scope='session'")
+    monkeypatch.setenv("MNEMOSYNE_PREFETCH_RECENT_USER", "0")
+    assert provider.prefetch("concise summaries", session_id="session-a") == ""
+
+
+def test_prefetch_recent_user_accepts_strong_semantic_similarity(monkeypatch):
+    beam = RecallBeam()
+    beam.conn.executescript(
+        """
+        CREATE TABLE working_memory (
+            id TEXT, content TEXT, source TEXT, timestamp TEXT, importance REAL,
+            trust_tier TEXT, scope TEXT, veracity TEXT, valid_until TEXT,
+            superseded_by TEXT, session_id TEXT
+        );
+        CREATE TABLE memory_embeddings (memory_id TEXT, embedding_json TEXT);
+        INSERT INTO working_memory VALUES (
+            'semantic-user', '[USER] The schema rollout plan needs a backup window',
+            'conversation', '2026-11-27T10:00:00', 0.65, 'STATED', 'session',
+            'stated', NULL, NULL, 'session-a'
+        );
+        INSERT INTO memory_embeddings VALUES ('semantic-user', '[1, 0]')
+        """
+    )
+    monkeypatch.delenv("MNEMOSYNE_PREFETCH_RECENT_USER_MIN_SIMILARITY", raising=False)
+    monkeypatch.setattr(provider_mod, "_prefetch_query_embedding", lambda _query: [1, 0])
+    provider = _provider(beam)
+
+    assert "schema rollout plan" in provider.prefetch(
+        "database migration strategy", session_id="session-a"
+    )
+    monkeypatch.setenv("MNEMOSYNE_PREFETCH_RECENT_USER_MIN_SIMILARITY", "0")
+    assert provider.prefetch("database migration strategy", session_id="session-a") == ""
+
+
+def test_recent_user_semantic_similarity_default_boundaries_and_fallback(monkeypatch):
+    monkeypatch.delenv("MNEMOSYNE_PREFETCH_RECENT_USER_MIN_SIMILARITY", raising=False)
+    assert provider_mod._prefetch_recent_user_similarity() == 0.45
+
+    above = [0.46, (1 - 0.46**2) ** 0.5]
+    below = [0.44, (1 - 0.44**2) ** 0.5]
+    assert provider_mod._recent_user_semantically_related([1, 0], json.dumps(above))
+    assert not provider_mod._recent_user_semantically_related([1, 0], json.dumps(below))
+
+    for invalid in ("invalid", "-0.1", "1.1"):
+        monkeypatch.setenv("MNEMOSYNE_PREFETCH_RECENT_USER_MIN_SIMILARITY", invalid)
+        assert provider_mod._prefetch_recent_user_similarity() == 0.45
 
 
 def test_real_engine_cache_observes_memory_writes_visibility_and_source_revisions(tmp_path):
@@ -395,6 +510,26 @@ def test_queue_prefetch_is_opt_in_until_hit_rate_is_measured():
     assert beam.recall_calls == 0
     assert instance.get_prefetch_diagnostics()["cache_enabled"] is False
     beam.conn.close()
+
+
+def test_prefetch_cache_observes_recent_user_changes():
+    beam = RecallBeam(rows=[_row()])
+    instance = _provider(beam)
+    query = "What summaries do I prefer?"
+
+    with patch.dict(
+        os.environ,
+        {"MNEMOSYNE_PREFETCH_CACHE_ENABLED": "1", "MNEMOSYNE_PREFETCH_RECENT_USER": "0"},
+    ):
+        instance.prefetch(query, session_id="session-a")
+        os.environ["MNEMOSYNE_PREFETCH_RECENT_USER"] = "1"
+        instance.prefetch(query, session_id="session-a")
+        os.environ["MNEMOSYNE_PREFETCH_RECENT_USER_LIMIT"] = "2"
+        instance.prefetch(query, session_id="session-a")
+        os.environ["MNEMOSYNE_PREFETCH_RECENT_USER_MIN_SIMILARITY"] = "0"
+        instance.prefetch(query, session_id="session-a")
+
+    assert beam.recall_calls == 4
 
 
 def test_prefetch_cache_observes_recall_score_floor_changes():
