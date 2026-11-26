@@ -10,7 +10,8 @@ is refused until its patches have been audited.
 
 | Patch | Behavior |
 | --- | --- |
-| `core-beam.py.patch` | Update, get, invalidate, and forget use the existing scope helpers with one runtime snapshot and matching binds. Global working rows are editable across sessions. Successful updates clear recall caches; FTS/vector refresh stays intact. Remember dedup remains session-local, with a comment explaining that boundary. Entity recall extracts capped candidate phrases instead of fuzzy-matching the raw query string, then unions per-candidate matches (raw query kept as the fallback when extraction yields nothing). |
+| `core-beam.py.patch` | Update, get, invalidate, and forget use the existing scope helpers with one runtime snapshot and matching binds. Global working rows are editable across sessions. Successful updates clear recall caches; FTS/vector refresh stays intact. Remember dedup remains session-local, with a comment explaining that boundary. Entity recall extracts capped candidate phrases instead of fuzzy-matching the raw query string, then unions per-candidate matches (raw query kept as the fallback when extraction yields nothing). FTS candidate terms of four or more characters use prefix matching so inflections and compounds reach the existing exact lexical reranker; shorter terms stay exact. Token eligibility and tokenization use bounded thread-safe caches (65,536 tokens and 4,096 texts) to avoid repeated regex/stopword work; cached token sequences are immutable tuples. Working-memory FTS uses the same `max(top_k * 3, 20)` candidate budget as episodic recall instead of a 50-row minimum. The working-score loop removes unused token splits and hoists query/constants that were previously rebuilt for every candidate. Lexical component separation uses one precompiled regex instead of repeated `re.split()` cache lookups. Cold query embedding runs in one daemon worker while FTS rows and lexical scores are computed; scores/rows are reused unless vector search expands the candidate set. | Diagnostic recall-counter commits use WAL `synchronous=NORMAL` only for that transaction and restore the prior mode; content-write durability and caller-owned transactions are unchanged. |
+| `core-embeddings.py.patch` | Default local embedding intra-op threads are capped at the lesser of CPU count and four, preventing container over-subscription while retaining smaller-host defaults. `MNEMOSYNE_EMBEDDING_THREADS` still overrides the value. |
 | `core-config.py.patch` | `config.yaml` is written and read as UTF-8 on every platform. The seed header contains an em dash; written through the locale encoding on Windows it landed as a cp1252 byte that the UTF-8 readers (this module and the Hermes provider) then refused to decode. A file an older release wrote in the locale encoding is still read once through that encoding, so an upgrade keeps its values. |
 | `core-entities.py.patch` | Entity fuzzy-match keeps its exact match set with a content-aware pre-filter and a threshold-bounded banded Levenshtein: substring containment selects the loose prefix bound, other pairs are capped at length-ratio (disjoint alphabets score 0), and the surviving matrix aborts outside a Ukkonen band of ±max_dist. Long queries no longer fan out to hundreds of full Python matrices per recall. |
 | `core-memory.py.patch` | The wrapper reports BEAM update success. BEAM authorizes the mutation; an existing legacy mirror is updated through the same connection and deferred transaction. Missing legacy rows do not turn a successful BEAM edit into `not_found`; denied IDs and rolled-back edits emit no wrapper update event. |
@@ -18,6 +19,39 @@ is refused until its patches have been audited.
 | `core-llm-conflict-detector.py.patch` | Optional consolidation lock coordination yields during conflict-model calls and retains protection for cost logging. |
 | `diagnose.py.patch` | Provider diagnostics accept an explicit store and profile log directory instead of deriving another database from the environment. |
 | `dr-recovery.py.patch` | Backup/restore gzips the raw SQLite page image from `sqlite3.backup()` instead of an `iterdump()` SQL-text dump, so vec0 shadow tables survive the round trip. Restore sniffs the payload and still accepts legacy SQL-text dumps. The pre-restore emergency copy also uses `sqlite3.backup()`, so uncheckpointed WAL frames survive it. Return shapes, filenames, and the metadata sidecar are unchanged. |
+
+### Real-conversation calibration (2026-11-26)
+
+A private, read-only snapshot of 100 real local T3 conversations supplied 50
+development and 50 holdout turns. Each query was the last substantive user
+message with earlier context; up to eight immediately preceding messages were
+stored with their source timestamps. The query and later messages were excluded.
+Every measurement used a fresh store copy with zeroed recall counters, and the
+query-embedding cache was cleared before each sample. No transcript text or
+source database is committed. These are intrinsic same-conversation labels, not
+independent semantic judgments.
+
+On the 50-turn development split, scoping WAL `synchronous=NORMAL` to
+diagnostic recall-counter commits reduced paired cold explicit-recall p50 from
+**54.9 ms to 40.9 ms** versus the pre-change branch, with identical relevance.
+Against untouched `main`, the final branch reduced p50 from **115.8 ms to 40.9 ms**
+in a low-load run and recall@5 from **0.40 to 0.44**. A repeat under three
+unrelated CPU-saturated test shards measured 88.2 ms before this commit change,
+so latency is host-load dependent. nDCG@5 rose from 0.3383 to 0.3564, precision@5
+from 0.116 to 0.124, and prefetch recall from 0.24 to 0.26. On holdout, the
+commit change reduced p50 from 42.7 ms to 31.4 ms with identical relevance.
+A precompiled lexical separator regex provided a further paired dev p50
+reduction from 40.7 ms to 39.2 ms and holdout p50 from 30.9 ms to 29.8 ms,
+with identical relevance; one holdout run had a noisier/worse p99 tail.
+Overlapping cold query embedding with FTS retrieval and lexical scoring reduced
+paired dev p50 from 39.4 ms to 34.4 ms and holdout p50 from 30.2 ms to 27.8 ms,
+with identical relevance. The worker is daemonized, joined before vector use,
+and re-raises control exceptions in the caller.
+Retained ranking changes left holdout recall unchanged; proposed dense-inference
+and vector-budget changes that lost holdout recall were reverted. Public
+PrecisionMemBench remains 43/43.
+Cache retention is entry-bounded; normal recall rows are truncated before
+scoring, while unusually long query keys remain a memory/latency trade-off.
 
 P31 removes import-time default database initialization from `core.memory`.
 Each real constructor (including the standalone default-memory helper) still

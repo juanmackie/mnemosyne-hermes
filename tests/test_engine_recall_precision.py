@@ -96,7 +96,64 @@ os.environ["MNEMOSYNE_POLYPHONIC_RECALL"] = "0"
 os.environ.pop("MNEMOSYNE_RECALL_SCORE_FLOOR", None)
 
 import mnemosyne.core.beam as beam_module
-from mnemosyne.core.beam import BeamMemory, _apply_recall_score_floor
+from mnemosyne.core.beam import (
+    BeamMemory,
+    _apply_recall_score_floor,
+    _bounded_recall_attribution,
+    _fts_query_terms,
+    _is_meaningful_recall_token,
+    _recall_tokens,
+)
+
+# Four-character-and-longer FTS terms admit inflection/compound candidates;
+# shorter terms stay exact and lexical reranking remains the precision gate.
+assert _fts_query_terms("run running runner cat") == [
+    '"run"', '"running"*', '"runner"*', '"cat"',
+]
+tokens = _recall_tokens("Cached recall tokens")
+assert isinstance(tokens, tuple)
+assert _recall_tokens("Cached recall tokens") is tokens
+assert _recall_tokens.cache_info().maxsize == 4096
+assert _is_meaningful_recall_token.cache_info().maxsize == 65536
+
+from mnemosyne.core import embeddings as embedding_module
+from unittest.mock import patch
+with patch.dict(os.environ, {"MNEMOSYNE_EMBEDDING_THREADS": ""}), patch.object(
+    embedding_module.os, "cpu_count", return_value=64
+):
+    assert embedding_module._embedding_threads() == 4
+with patch.dict(os.environ, {"MNEMOSYNE_EMBEDDING_THREADS": ""}), patch.object(
+    embedding_module.os, "cpu_count", return_value=2
+):
+    assert embedding_module._embedding_threads() == 2
+with patch.dict(os.environ, {"MNEMOSYNE_EMBEDDING_THREADS": "7"}):
+    assert embedding_module._embedding_threads() == 7
+
+# Diagnostic recall counters avoid a per-call fsync and restore durability.
+import sqlite3
+attribution_db = sqlite3.connect(":memory:")
+attribution_db.execute("PRAGMA synchronous=FULL")
+attribution_db.execute("CREATE TABLE counters (value INTEGER)")
+attribution_db.execute("INSERT INTO counters VALUES (0)")
+attribution_db.commit()
+statements = []
+class RecordingConnection:
+    def __init__(self, connection):
+        self.connection = connection
+    def __getattr__(self, name):
+        return getattr(self.connection, name)
+    def execute(self, sql, parameters=()):
+        statements.append(sql)
+        return self.connection.execute(sql, parameters)
+recorded_db = RecordingConnection(attribution_db)
+with beam_module._bounded_recall_attribution(recorded_db):
+    recorded_db.execute("UPDATE counters SET value = value + 1")
+    recorded_db.commit()
+assert attribution_db.execute("PRAGMA synchronous").fetchone()[0] == 2
+assert attribution_db.execute("SELECT value FROM counters").fetchone()[0] == 1
+assert any("PRAGMA synchronous=NORMAL" in statement for statement in statements)
+assert any("PRAGMA synchronous=2" in statement for statement in statements)
+attribution_db.close()
 
 # The option uses an inclusive relative boundary, preserves ties at ratio 1,
 # and treats invalid or disabled values as no filter.
@@ -263,6 +320,45 @@ again = owner.recall(query, top_k=10, _cross_session=False)
 assert [row["id"] for row in again] == baseline_ids, (baseline, again)
 os.environ["MNEMOSYNE_RECALL_SCORE_FLOOR"] = "0.6"
 assert owner.recall("qzxwvv no matching stored memory", top_k=10, _cross_session=False) == []
+
+# Working-memory FTS uses the same top_k-scaled budget as episodic recall.
+with patch.object(beam_module, "_fts_search_working", wraps=beam_module._fts_search_working) as fts:
+    owner.recall("Kubernetes deployment GitHub Actions", top_k=5, _cross_session=False)
+assert fts.call_args.kwargs["k"] == 20
+
+# Cold query inference starts before FTS retrieval so the two paths overlap.
+import threading
+import numpy as np
+embedding_started = threading.Event()
+fts_entered = threading.Event()
+original_fts = beam_module._fts_search_working
+def overlapping_embed(_query):
+    embedding_started.set()
+    return np.zeros(384, dtype=np.float32)
+def overlapping_fts(*args, **kwargs):
+    fts_entered.set()
+    assert embedding_started.wait(1), "query embedding did not start before FTS"
+    return original_fts(*args, **kwargs)
+with patch.object(beam_module._embeddings, "available", return_value=True), patch.object(
+    beam_module._embeddings, "embed_query", side_effect=overlapping_embed
+), patch.object(beam_module, "_fts_search_working", side_effect=overlapping_fts), patch.object(
+    beam_module, "_wm_vec_search", return_value=[]
+), patch.object(beam_module, "_vec_search", return_value=[]), patch.object(
+    beam_module, "_in_memory_vec_search", return_value=[]
+):
+    owner.recall("Kubernetes deployment GitHub Actions", top_k=5, _cross_session=False)
+assert embedding_started.is_set() and fts_entered.is_set()
+
+# BaseException control signals still propagate from the worker to the caller.
+with patch.object(beam_module._embeddings, "available", return_value=True), patch.object(
+    beam_module._embeddings, "embed_query", side_effect=KeyboardInterrupt
+), patch.object(beam_module, "_fts_search_working", wraps=beam_module._fts_search_working):
+    try:
+        owner.recall("Kubernetes deployment GitHub Actions", top_k=5, _cross_session=False)
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("embedding KeyboardInterrupt was swallowed")
 
 other_session.conn.close()
 owner.conn.close()
