@@ -367,12 +367,13 @@ def test_weekly_issue_step_caps_an_oversized_body_and_keeps_the_verdicts(tmp_pat
 @pytest.mark.skipif(not BASH.exists(), reason="weekly workflow runs on Ubuntu")
 def test_weekly_issue_step_clips_oversized_contract_without_run_url(tmp_path):
     contract = "\n".join(f"[contract] {'y' * 90}" for _ in range(800)) + "\nExit status: 2\n"
+    scorecard = '{"arm": "baseline", "answerable_recall": 1.0}\nA/A non-zero differences: none\nExit status: 0\n'
     assert len(contract) > 70_000, len(contract)
 
     result, body, calls = run_issue_step(
         issue_step(WORKFLOW.read_text(encoding="utf-8")),
         tmp_path,
-        scorecard="A/A non-zero differences: none\nExit status: 0\n",
+        scorecard=scorecard,
         contract=contract,
         include_run_env=False,
     )
@@ -385,6 +386,9 @@ def test_weekly_issue_step_clips_oversized_contract_without_run_url(tmp_path):
     assert body.count("[contract]") < 800
     assert "newest 3.15.9 (drift)" in body
     assert "Exit status: 2" in body
+    assert '"answerable_recall": 1.0' in body, (
+        "a short scorecard must not be starved by a huge contract"
+    )
     assert "A/A non-zero differences: none" in body
     for marker in FOOTER_MARKERS:
         assert marker in body
