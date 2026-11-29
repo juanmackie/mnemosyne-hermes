@@ -22,8 +22,10 @@ import json
 import os
 import pathlib
 import sqlite3
+import subprocess
 import sys
 import tempfile
+import textwrap
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
@@ -72,6 +74,21 @@ def _digest(path):
 
 def _listing(directory):
     return sorted(os.listdir(directory))
+
+
+def _directory_modes_unenforced():
+    """True where chmod cannot make a directory unwritable (Windows, root)."""
+    return not hasattr(os, "geteuid") or os.geteuid() == 0
+
+
+def _skip(reason):
+    """Skip under a test runner; in plain-script mode, say so and move on."""
+    try:
+        import pytest
+    except ImportError:
+        print(f"skip: {reason}")
+        return
+    pytest.skip(reason)
 
 
 def _legacy_store(directory, version=2):
@@ -306,8 +323,9 @@ def test_wal_store_on_a_read_only_directory_is_still_current():
     Opening such a store `mode=ro` makes SQLite build `-shm`/`-wal`, which fails
     on a read-only filesystem and would be reported as "not a SQLite database".
     """
-    if os.geteuid() == 0:
-        return  # root ignores the directory mode, so the fixture proves nothing
+    if _directory_modes_unenforced():
+        _skip("the directory mode is not enforced for this user")
+        return
     with tempfile.TemporaryDirectory() as d:
         db = _init(d)
         before = _digest(db)
@@ -320,6 +338,114 @@ def test_wal_store_on_a_read_only_directory_is_still_current():
             assert _digest(db) == before
         finally:
             os.chmod(d, 0o755)
+
+
+def test_crashed_wal_store_falls_back_to_the_last_checkpoint():
+    """A pending WAL needs -shm; without write access, report the checkpoint.
+
+    Regression: the read-only open failed with "unable to open database file",
+    which was reported as `not-sqlite` — a false verdict for a good store. The
+    fallback must either read the WAL or say the state came from the checkpoint.
+    """
+    if _directory_modes_unenforced():
+        _skip("the directory mode is not enforced for this user")
+        return
+    with tempfile.TemporaryDirectory() as d:
+        crashed = textwrap.dedent(
+            """
+            import os, sqlite3
+            conn = sqlite3.connect("crashed.db")
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+            conn.execute("CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT)")
+            conn.execute("INSERT INTO memories VALUES ('a', 'x')")
+            conn.commit()
+            os._exit(0)  # leave -wal and -shm behind, like a killed writer
+            """
+        )
+        subprocess.run([sys.executable, "-c", crashed], cwd=d, check=True)
+        db = str(pathlib.Path(d) / "crashed.db")
+        assert os.path.exists(db + "-wal"), _listing(d)
+        os.remove(db + "-shm")  # a read-only reader would have to recreate it
+        os.chmod(d, 0o555)
+        try:
+            report = state.inspect(db)
+        finally:
+            os.chmod(d, 0o755)
+        assert report.state is not state.StoreState.NOT_SQLITE, report
+        if "pending WAL" in report.detail:
+            # The schema lives in the WAL, so the last checkpoint has no tables.
+            assert report.state is state.StoreState.EMPTY, report
+        else:
+            # This platform allowed a read-only read through the WAL.
+            assert report.state is state.StoreState.FOREIGN, report
+
+
+def test_truncated_store_is_refused_with_the_sqlite_error():
+    """A damaged store is `not-sqlite` with SQLite's own words, not a blank refusal."""
+    with tempfile.TemporaryDirectory() as d:
+        db = _init(d)
+        store = PythonMemoryStorage(db)
+        try:
+            for i in range(60):
+                store.remember(f"truncation fixture {i} " + "x" * 100, "default", 5)
+        finally:
+            store.close()
+        size = os.path.getsize(db)
+        with open(db, "r+b") as handle:
+            handle.truncate(size // 2)
+        before = _digest(db)
+        report = state.inspect(db)
+        assert report.state is state.StoreState.NOT_SQLITE, report
+        assert "malformed" in (report.sqlite_error or ""), report
+        assert "Nothing was modified" in report.detail, report
+        assert _digest(db) == before
+
+
+def test_lock_reaches_the_open_path_as_a_retriable_error():
+    """`_init_schema_resilient` retries on the message `_is_lock_error` reads.
+
+    The predicate moved into `state.py`; this keeps the open path's contract to
+    re-raise a lock as OperationalError with the sqlite text intact.
+    """
+    with tempfile.TemporaryDirectory() as d:
+        db = _sqldb(str(pathlib.Path(d) / "plain.db"), "CREATE TABLE t (x);")
+        holder = sqlite3.connect(db)
+        try:
+            holder.execute("BEGIN EXCLUSIVE")
+            candidate = PythonMemoryStorage.__new__(PythonMemoryStorage)
+            candidate.db_path = db
+            conn = sqlite3.connect(db, timeout=0.1)
+            try:
+                try:
+                    candidate._classify_schema(conn)
+                except sqlite3.OperationalError as exc:
+                    assert "locked" in str(exc).lower(), exc
+                else:
+                    raise AssertionError("a locked store was classified, not deferred")
+            finally:
+                conn.close()
+        finally:
+            holder.rollback()
+            holder.close()
+
+
+def test_diagnostics_answers_missing_and_empty_without_creating_anything():
+    with tempfile.TemporaryDirectory() as d:
+        missing = str(pathlib.Path(d) / "nested" / "none.db")
+        code, out, err = _run(["--db-path", missing, "diagnostics", "--format", "json"])
+        assert (code, err) == (1, ""), (code, err)
+        assert json.loads(out)["state"] == "missing"
+        assert not os.path.exists(os.path.dirname(missing))
+
+        empty = str(pathlib.Path(d) / "empty.db")
+        pathlib.Path(empty).touch()
+        code, out, err = _run(["--db-path", empty, "diagnostics", "--format", "json"])
+        assert (code, err) == (1, ""), (code, err)
+        diag = json.loads(out)
+        assert diag["state"] == "empty" and diag["memory_count"] is None, diag
+        # A diagnostic must not initialize the schema it is reporting on.
+        assert state.inspect(empty).state is state.StoreState.EMPTY
 
 
 def test_classification_never_writes_a_byte():

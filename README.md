@@ -233,8 +233,8 @@ Commands: `init`, `remember`, `recall`, `list`, `describe`, `bootstrap`,
 `backup`, `restore`, `maintenance`, `doctor` (alias `status`), `diagnostics`,
 `mcp`. `doctor` is read-only and answers even when the store cannot be opened:
 it names one of nine declared states (`missing`, `empty`, `legacy`, `current`,
-`newer`, `unrecognised`, `foreign`, `not-sqlite`, `locked`), prints the command
-that moves it forward, and exits `0`/`1`/`2` for ok/attention/blocked.
+`newer`, `unrecognised`, `foreign`, `not-sqlite`, `locked`), prints the next step,
+and exits `0`/`1`/`2` for ok/attention/blocked.
 `diagnostics` is the same report plus live counts and PRAGMAs.
 [State machines](docs/STATE_MACHINES.md) documents every state and the machines
 behind them.

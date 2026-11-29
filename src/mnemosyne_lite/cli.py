@@ -490,21 +490,13 @@ def cmd_doctor(args):
     return report.exit_code
 
 
-def cmd_diagnostics(args):
-    """Print the store's state plus live internals (counts, sizes, PRAGMAs).
+def _diagnostic_doc(report):
+    """The one JSON document `diagnostics` prints, whatever the state.
 
-    Always answers: a missing, foreign, locked or corrupt store gets a report
-    instead of a traceback, which is the case this command exists for. It never
-    creates a store and never migrates one — a legacy store is reported as
-    `legacy`, not silently upgraded by a diagnostic.
-
-    Exit code follows the state severity, like `doctor`: 0 ok, 1 attention,
-    2 blocked. A store that cannot be read is never reported as a healthy zero.
+    One builder, so a branch cannot emit a shape that disagrees with itself.
     """
-    db_path = os.path.expanduser(resolve_db_path(getattr(args, "db_path", None)))
-    report = inspect_store(db_path)
-    diag = {
-        "db_path": db_path,
+    return {
+        "db_path": report.path,
         "db_exists": report.exists,
         "db_size_bytes": report.size_bytes,
         "version": __version__,
@@ -525,19 +517,42 @@ def cmd_diagnostics(args):
         "memory_count": None,
         "namespace_counts": {},
     }
+
+
+def cmd_diagnostics(args):
+    """Print the store's state plus live internals (counts, sizes, PRAGMAs).
+
+    Always answers: a missing, foreign, locked or corrupt store gets a report
+    instead of a traceback, which is the case this command exists for. It never
+    creates a store and never migrates one — a legacy store is reported as
+    `legacy`, not silently upgraded by a diagnostic.
+
+    Exit code follows the state severity, like `doctor`: 0 ok, 1 attention,
+    2 blocked. A store that cannot be read is never reported as a healthy zero.
+    If the file changes between classification and open, the report is
+    re-classified and carries `open_error`; a failure that no state explains is
+    re-raised, like any other command.
+    """
+    db_path = os.path.expanduser(resolve_db_path(getattr(args, "db_path", None)))
+    report = inspect_store(db_path)
+    diag = _diagnostic_doc(report)
     if report.state is StoreState.CURRENT:
         try:
             s = _storage(args)
         except StorageError as exc:
-            # The file changed between classification and open (a lock, or a
-            # replacement). Report it blocked instead of crashing the command
-            # that exists to diagnose exactly this.
-            diag["storage_error"] = str(exc)
+            # The file changed between classification and open. Re-classify:
+            # when a state explains the failure, report that state (one coherent
+            # document); otherwise this is not a store state and the command
+            # fails loud like every other one.
+            fresh = inspect_store(db_path)
+            if fresh.state is StoreState.CURRENT:
+                raise
+            diag = _diagnostic_doc(fresh)
+            diag["open_error"] = str(exc)
             _emit_value(args, diag)
-            return 2
+            return fresh.exit_code
         try:
             diag["memory_count"] = s.count()
-            diag["namespace_counts"] = {}
             for ns in {m.get("namespace") for m in s.list_memories(limit=1000)}:
                 diag["namespace_counts"][ns] = s.count(namespace=ns)
             conn = s._conn()

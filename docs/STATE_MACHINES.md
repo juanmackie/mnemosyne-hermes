@@ -30,8 +30,9 @@ observability map below says how to see each one without reading the source.
 `StoreState` in `src/mnemosyne_lite/state.py` is the complete set. One policy
 function (`classify_facts`) decides the state; the storage open path and
 `mnemosyne-lite doctor` both call it, so the two cannot disagree.
-`tests/test_lite_state.py` drives every state through both paths and checks that
-classification changes no bytes and creates no files.
+`tests/test_lite_state.py` drives each state through the report, and through the
+storage open path wherever one applies (`missing` and `locked` have none), then
+checks that classification changes no bytes and creates no files.
 
 | State | Severity | Meaning | Next |
 | --- | --- | --- | --- |
@@ -55,7 +56,9 @@ without opening the store for use, and `diagnostics` adds live counts and
 PRAGMAs to the same report. Classification reads only (no DDL, no DML, no
 persistent pragma) and opens a cleanly checkpointed WAL store with
 `immutable=1`, so it creates no `-shm`/`-wal` sidecar and needs no write access
-to the directory.
+to the directory. A store with pending WAL frames is read through them, so
+SQLite may create its transient `-shm` index; if write access is impossible, the
+report falls back to the last checkpoint and says the WAL was not read.
 
 Opening for use is a separate sequence with its own states: construct and
 classify, refuse before any write, back up an older store, migrate inside one

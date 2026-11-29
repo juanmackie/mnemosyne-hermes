@@ -20,7 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it forward, and exits `0`/`1`/`2` for ok/attention/blocked. It is read-only:
   it never creates, migrates or rewrites a store, answers when the file cannot
   be opened, and opens a cleanly checkpointed WAL store `immutable=1` so it
-  leaves no `-shm`/`-wal` sidecar and needs no write access to the directory.
+  leaves no `-shm`/`-wal` sidecar and needs no write access to the directory. A
+  store with pending WAL frames is read through them; if that read is impossible
+  (a read-only directory), the report falls back to the last checkpoint and says
+  so instead of reporting the file as unreadable.
 
 ### Fixed
 

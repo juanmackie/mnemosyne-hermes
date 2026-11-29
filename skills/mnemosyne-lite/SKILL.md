@@ -67,7 +67,8 @@ mnemosyne-lite doctor --format json
 `state` is one of `missing`, `empty`, `legacy`, `current`, `newer`,
 `unrecognised`, `foreign`, `not-sqlite`, `locked`; `exit_code` is `0` ok,
 `1` attention (run `init`), `2` blocked (this release will not open it,
-and the file was not modified). `next_actions` holds the command to run.
+and the file was not modified). `next_actions` holds the command or
+instruction that moves it forward.
 `doctor` never writes, so it is safe on a store you do not own yet. Do not
 re-run `recall` to "check" a blocked store: the state will not change.
 

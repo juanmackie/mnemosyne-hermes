@@ -318,7 +318,7 @@ def classify_facts(facts: SchemaFacts, path: str) -> StoreReport:
     return StoreReport(
         path=path,
         state=StoreState.CURRENT,
-        detail=f"{path} is at schema v{SCHEMA_VERSION} and opens for use.",
+        detail=f"{path} is at schema v{SCHEMA_VERSION}, the current schema.",
         schema_version=version,
     )
 
@@ -326,6 +326,9 @@ def classify_facts(facts: SchemaFacts, path: str) -> StoreReport:
 def classify_connection(conn: sqlite3.Connection, path: str) -> StoreReport:
     """Classify an already-open connection. The open-for-use path uses this."""
     return classify_facts(read_facts(conn), path)
+
+
+_READ_ERRORS = (sqlite3.Error, OSError, RuntimeError, ValueError)
 
 
 def _journal_is_wal(path: str) -> bool:
@@ -344,13 +347,25 @@ def _journal_is_wal(path: str) -> bool:
     return len(header) >= 20 and header[18:20] == b"\x02\x02"
 
 
+def _read_report(path: str, busy_timeout_ms: int, *, immutable: bool) -> StoreReport:
+    """Open read-only and classify. Raises only if the file cannot be opened."""
+    query = "?mode=ro&immutable=1" if immutable else "?mode=ro"
+    uri = pathlib.Path(path).resolve().as_uri() + query
+    conn = sqlite3.connect(uri, uri=True, timeout=busy_timeout_ms / 1000)
+    try:
+        return classify_connection(conn, path)
+    finally:
+        conn.close()
+
+
 def inspect(path: str, *, busy_timeout_ms: int = INSPECT_BUSY_TIMEOUT_MS) -> StoreReport:
     """Classify a path read-only, answering for every state instead of raising.
 
-    ``mnemosyne-lite doctor`` calls this. The file is opened ``mode=ro`` (or
-    ``immutable=1`` when a WAL store has no frames to read) so a health check can
-    never create, migrate or rewrite a store; a missing file gets a report, not
-    an exception, because "no store here" is a state.
+    ``mnemosyne-lite doctor`` calls this. It never creates, migrates or rewrites
+    a store, and a missing file gets a report instead of an exception, because
+    "no store here" is a state. A cleanly checkpointed WAL store is read with
+    ``immutable=1``, which leaves no sidecar; a store with pending WAL frames is
+    read through them, and SQLite may then create its transient ``-shm`` index.
     """
     path = os.path.expanduser(str(path))
     exists = os.path.exists(path)
@@ -374,15 +389,11 @@ def inspect(path: str, *, busy_timeout_ms: int = INSPECT_BUSY_TIMEOUT_MS) -> Sto
             exists=True,
             size_bytes=size_bytes,
         )
-    # A cleanly checkpointed WAL store has no -wal file, so there is nothing to
-    # recover; reading it immutable avoids creating -shm/-wal as a side effect.
-    query = "?mode=ro"
-    if _journal_is_wal(path) and not os.path.exists(path + "-wal"):
-        query = "?mode=ro&immutable=1"
+    has_wal_frames = os.path.exists(path + "-wal")
+    immutable = _journal_is_wal(path) and not has_wal_frames
     try:
-        uri = pathlib.Path(path).resolve().as_uri() + query
-        conn = sqlite3.connect(uri, uri=True, timeout=busy_timeout_ms / 1000)
-    except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
+        report = _read_report(path, busy_timeout_ms, immutable=immutable)
+    except _READ_ERRORS as exc:
         return StoreReport(
             path=path,
             state=StoreState.NOT_SQLITE,
@@ -391,8 +402,23 @@ def inspect(path: str, *, busy_timeout_ms: int = INSPECT_BUSY_TIMEOUT_MS) -> Sto
             size_bytes=size_bytes,
             sqlite_error=str(exc),
         )
-    try:
-        report = classify_connection(conn, path)
-    finally:
-        conn.close()
+    if report.state is StoreState.NOT_SQLITE and has_wal_frames:
+        # Pending WAL frames need the -shm index, which a read-only open cannot
+        # create on a read-only filesystem. Without this fallback the file is
+        # reported as "not a database" although only the index is missing. Read
+        # the last checkpoint instead and say so; a false verdict is worse than
+        # a stated caveat. Checkpoints hold committed frames only, so this never
+        # shows uncommitted data.
+        try:
+            checkpointed = _read_report(path, busy_timeout_ms, immutable=True)
+        except _READ_ERRORS:
+            checkpointed = None
+        if checkpointed is not None and checkpointed.state is not StoreState.NOT_SQLITE:
+            report = dataclasses.replace(
+                checkpointed,
+                detail=(
+                    f"{checkpointed.detail} The pending WAL could not be read "
+                    f"({report.sqlite_error}), so this state is from the last checkpoint."
+                ),
+            )
     return dataclasses.replace(report, exists=True, size_bytes=size_bytes)
