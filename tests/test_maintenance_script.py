@@ -7,8 +7,10 @@ not an in-process call that could pass while the CLI is broken.
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -30,13 +32,14 @@ def make_db(path: pathlib.Path, rows: int = 200) -> pathlib.Path:
     return path
 
 
-def run(*args: str) -> subprocess.CompletedProcess:
+def run(*args: str, env: dict | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, str(SCRIPT), *args],
         capture_output=True,
         text=True,
         timeout=120,
         check=False,
+        env={**os.environ, **(env or {})},
     )
 
 
@@ -324,7 +327,6 @@ def make_engine_db(
     working: int = 200,
     embedded: int = 150,
     consolidated: int = 10,
-    vec_episodes: bool = False,
 ) -> pathlib.Path:
     """A store shaped like mnemosyne-memory 3.15.1's BEAM schema, without the engine."""
     con = sqlite3.connect(path)
@@ -377,14 +379,46 @@ def make_engine_db(
         ],
     )
     con.commit()
-    if vec_episodes:
-        # A real vec0 table is unreadable without the extension loaded; the
-        # telemetry probe keys on the name in sqlite_master (virtual tables are
-        # type='table' there), so a plain table stands in for it here.
-        con.execute("CREATE TABLE vec_episodes (rowid INTEGER PRIMARY KEY, embedding BLOB)")
-        con.commit()
     con.close()
     return path
+
+
+def add_vec_tables(
+    path: pathlib.Path,
+    *,
+    vec_working_rowids: tuple[int, ...] = (),
+    vec_episodes_rowids: tuple[int, ...] = (),
+    dim: int = 4,
+) -> pathlib.Path:
+    """Real vec0 tables: only readable once sqlite-vec is loaded on the connection."""
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+    con = sqlite3.connect(path)
+    sqlite_vec.load(con)
+    con.execute(f"CREATE VIRTUAL TABLE vec_working USING vec0(embedding float32[{dim}])")
+    con.execute(f"CREATE VIRTUAL TABLE vec_episodes USING vec0(embedding float32[{dim}])")
+    vector = "[" + ",".join(["0.0"] * dim) + "]"
+    con.executemany(
+        "INSERT INTO vec_working(rowid, embedding) VALUES (?, ?)",
+        [(rowid, vector) for rowid in vec_working_rowids],
+    )
+    con.executemany(
+        "INSERT INTO vec_episodes(rowid, embedding) VALUES (?, ?)",
+        [(rowid, vector) for rowid in vec_episodes_rowids],
+    )
+    con.commit()
+    con.close()
+    return path
+
+
+def without_sqlite_vec(tmp_path: pathlib.Path) -> dict:
+    """A PYTHONPATH entry whose ``sqlite_vec`` raises, i.e. a plain stdlib run."""
+    shadow = tmp_path / "no-sqlite-vec"
+    shadow.mkdir(exist_ok=True)
+    (shadow / "sqlite_vec.py").write_text(
+        "raise ImportError('sqlite_vec is not installed')\n", encoding="utf-8"
+    )
+    existing = os.environ.get("PYTHONPATH")
+    return {"PYTHONPATH": str(shadow) + (os.pathsep + existing if existing else "")}
 
 
 def test_report_surfaces_telemetry_in_one_line(tmp_path):
@@ -431,27 +465,198 @@ def test_verify_stays_quiet_when_no_vectors_exist_at_all(tmp_path):
     assert result.stdout.strip() == ""
 
 
-def test_episodic_coverage_is_omitted_when_sqlite_vec_owns_the_vectors(tmp_path):
-    """With vec_episodes present the engine skips memory_embeddings for episodic rows.
+# --------------------------------------------------------------------------- #
+# Issue #67: a 99% coverage bar, orphan vectors, and the healing commands
+# --------------------------------------------------------------------------- #
+def test_verify_warns_on_a_large_unembedded_gap(tmp_path):
+    """301 unembedded rows out of 6539 is 95% coverage: below the 0.99 bar."""
+    db = make_engine_db(tmp_path / "mnemosyne.db", working=6539, embedded=6238, consolidated=0)
+    result = run("verify", "--db-path", str(db))
+    assert result.returncode == 0, "coverage drift is delivered output, not a failure"
+    assert "working_memory embeddings cover 6238/6539 rows (95%)" in result.stdout
+    assert "301 unembedded" in result.stdout
 
-    Counting the fallback table there reads a healthy store as 0/N, or as partial
-    coverage when a few stale rows remain — so the metric must be omitted and no
-    verify warning may fire.
-    """
-    db = make_engine_db(tmp_path / "mnemosyne.db", embedded=200, vec_episodes=True)
+    telemetry = run("verify", "--db-path", str(db), "--json")
+    payload = json.loads(telemetry.stdout)
+    assert payload["telemetry"]["embedding_coverage"]["working_memory"]["unembedded"] == 301
+
+
+def test_coverage_warn_threshold_is_configurable(tmp_path):
+    db = make_engine_db(tmp_path / "mnemosyne.db", embedded=150)
+    quiet = run("verify", "--db-path", str(db), env={"MNEMOSYNE_EMBEDDING_COVERAGE_WARN": "0.5"})
+    assert quiet.returncode == 0, quiet.stderr
+    assert quiet.stdout.strip() == "", "an install may lower the bar for a small store"
+
+
+def test_gap_error_threshold_turns_the_gap_into_a_failure(tmp_path):
+    db = make_engine_db(tmp_path / "mnemosyne.db", embedded=150)  # 50 unembedded
+    assert run("verify", "--db-path", str(db)).returncode == 0
+    at_threshold = run("verify", "--db-path", str(db), env={"MNEMOSYNE_EMBEDDING_GAP_ERROR": "50"})
+    assert at_threshold.returncode == 1
+    assert "50 unembedded rows (>= MNEMOSYNE_EMBEDDING_GAP_ERROR=50)" in at_threshold.stdout
+    above = run("verify", "--db-path", str(db), env={"MNEMOSYNE_EMBEDDING_GAP_ERROR": "51"})
+    assert above.returncode == 0, above.stdout
+
+
+def test_orphans_are_reported_and_swept_idempotently(tmp_path):
+    db = make_engine_db(tmp_path / "mnemosyne.db", embedded=200, consolidated=200)
+    add_vec_tables(
+        db,
+        vec_working_rowids=(*range(1, 201), 9001),
+        vec_episodes_rowids=(1, 2, 9002),
+    )
     con = sqlite3.connect(db)
-    con.executemany(
-        "INSERT INTO memory_embeddings (memory_id, embedding_json) VALUES (?, '[0.0]')",
-        [("em-1",), ("em-2",)],
+    con.execute(
+        "INSERT INTO memory_embeddings (memory_id, embedding_json) VALUES ('gone-1', '[0.0]')"
     )
     con.commit()
     con.close()
 
-    report = run("report", "--db-path", str(db))
-    assert report.returncode == 0, report.stderr
-    assert "working-embeddings=200/200(100%)" in report.stdout
-    assert "episodic-embeddings" not in report.stdout, "unreadable vec0 rows are not a count"
-
     verify = run("verify", "--db-path", str(db))
     assert verify.returncode == 0, verify.stderr
-    assert verify.stdout.strip() == "", "no false episodic coverage warning"
+    assert "1 orphan memory_embeddings row(s)" in verify.stdout
+    assert "1 orphan vec_working row(s)" in verify.stdout
+    assert "1 orphan vec_episodes row(s)" in verify.stdout
+
+    report = run("report", "--db-path", str(db))
+    assert "memory_embeddings=1" in report.stdout
+    assert "vec_working=1" in report.stdout
+    assert "vec_episodes=1" in report.stdout
+
+    before = db.read_bytes()
+    dry = run("sweep-orphans", "--db-path", str(db), "--dry-run")
+    assert dry.returncode == 0, dry.stderr
+    assert "memory_embeddings=1" in dry.stdout and "vec_working=1" in dry.stdout
+    assert db.read_bytes() == before, "a dry run must not write"
+
+    swept = run("sweep-orphans", "--db-path", str(db))
+    assert swept.returncode == 0, swept.stderr
+    assert "deleted memory_embeddings=1 vec_episodes=1 vec_working=1" in swept.stdout
+
+    con = sqlite3.connect(db)
+    try:
+        assert con.execute("SELECT COUNT(*) FROM memory_embeddings").fetchone()[0] == 200
+        assert con.execute("SELECT COUNT(*) FROM working_memory").fetchone()[0] == 200
+        assert con.execute("SELECT COUNT(*) FROM episodic_memory").fetchone()[0] == 5
+    finally:
+        con.close()
+    ids = run("sweep-orphans", "--db-path", str(db), "--json")
+    assert json.loads(ids.stdout)["orphans"] == {}
+    again = run("sweep-orphans", "--db-path", str(db))
+    assert again.returncode == 0 and again.stdout.strip() == "", "second sweep is a quiet no-op"
+
+
+def test_sweep_orphans_refuses_a_missing_database(tmp_path):
+    missing = tmp_path / "absent.db"
+    result = run("sweep-orphans", "--db-path", str(missing))
+    assert result.returncode == 1
+    assert "no database" in result.stderr
+    assert not missing.exists()
+
+
+def test_episodic_coverage_comes_from_vec_episodes_when_loadable(tmp_path):
+    """Issue #67 item 5: the vec0 table owns episodic vectors, so count there."""
+    db = make_engine_db(tmp_path / "mnemosyne.db", embedded=200, consolidated=200)
+    add_vec_tables(db, vec_working_rowids=tuple(range(1, 201)), vec_episodes_rowids=(1, 2, 3))
+    report = run("report", "--db-path", str(db))
+    assert report.returncode == 0, report.stderr
+    assert "episodic-embeddings=3/5(60%)" in report.stdout
+    assert "episodic-unembedded=2" in report.stdout
+
+
+def test_plain_stdlib_runs_cleanly_without_sqlite_vec(tmp_path):
+    """A cron interpreter with no sqlite_vec must not fail on a vec0 store."""
+    db = make_engine_db(tmp_path / "mnemosyne.db", embedded=200, consolidated=200)
+    add_vec_tables(db, vec_working_rowids=(*range(1, 201), 9001), vec_episodes_rowids=(1, 9002))
+    env = without_sqlite_vec(tmp_path)
+
+    report = run("report", "--db-path", str(db), env=env)
+    assert report.returncode == 0, report.stderr
+    assert "working-embeddings=200/200(100%)" in report.stdout
+    assert "vec_working=" not in report.stdout and "vec_episodes=" not in report.stdout
+
+    verify = run("verify", "--db-path", str(db), env=env)
+    assert verify.returncode == 0, verify.stderr
+    assert "vec_working" not in verify.stdout, "an unreadable vec0 table is not a count"
+
+    dry = run("sweep-orphans", "--db-path", str(db), "--dry-run", env=env)
+    assert dry.returncode == 0, dry.stderr
+    assert "vec_working" not in dry.stdout
+    sweep = run("sweep-orphans", "--db-path", str(db), env=env)
+    assert sweep.returncode == 0, sweep.stderr
+    assert "vec_" not in sweep.stdout
+
+
+def test_majority_embedding_model_mismatch_fails_verify(tmp_path):
+    db = make_engine_db(tmp_path / "mnemosyne.db", embedded=200, consolidated=200)
+    con = sqlite3.connect(db)
+    con.execute("UPDATE memory_embeddings SET model = 'BAAI/bge-small-en-v1.5' WHERE rowid <= 50")
+    con.execute("UPDATE memory_embeddings SET model = 'other/legacy-model' WHERE rowid > 50")
+    con.commit()
+    con.close()
+
+    result = run("verify", "--db-path", str(db))
+    assert result.returncode == 1, "a majority mismatch makes every recall score garbage"
+    assert "150/200 stored embeddings use a model other than the active" in result.stdout
+    assert "other/legacy-model" in result.stdout and "reindex" in result.stdout
+
+    matching = run(
+        "verify", "--db-path", str(db), env={"MNEMOSYNE_EMBEDDING_MODEL": "other/legacy-model"}
+    )
+    assert matching.returncode == 0, matching.stdout
+    assert matching.stdout.strip() == "", "the active model agreeing makes the store coherent"
+
+
+def test_active_embedding_model_is_read_from_the_engine_config(tmp_path):
+    store = tmp_path / "hermes" / "mnemosyne" / "data"
+    store.mkdir(parents=True)
+    db = make_engine_db(store / "mnemosyne.db", embedded=200, consolidated=200)
+    con = sqlite3.connect(db)
+    con.execute("UPDATE memory_embeddings SET model = 'custom/local-model'")
+    con.commit()
+    con.close()
+    (store.parent / "config.yaml").write_text(
+        "# engine configuration\nembedding_model: custom/local-model\n", encoding="utf-8"
+    )
+    result = run("verify", "--db-path", str(db))
+    assert result.returncode == 0, result.stdout
+    assert result.stdout.strip() == ""
+
+    (store.parent / "config.yaml").write_text(
+        "embedding_model: BAAI/bge-small-en-v1.5  # reverted\n", encoding="utf-8"
+    )
+    reverted = run("verify", "--db-path", str(db))
+    assert reverted.returncode == 1
+    assert "custom/local-model" in reverted.stdout
+
+
+# --------------------------------------------------------------------------- #
+# Issue #67 item 4: engine-side backfill, guarded like every other engine call
+# --------------------------------------------------------------------------- #
+def test_backfill_refuses_missing_db_and_nonstandard_name(tmp_path):
+    missing = tmp_path / "mnemosyne.db"
+    result = run("backfill", "--db-path", str(missing))
+    assert result.returncode == 1
+    assert "no database" in result.stderr
+    assert not missing.exists(), "backfill must never let the engine create a store"
+
+    custom = make_db(tmp_path / "custom.db")
+    wrong_name = run("backfill", "--db-path", str(custom))
+    assert wrong_name.returncode == 78
+    assert "mnemosyne.db" in wrong_name.stderr
+
+
+def test_backfill_reports_a_missing_engine_function(tmp_path):
+    """The probe runs under the engine interpreter and its refusal is surfaced."""
+    beam = pytest.importorskip("mnemosyne.core.beam")
+    if hasattr(beam, "backfill_missing_embeddings"):
+        pytest.skip("this engine build provides backfill_missing_embeddings")
+    engine = shutil.which("mnemosyne")
+    if not engine or not pathlib.Path(engine).with_name("python").exists():
+        pytest.skip("engine CLI with a sibling interpreter is not installed")
+
+    db = make_engine_db(tmp_path / "mnemosyne.db", embedded=10)
+    result = run("backfill", "--db-path", str(db), "--dry-run", env={"MNEMOSYNE_CLI": engine})
+    assert result.returncode == 78, result.stdout + result.stderr
+    assert "backfill_missing_embeddings" in result.stderr
+    assert "reindex" in result.stderr, "the refusal names what to do instead"

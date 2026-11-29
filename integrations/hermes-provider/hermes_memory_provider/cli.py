@@ -548,6 +548,173 @@ def _embedding_dim_mismatch_note(db_path: str | None) -> str | None:
     )
 
 
+def _embedding_config_model(config: Path) -> str | None:
+    """Top-level ``embedding_model`` from an engine config, without a YAML loader.
+
+    LOCAL PATCH: P61 doctor must answer this in a bare venv, where no YAML
+    loader is installed (``configuration._yaml_safe_load`` would fail).
+    """
+    try:
+        lines = config.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return None
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#") or raw[:1].isspace():
+            continue
+        key, separator, tail = stripped.partition(":")
+        if not separator or key.strip() != "embedding_model":
+            continue
+        value = tail.split(" #")[0].strip()
+        if len(value) >= 2 and value[:1] in "'\"" and value[-1] == value[:1]:
+            value = value[1:-1]
+        if value:
+            return value
+    return None
+
+
+def _active_embedding_model(db: Path | None) -> str:
+    """LOCAL PATCH: P61 engine precedence: env > config.yaml > engine default."""
+    env = os.environ.get("MNEMOSYNE_EMBEDDING_MODEL", "").strip()
+    if env:
+        return env
+    candidates = []
+    if db is not None:
+        candidates.append(db.parent.parent / "config.yaml")
+    data_dir = os.environ.get("MNEMOSYNE_DATA_DIR", "").strip()
+    if data_dir:
+        candidates.append(Path(data_dir).expanduser() / "config.yaml")
+    for config in candidates:
+        value = _embedding_config_model(config)
+        if value:
+            return value
+    return "BAAI/bge-small-en-v1.5"
+
+
+def _sqlite_count(conn, sql: str) -> int | None:
+    try:
+        return int(conn.execute(sql).fetchone()[0])
+    except Exception:
+        return None
+
+
+def _embedding_store_health(db_path: str | None) -> tuple[str | None, list[str]]:
+    """Read-only embedding-store health: a model-drift gate and coverage notes.
+
+    LOCAL PATCH: P61 every query runs on a ``mode=ro`` connection built the same
+    way as P60's dimension check, so doctor can never create or mutate the
+    store. Returns ``(model_mismatch, notes)``: the mismatch is a critical
+    failure because vectors from another model make recall silently meaningless;
+    the notes are informational (coverage gap, orphan rows) and never gate the
+    exit code.
+    """
+    if not db_path:
+        return None, []
+    target = Path(db_path).expanduser()
+    if not target.is_file():
+        return None, []
+    import sqlite3
+    from urllib.parse import quote
+
+    resolved = target.resolve().as_posix()
+    if not resolved.startswith("/"):
+        resolved = "/" + resolved
+    uri = f"file:{quote(resolved, safe='/:')}?mode=ro"
+    conn = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        tables = {
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        if "memory_embeddings" not in tables:
+            return None, []
+        return _embedding_model_mismatch(conn, target), _embedding_store_notes(conn, tables)
+    except sqlite3.Error:
+        return None, []
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _embedding_model_mismatch(conn, target: Path) -> str | None:
+    """LOCAL PATCH: P61 name the drift when most stored vectors are foreign."""
+    try:
+        counted = conn.execute(
+            "SELECT model, COUNT(*) FROM memory_embeddings "
+            "WHERE model IS NOT NULL AND model != '' GROUP BY model"
+        ).fetchall()
+    except Exception:
+        return None
+    counts = {str(model): int(count) for model, count in counted}
+    total = sum(counts.values())
+    if not total:
+        return None
+    active = _active_embedding_model(target)
+    matching = counts.get(active, 0)
+    mismatched = total - matching
+    if mismatched <= matching:
+        return None
+    majority = max(counts, key=lambda name: counts[name])
+    return (
+        f"{mismatched}/{total} stored embeddings were built by '{majority}' but the "
+        f"active model is '{active}'; run `mnemosyne reindex`"
+    )
+
+
+def _embedding_store_notes(conn, tables: set[str]) -> list[str]:
+    """LOCAL PATCH: P61 coverage-gap and orphan counts, never fatal."""
+    notes = []
+    if "working_memory" not in tables:
+        return notes
+    total = _sqlite_count(conn, "SELECT COUNT(*) FROM working_memory")
+    covered = _sqlite_count(
+        conn,
+        "SELECT COUNT(DISTINCT wm.id) FROM working_memory wm "
+        "JOIN memory_embeddings me ON me.memory_id = wm.id",
+    )
+    if total is None or covered is None:
+        return notes
+    unembedded = total - covered
+    if covered and unembedded and (covered / total < 0.99 or unembedded >= 50):
+        notes.append(
+            f"embedding coverage: {covered}/{total} working rows "
+            f"({covered / total:.1%}), unembedded={unembedded}; "
+            "run `mnemosyne-maintain.py backfill --dry-run`"
+        )
+    owners = [name for name in ("working_memory", "episodic_memory") if name in tables]
+    clauses = " AND ".join(
+        f"NOT EXISTS (SELECT 1 FROM {name} AS live WHERE live.id = me.memory_id)"
+        for name in owners
+    )
+    orphans = _sqlite_count(
+        conn, f"SELECT COUNT(*) FROM memory_embeddings me WHERE {clauses}"
+    )
+    if orphans:
+        notes.append(
+            f"{orphans} orphan memory_embeddings row(s); "
+            "run `mnemosyne-maintain.py sweep-orphans --dry-run`"
+        )
+    if "vec_working" in tables:
+        try:
+            import sqlite_vec
+
+            sqlite_vec.load(conn)
+        except Exception:
+            return notes
+        vec_orphans = _sqlite_count(
+            conn,
+            "SELECT COUNT(*) FROM vec_working AS vw "
+            "LEFT JOIN working_memory AS wm ON wm.rowid = vw.rowid "
+            "WHERE wm.rowid IS NULL",
+        )
+        if vec_orphans:
+            notes.append(
+                f"{vec_orphans} orphan vec_working row(s); "
+                "run `mnemosyne-maintain.py sweep-orphans --dry-run`"
+            )
+    return notes
+
+
 def register_cli(subparser):
     """Register CLI subcommands for ``hermes mnemosyne``."""
     mn_cmds = subparser.add_subparsers(dest="mnemosyne_cmd")
@@ -1104,6 +1271,13 @@ def mnemosyne_command(args):
         critical.append(("DB resolved + writable", ok_db, db_detail))
         ok_int, int_detail = _db_integrity(db_path)
         critical.append(("DB integrity", ok_int, int_detail))
+        # LOCAL PATCH: P61 an embedding store built by another model is a
+        # correctness failure, not a note: every recall would score across
+        # models. Coverage gaps and orphan vectors stay informational.
+        model_mismatch, embedding_notes = _embedding_store_health(db_path)
+        if model_mismatch:
+            critical.append(("embedding model matches store", False, model_mismatch))
+        notes.extend(embedding_notes)
         plugin_link = Path(hermes_home) / "plugins" / "mnemosyne"
         if plugin_link.exists():
             ok_prov, prov_msg = check_provider_provenance(plugin_link)
