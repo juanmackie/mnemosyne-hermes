@@ -10,7 +10,7 @@ is refused until its patches have been audited.
 
 | Patch | Behavior |
 | --- | --- |
-| `core-beam.py.patch` | Update, get, invalidate, and forget use the existing scope helpers with one runtime snapshot and matching binds. Global working rows are editable across sessions. Successful updates clear recall caches; FTS/vector refresh stays intact. Remember dedup remains session-local, with a comment explaining that boundary. Entity recall extracts capped candidate phrases instead of fuzzy-matching the raw query string, then unions per-candidate matches (raw query kept as the fallback when extraction yields nothing). Dense scores are calibrated cosines, and vector-only working rows are recall candidates; see the calibrated-vector section below. |
+| `core-beam.py.patch` | Update, get, invalidate, and forget use the existing scope helpers with one runtime snapshot and matching binds. Global working rows are editable across sessions. Successful updates clear recall caches; FTS/vector refresh stays intact. Remember dedup remains session-local, with a comment explaining that boundary. Entity recall extracts capped candidate phrases instead of fuzzy-matching the raw query string, then unions per-candidate matches (raw query kept as the fallback when extraction yields nothing). Dense scores are calibrated cosines, and vector-only working rows are recall candidates; see the calibrated-vector section below. Vector coverage counts every working row, and the missing or orphaned vectors it exposes can be backfilled or swept. |
 | `core-config.py.patch` | `config.yaml` is written and read as UTF-8 on every platform. The seed header contains an em dash; written through the locale encoding on Windows it landed as a cp1252 byte that the UTF-8 readers (this module and the Hermes provider) then refused to decode. A file an older release wrote in the locale encoding is still read once through that encoding, so an upgrade keeps its values. |
 | `core-entities.py.patch` | Entity fuzzy-match keeps its exact match set with a content-aware pre-filter and a threshold-bounded banded Levenshtein: substring containment selects the loose prefix bound, other pairs are capped at length-ratio (disjoint alphabets score 0), and the surviving matrix aborts outside a Ukkonen band of ±max_dist. Long queries no longer fan out to hundreds of full Python matrices per recall. |
 | `core-memory.py.patch` | The wrapper reports BEAM update success. BEAM authorizes the mutation; an existing legacy mirror is updated through the same connection and deferred transaction. Missing legacy rows do not turn a successful BEAM edit into `not_found`; denied IDs and rolled-back edits emit no wrapper update event. |
@@ -18,7 +18,7 @@ is refused until its patches have been audited.
 | `core-llm-conflict-detector.py.patch` | Optional consolidation lock coordination yields during conflict-model calls and retains protection for cost logging. |
 | `core-polyphonic-recall.py.patch` | The polyphonic vector voice scores with the shared calibrated distance-to-cosine helper, maps cosine onto [0, 1] like its numpy fallback, and reports `cosine_similarity` in its metadata. |
 | `core-recall-diagnostics.py.patch` | The explain trace tolerates `dense_score: null` when no vector candidate scored a row, and carries the cross-tier dedup decisions in `dedup_decisions`. |
-| `diagnose.py.patch` | Provider diagnostics accept an explicit store and profile log directory instead of deriving another database from the environment. |
+| `diagnose.py.patch` | Provider diagnostics accept an explicit store and profile log directory instead of deriving another database from the environment. They report working-memory rows with no vector at all, vectors whose memory row is gone, and episodic rows missing from `vec_episodes`, and fail `embedding_model_match` when most stored vectors came from a model other than the active one. |
 | `dr-recovery.py.patch` | Backup/restore gzips the raw SQLite page image from `sqlite3.backup()` instead of an `iterdump()` SQL-text dump, so vec0 shadow tables survive the round trip. Restore sniffs the payload and still accepts legacy SQL-text dumps. The pre-restore emergency copy also uses `sqlite3.backup()`, so uncheckpointed WAL frames survive it. Return shapes, filenames, and the metadata sidecar are unchanged. |
 
 P31 removes import-time default database initialization from `core.memory`.
@@ -153,6 +153,36 @@ reads up to about 0.07 high. The `bit` path is coarser still: sign bits carry
 far less signal, and its linear map is exact only at cosine 1, 0 and -1. Use
 the scores for ranking within a tier, not as calibrated probabilities.
 
+### Vector store coverage, backfill and orphan safety (#65, #67)
+
+`beam.vec_working_coverage()` counts every `working_memory` row as its
+denominator. A row with no vector at all is therefore a reported gap
+(`unembedded`, equal to `unbackfillable`), not a smaller denominator:
+`status` is `partial` whenever a working row has no vector or a source vector
+has no `vec_working` mirror, so it can no longer read `complete` while rows are
+missing. It also counts episodic coverage (`vec_episodes` rows missing from
+`episodic_memory` and the reverse) and `memory_embeddings` rows whose memory
+row is gone.
+
+`beam.backfill_missing_embeddings(conn=..., db_path=..., batch_size=...,
+dry_run=..., include_mismatched_model=..., db_lock=...)` embeds the working and
+episodic rows that have no vector, then mirrors existing `memory_embeddings`
+rows into `vec_working`. It never rewrites `content`, verifies each row still
+holds the same text before writing its vector, commits per batch so an
+interrupted run resumes, holds `db_lock` only around SQLite work, and raises
+instead of creating a database that does not exist. `dry_run` reports the plan
+without loading the model.
+
+`beam.sweep_orphan_vectors()` deletes only rows with no owner in `vec_working`,
+`vec_episodes` and `memory_embeddings`, in one transaction, idempotently.
+`_trim_working_memory()` deletes the vector, annotation and embedding rows of
+the rows it trims in the same transaction instead of leaving them behind.
+Every `working_memory` insert (`remember`, `remember_batch`,
+`import_from_dict`) clears any `vec_working` row at its assigned rowid first,
+because SQLite re-issues a deleted highest rowid: without that delete, a new
+row could inherit the previous row's vector when its own embedding is skipped
+or fails.
+
 ### Episodic degradation preservation guard (on by default)
 
 `MNEMOSYNE_DEGRADE_VERIFY` applies a key-token check to each tier-1→2 and tier-2→3 degradation step before the engine rewrites an episodic row in place. A key token is any run of letters and digits that contains a digit or a capital letter (identifiers, numbers, versions, names). After the tier's compression (LLM or keyless truncation), every key token of the stored content must still appear in the compressed text. A step that drops one is cancelled: it is counted in the `coverage_rejected` field of the degradation report (or `coverage_guard: not_evaluated` under `dry_run`), and the row stays at its current tier with its recall weight unchanged. Lowercase prose is not checked, so truncation that drops only prose is allowed. The check does not split groups, retry, or write new rows. It is a deterministic text check, not proof that compression preserved meaning, and it cannot recover content already lost by earlier transitions. Set `MNEMOSYNE_DEGRADE_VERIFY=0` to restore the unguarded in-place rewrite behavior.
@@ -198,6 +228,7 @@ python scripts/apply_engine_patches.py
 MNEMOSYNE_REQUIRE_ENGINE=1 python tests/test_provider_engine_contract.py
 python tests/test_engine_patches.py
 python tests/test_engine_vector_scoring_and_dedup.py
+python tests/test_engine_vector_coverage.py
 ```
 
 The applier reads distribution metadata without importing engine modules or
@@ -222,7 +253,10 @@ multi-term recall regression and left `main` red for two weeks. The digest
 checks cannot catch this on their own: a dropped hunk still produces a
 self-consistent source/patch pair. `tests/test_engine_recall_scope.py` is the
 behavioural gate that would have caught it; `./test-all.sh` runs it on the same
-lane as the patch audit.
+lane as the patch audit. `tests/test_engine_vector_coverage.py` is
+the same gate for the vector-store hunks: it reconstructs the audited originals,
+applies these diffs, and asserts coverage, backfill, orphan, trim and rowid-reuse
+behaviour against a real engine.
 
 To restore the audited originals:
 

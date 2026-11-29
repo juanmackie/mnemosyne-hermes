@@ -83,7 +83,21 @@ python3 $S backup -v                   # snapshot + integrity check + retention
 python3 $S consolidate -v              # tier consolidation, database-wide
 python3 $S hygiene -v                  # noise audit, report only
 python3 $S compact -v                  # VACUUM if freelist > 20%; --force to test
+python3 $S sweep-orphans -v            # delete vectors whose memory row is gone
+python3 $S backfill -v                 # embed rows that have no vector yet
 ```
+
+`sweep-orphans` deletes only vector rows whose memory row no longer exists,
+in `vec_working`, `vec_episodes` and `memory_embeddings`, and nothing else. A
+second run deletes zero. `backfill` asks the engine to embed the rows that have
+none and to mirror the vectors it already has; it never rewrites a row's
+content, skips a row that changed while its batch was embedding, and commits
+per batch so an interrupted run resumes where it stopped. `--dry-run` prints
+the plan and loads no model; `--include-mismatched-model` also re-embeds
+vectors left behind by a previous embedding model, which is the defect the
+engine's diagnose check reports. Neither command can create a database, and
+neither summarises or reindexes every row -- that stays the deliberate
+`mnemosyne reindex`.
 
 The database is resolved exactly as the provider resolves it: `--db-path`, then
 `memory.mnemosyne.db_path` in the Hermes config, then `MNEMOSYNE_DB_PATH`, then
@@ -179,6 +193,8 @@ alarming but is normal; the warning is a checkpoint hint, not corruption.
   or to an agent with the user in the loop.
 - **No vector reindex.** `mnemosyne reindex` is expensive and model-dependent;
   run it deliberately when the embedding model changes.
+  `backfill` is the bounded alternative: it fills the gaps it can see and leaves
+  every stored vector it cannot improve, with the content and rows untouched.
 - **No network calls.** Nothing is uploaded, and no key is required.
 
 ## Windows
