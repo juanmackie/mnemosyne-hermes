@@ -752,3 +752,14 @@ doctor hash audit is unavailable. Regression coverage is in
 | Behaviour | When `MNEMOSYNE_EMBEDDING_DIM` is set and the resolved DB exists, `doctor` inspects `sqlite_master` read-only (`mode=ro`) for `vec_working`/`vec_episodes` vector dimensions and emits an informational `[note]` naming any mismatch and `mnemosyne reindex`. Never creates files, writes to the DB, or changes the exit code. |
 | Verification | `tests/test_provider_db_path.py` covers matching, mismatching, unset, and missing-DB cases. |
 | Upstream | Not sent. |
+
+### P61 — doctor read-only embedding-store health (model drift, coverage, orphans)
+
+| | |
+| --- | --- |
+| File | `hermes_memory_provider/cli.py` (`_active_embedding_model`, `_embedding_store_health`, `_embedding_model_mismatch`, `_embedding_store_notes`, `doctor`) |
+| Date | 2026-11-29 |
+| Reason | Issue #65: after an embedding-model switch the store keeps vectors from the old model, and recall scores across models without any visible error. Issue #67: coverage gaps and orphan vector rows are equally invisible from `doctor`. |
+| Behaviour | `doctor` opens the resolved store read-only (`mode=ro`, the same pattern as P60) and compares the `memory_embeddings.model` distribution against the engine's active model (`MNEMOSYNE_EMBEDDING_MODEL` or `BAAI/bge-small-en-v1.5`, matching `mnemosyne.core.embeddings._DEFAULT_MODEL`). When the majority of stored vectors disagree with the active model it adds a critical `[FAIL] embedding model matches store` check, so `doctor --no-fix` exits 1. When embeddable working rows (non-empty content) are unembedded (< 99% coverage or >= 50 rows) or orphan `memory_embeddings`/`vec_working` rows exist (the vec0 count only when `sqlite_vec` loads), it prints a `[note]` naming the counts and the `mnemosyne-maintain.py` command that inspects or heals them. Never creates the store, never writes to it, and never changes the exit code for a note. |
+| Verification | `tests/test_provider_db_path.py` covers majority mismatch (exit 1, store byte-identical), a matching model passing, coverage/orphan notes, and a missing store or missing `memory_embeddings` staying silent. `python tests/test_vendored_provider.py` gates the snapshot hash. |
+| Upstream | Not sent. |

@@ -27,9 +27,9 @@
       "lines": 390
     },
     "hermes_memory_provider/cli.py": {
-      "sha256": "Tmb_L-BKPOb6zxqD4pvkzZb0Xx9neWiP7dFMq66F8Aw",
-      "bytes": 68130,
-      "lines": 1479
+      "sha256": "eYK4dfcIWDOmw0tKGRfkpfCp446Yw2-2jE-rwBIRXdE",
+      "bytes": 73640,
+      "lines": 1622
     },
     "hermes_memory_provider/hermes_llm_adapter.py": {
       "sha256": "FpY393NdH7q0T1fchBSFzOwhB8Ph8DNyMOAQwQVe1Lw",
@@ -140,7 +140,8 @@
       "P46 doctor identifies the interpreter and package on engine import failure",
       "P47 doctor's fix path re-applies the audited engine patches to the generation it runs under (post-PM-rebuild repair); --no-fix and scripts/update.sh never write",
       "P56 doctor notes a running gateway that predates the engine on disk (informational, never gates exit)",
-      "P60 doctor read-only embedding-dimension mismatch note (informational, never gates exit)"
+      "P60 doctor read-only embedding-dimension mismatch note (informational, never gates exit)",
+      "P61 doctor read-only embedding-store health: majority embedding-model mismatch is a critical failure, coverage gap and orphan vector rows are notes (Issues #65/#67)"
     ],
     "hermes_memory_provider/pyproject.toml": [
       "P25 local directory-plugin dependency declaration for Hermes PM, using the unchanged audited engine pin"

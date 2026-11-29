@@ -1008,6 +1008,147 @@ def test_embedding_dim_mismatch_note_detects_drift_read_only():
         assert db.read_bytes() == before, "dimension check must not mutate the database"
 
 
+# --------------------------------------------------------------------------- #
+# P61 doctor: read-only embedding-store health (Issues #65 and #67)
+# --------------------------------------------------------------------------- #
+def _embedding_store(
+    path: pathlib.Path,
+    *,
+    working: int = 200,
+    embedded: int = 200,
+    model: str = "BAAI/bge-small-en-v1.5",
+    orphans: int = 0,
+) -> pathlib.Path:
+    """Engine-shaped store: working rows, their vectors, and optional orphans."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path)
+    con.executescript(
+        """
+        CREATE TABLE working_memory (id TEXT PRIMARY KEY, content TEXT NOT NULL);
+        CREATE TABLE episodic_memory (rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+                                      id TEXT UNIQUE NOT NULL, content TEXT NOT NULL);
+        CREATE TABLE memory_embeddings (memory_id TEXT PRIMARY KEY,
+                                        embedding_json TEXT NOT NULL, model TEXT);
+        """
+    )
+    con.executemany(
+        "INSERT INTO working_memory (id, content) VALUES (?, 'note')",
+        [(f"wm-{index}",) for index in range(working)],
+    )
+    con.executemany(
+        "INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, '[0.0]', ?)",
+        [(f"wm-{index}", model) for index in range(embedded)],
+    )
+    con.executemany(
+        "INSERT INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, '[0.0]', ?)",
+        [(f"gone-{index}", model) for index in range(orphans)],
+    )
+    con.commit()
+    con.close()
+    return path
+
+
+def _doctor_no_fix(home: pathlib.Path, db_path: pathlib.Path, env: dict | None = None):
+    """Run `doctor --no-fix` with the engine-facing checks stubbed out."""
+    import io
+    from contextlib import redirect_stdout
+
+    (home / "plugins" / "mnemosyne").mkdir(parents=True, exist_ok=True)
+    engine = types.ModuleType("mnemosyne")
+    engine.__file__ = "/engine/mnemosyne/__init__.py"
+    core = types.ModuleType("mnemosyne.core")
+    core.__path__ = []
+    beam = types.ModuleType("mnemosyne.core.beam")
+    args = types.SimpleNamespace(mnemosyne_cmd="doctor", no_fix=True, dry_run=False)
+    environ = {
+        "HERMES_HOME": str(home),
+        "MNEMOSYNE_DB_PATH": str(db_path),
+        "MNEMOSYNE_DATA_DIR": "",
+        "MNEMOSYNE_EMBEDDING_MODEL": "",
+    }
+    environ.update(env or {})
+    output = io.StringIO()
+    with (
+        patch.dict(
+            sys.modules,
+            {"mnemosyne": engine, "mnemosyne.core": core, "mnemosyne.core.beam": beam},
+        ),
+        patch.dict(os.environ, environ),
+        patch.object(cli_mod, "_engine_package_file", return_value=engine.__file__),
+        patch.object(cli_mod, "_engine_distribution_matches", return_value=(True, "installed")),
+        patch.object(cli_mod, "_engine_accepts_seed_config", return_value=(True, "patched")),
+        patch.object(cli_mod, "_engine_patch_audit", return_value=(True, "audited")),
+        patch.object(cli_mod, "_provider_registration_count", return_value=(1, "")),
+        patch.object(cli_mod, "_db_writable", return_value=(True, "ok")),
+        patch.object(cli_mod, "_db_integrity", return_value=(True, "ok")),
+        patch.object(cli_mod, "check_provider_provenance", return_value=(True, "verified copy")),
+        redirect_stdout(output),
+    ):
+        try:
+            code = cli_mod.mnemosyne_command(args)
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 1
+    return code or 0, output.getvalue()
+
+
+def test_doctor_fails_on_majority_embedding_model_mismatch():
+    with tempfile.TemporaryDirectory() as tmp:
+        home = pathlib.Path(tmp) / "hermes"
+        db = _embedding_store(
+            pathlib.Path(tmp) / "mnemosyne/data/store.db", model="other/legacy-model"
+        )
+        before = db.read_bytes()
+        code, output = _doctor_no_fix(home, db)
+        assert code == 1, output
+        assert "[FAIL] embedding model matches store" in output, output
+        assert "other/legacy-model" in output and "MNEMOSYNE reindex".lower() in output.lower()
+        assert db.read_bytes() == before, "doctor must never write to the store"
+
+
+def test_doctor_passes_when_the_embedding_model_matches():
+    with tempfile.TemporaryDirectory() as tmp:
+        home = pathlib.Path(tmp) / "hermes"
+        db = _embedding_store(pathlib.Path(tmp) / "mnemosyne/data/store.db")
+        code, output = _doctor_no_fix(home, db)
+        assert code == 0, output
+        assert "embedding model matches store" not in output
+
+        stored = _embedding_store(
+            pathlib.Path(tmp) / "other/mnemosyne/data/store.db", model="custom/local-model"
+        )
+        code, output = _doctor_no_fix(
+            home, stored, env={"MNEMOSYNE_EMBEDDING_MODEL": "custom/local-model"}
+        )
+        assert code == 0, output
+        assert "embedding model matches store" not in output
+
+
+def test_doctor_notes_unembedded_rows_and_orphan_embeddings():
+    with tempfile.TemporaryDirectory() as tmp:
+        home = pathlib.Path(tmp) / "hermes"
+        db = _embedding_store(
+            pathlib.Path(tmp) / "mnemosyne/data/store.db", embedded=120, orphans=2
+        )
+        before = db.read_bytes()
+        code, output = _doctor_no_fix(home, db)
+        assert code == 0, output
+        assert "unembedded=80" in output, output
+        assert "120/200 working rows" in output
+        assert "2 orphan memory_embeddings row(s)" in output, output
+        assert "sweep-orphans --dry-run" in output
+        assert db.read_bytes() == before, "coverage notes are read-only"
+
+
+def test_embedding_store_health_is_silent_without_a_store_or_vectors():
+    health = _module_attr(cli_mod, "_embedding_store_health")
+    with tempfile.TemporaryDirectory() as tmp:
+        assert health(None) == (None, [])
+        assert health(str(pathlib.Path(tmp) / "missing.db")) == (None, [])
+        bare = pathlib.Path(tmp) / "bare.db"
+        sqlite3.connect(bare).execute("CREATE TABLE memories (id TEXT)").connection.close()
+        assert health(str(bare)) == (None, [])
+
+
 if __name__ == "__main__":
     tests = [
         test_db_path_from_env,
@@ -1053,6 +1194,10 @@ if __name__ == "__main__":
         test_recall_keeps_results_when_one_label_has_no_matchable_tokens,
         test_recall_falls_back_when_metadata_json_is_deeply_nested,
         test_embedding_dim_mismatch_note_detects_drift_read_only,
+        test_doctor_fails_on_majority_embedding_model_mismatch,
+        test_doctor_passes_when_the_embedding_model_matches,
+        test_doctor_notes_unembedded_rows_and_orphan_embeddings,
+        test_embedding_store_health_is_silent_without_a_store_or_vectors,
     ]
     for fn in tests:
         fn()

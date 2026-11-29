@@ -1,0 +1,40 @@
+--- a/core/recall_diagnostics.py
++++ b/core/recall_diagnostics.py
+@@ -64,6 +64,9 @@
+         self.embedding = {"available": False, "computed": False}
+         self.stages: List[Dict[str, Any]] = []
+         self.candidates: List[Dict[str, Any]] = []
++        # LOCAL PATCH: one entry per cross-tier dedup decision. A dropped
++        # working row appears as {"dropped_wm_id", "kept_ep_id", "reason"}.
++        self.dedup_decisions: List[Dict[str, Any]] = []
+         self.truncated_count = 0
+ 
+     def set_embedding(self, *, available: bool, computed: bool) -> None:
+@@ -84,13 +87,17 @@
+         if tier == "working":
+             if result.get("fts_score", 0.0) > 0:
+                 return "wm_fts"
+-            if result.get("dense_score", 0.0) > 0:
++            # LOCAL PATCH: `dense_score` is None when no vector candidate
++            # scored the row, which means "not computed", not "orthogonal".
++            if (result.get("dense_score") or 0.0) > 0:
+                 return "wm_vec"
+             return "wm_fallback"
+         if tier == "episodic":
+             if result.get("fts_score", 0.0) > 0:
+                 return "em_fts"
+-            if result.get("dense_score", 0.0) > 0:
++            # LOCAL PATCH: `dense_score` is None when no vector candidate
++            # scored the row, which means "not computed", not "orthogonal".
++            if (result.get("dense_score") or 0.0) > 0:
+                 return "em_vec"
+             return "em_fallback"
+         return str(tier)
+@@ -126,6 +133,7 @@
+             "embedding": self.embedding,
+             "stages": self.stages,
+             "candidates": self.candidates,
++            "dedup_decisions": self.dedup_decisions,
+             "truncation": {"top_k": self.top_k, "dropped_count": self.truncated_count},
+         }
+ 

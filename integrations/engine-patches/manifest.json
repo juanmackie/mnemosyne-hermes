@@ -4,9 +4,10 @@
     "core/beam.py": {
       "original_sha256": "00d79c0642a01b666473fd6e36749ed012802930ea8694eb24f3b17593a20aa0",
       "patch": "core-beam.py.patch",
-      "patch_sha256": "be68bbfc9fa2224d09c6de3408c421285e404ee9ee9ddfaf9cd5b9a33f62cf06",
-      "patched_sha256": "daf870115d2f6fd3defab8d953d7e5e6a7cdd20a09d0dc40331decc7b963229a",
+      "patch_sha256": "11b18c83caacb9e807f6a6517e31d02800ca33b025cca01f8044886ced3c1557",
+      "patched_sha256": "2301bd21ca611c503769346fca541cd15a7c41b69e633320fded10b5a1bee684",
       "previous_patched_sha256": [
+        "daf870115d2f6fd3defab8d953d7e5e6a7cdd20a09d0dc40331decc7b963229a",
         "d19a27c6a9ae60e70f37f4e5c3e4d6e56a238c2fc56dc5fad9e8e888191ba4da",
         "287e030cc7f45aa0db3f4c7a00c742bd4de699c5e9af6e68ba35fd25c0608836",
         "57ab22ac07e26d99823e2d8809a247ce071acdfbd42b17740222e17222bf32da",
@@ -61,11 +62,26 @@
         "e2a0e57068d82e7c1a7384200a30d2ea542ec76e1655d4a5ed5b45dbb51678a2"
       ]
     },
+    "core/polyphonic_recall.py": {
+      "original_sha256": "09bf00393f777de785fa864f8272d5c01c70a6c86862e1462975a44a5c997689",
+      "patch": "core-polyphonic-recall.py.patch",
+      "patch_sha256": "a7427f16a2443de071579cbca4ad3dc5b4b08073f17eeb7be31f6519418b3400",
+      "patched_sha256": "0c1b8271c69340058e3f6ccc41b6fba5f89456d490b5cbc8d3d674815c674157"
+    },
+    "core/recall_diagnostics.py": {
+      "original_sha256": "c9e5ea79d637354ed252f4aef64ffa01ca72641a029693bdf48755cb2af66137",
+      "patch": "core-recall-diagnostics.py.patch",
+      "patch_sha256": "4e53fac4af06b8715304d7496c2493a16527947dcbd034601108ae1b6006cd6a",
+      "patched_sha256": "fc08f50f1d30221adb12ff1ec582c1b3e47cfb90e875d007a222c97d49c7947d"
+    },
     "diagnose.py": {
       "original_sha256": "7c74619bc6e55f66f728ae6ab357e246dbb95342d4de12c19b7390d89e06fd1c",
       "patch": "diagnose.py.patch",
-      "patch_sha256": "9f7313bc184a32bb7d626f376356ec180a96afa4ee7e3b32adbbde8a555852a8",
-      "patched_sha256": "b0be091c40a19643b8c92e68324ed03e5323ed4fb6404e312c2870289e090a0b"
+      "patch_sha256": "7cf042cc8a7b3b04bfd1ddf127e9dffd3308f669941149c014c7eaa8df520161",
+      "patched_sha256": "252b635707294ed1fe2df667623680eee608ca1fa1bfc9a5a756e603a9efd275",
+      "previous_patched_sha256": [
+        "b0be091c40a19643b8c92e68324ed03e5323ed4fb6404e312c2870289e090a0b"
+      ]
     },
     "mcp_tools.py": {
       "original_sha256": "65b766bd2d4a09401c1c0b2ab492ee254cc97fccf493140c2455de12e64c1dda",

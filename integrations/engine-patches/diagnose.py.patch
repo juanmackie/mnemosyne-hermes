@@ -27,8 +27,11 @@
      entries: List[Dict] = []
      resolved_bank: str | None = None
      resolved_db: str | None = None
-@@ -191,10 +200,12 @@
+@@ -189,12 +198,15 @@
+         log(check["category"], check["check"], check["status"], check["detail"])
+ 
      # --- Database state ---
++    embedding_model_finding: str | None = None
      try:
          from mnemosyne.core.memory import Mnemosyne
 -        if bank:
@@ -43,3 +46,97 @@
          stats = mem.get_stats()
  
          # PII-safe: counts and config only, never content
+@@ -274,8 +286,55 @@
+             log("db", "vec_working_missing", str(after.get("missing_vec_working_rows", 0)))
+             log("db", "vec_working_orphans", str(after.get("orphan_vec_working_rows", 0)))
+             log("db", "working_embedding_rows", str(after.get("working_embedding_rows", 0)))
++            # The denominator is every working row, so a row with no vector is
++            # visible as a gap instead of shrinking the coverage ratio.
++            log("db", "vec_working_unembedded", str(after.get("unembedded", 0)))
++            log("db", "vec_working_unbackfillable", str(after.get("unbackfillable", 0)))
++            log("db", "orphan_memory_embeddings_rows",
++                str(after.get("orphan_memory_embeddings_rows", 0)))
++            log("db", "vec_episodes_missing", str(after.get("missing_vec_episodes_rows", 0)))
++            log("db", "vec_episodes_orphans", str(after.get("orphan_vec_episodes_rows", 0)))
+         except Exception as exc:
+             log("db", "vec_working_coverage", "ERROR", str(exc))
++
++        # Vectors from two models are not comparable: recall would rank rows by
++        # the geometry of a model that is no longer active. A majority of rows
++        # on another model is a store-wide defect, so it fails the check.
++        try:
++            from mnemosyne.core import embeddings as _embeddings_info
++            active_model = _embeddings_info._DEFAULT_MODEL
++            by_model = [
++                (str(row[0]), int(row[1]))
++                for row in mem.beam.conn.execute(
++                    "SELECT model, COUNT(*) FROM memory_embeddings "
++                    "WHERE model IS NOT NULL AND model != '' GROUP BY model"
++                ).fetchall()
++            ]
++            total_stored = sum(count for _, count in by_model)
++            active_rows = sum(count for model, count in by_model if model == active_model)
++            majority_model, majority_rows = (
++                max(by_model, key=lambda item: item[1]) if by_model else (active_model, 0)
++            )
++            mismatched_rows = total_stored - active_rows
++            detail = (
++                f"active model '{active_model}' has {active_rows} of "
++                f"{total_stored} stored vectors"
++            )
++            if total_stored and mismatched_rows > active_rows:
++                log("db", "embedding_model_match", "ERROR",
++                    f"{detail}; {mismatched_rows} rows use '{majority_model}'")
++                embedding_model_finding = (
++                    f"Stored embeddings use the wrong model: {majority_rows} of "
++                    f"{total_stored} rows are '{majority_model}' but the active model "
++                    f"is '{active_model}' ({active_rows} rows match). Dense recall "
++                    "compares vectors from different models - run: "
++                    "mnemosyne-maintain.py backfill --include-mismatched-model "
++                    "(or: mnemosyne reindex)"
++                )
++            else:
++                log("db", "embedding_model_match", "OK", detail)
++        except Exception as exc:
++            log("db", "embedding_model_match", "ERROR", str(exc))
+     except Exception as e:
+         log("db", "stats", "ERROR", str(e))
+ 
+@@ -321,6 +380,9 @@
+     working_embedding_rows = next((e for e in entries if e["check"] == "working_embedding_rows"), None)
+     vec_working_repair_status = next((e for e in entries if e["check"] == "vec_working_repair_status"), None)
+     vec_working_repair_inserted = next((e for e in entries if e["check"] == "vec_working_repair_inserted"), None)
++    vec_working_unembedded = next((e for e in entries if e["check"] == "vec_working_unembedded"), None)
++    vec_working_orphans = next((e for e in entries if e["check"] == "vec_working_orphans"), None)
++    vec_episodes_missing = next((e for e in entries if e["check"] == "vec_episodes_missing"), None)
+     sqlite_quick_check = next((e for e in entries if e["check"] == "sqlite_quick_check"), None)
+     hygiene_noise_candidates = next((e for e in entries if e["check"] == "hygiene_noise_candidates"), None)
+     hygiene_noise_scanned = next((e for e in entries if e["check"] == "hygiene_noise_scanned"), None)
+@@ -388,6 +450,27 @@
+                 "Working-memory vector recall is using memory_embeddings fallback; sqlite-vec vec_working is unavailable"
+             )
+ 
++    if vec_working_unembedded:
++        unembedded = int(vec_working_unembedded["status"])
++        if unembedded > 0:
++            summary["key_findings"].append(
++                f"{unembedded} working-memory rows have no embedding vector at all, so dense recall cannot see them - run: mnemosyne-maintain.py backfill"
++            )
++    if vec_working_orphans:
++        orphans = int(vec_working_orphans["status"])
++        if orphans > 0:
++            summary["key_findings"].append(
++                f"{orphans} orphan vec_working vectors have no working-memory row - run: mnemosyne-maintain.py sweep-orphans"
++            )
++    if vec_episodes_missing:
++        episodes_missing = int(vec_episodes_missing["status"])
++        if episodes_missing > 0:
++            summary["key_findings"].append(
++                f"{episodes_missing} episodic rows have no vec_episodes vector - run: mnemosyne-maintain.py backfill"
++            )
++    if embedding_model_finding:
++        summary["key_findings"].append(embedding_model_finding)
++
+     return summary
+ 
+ 
