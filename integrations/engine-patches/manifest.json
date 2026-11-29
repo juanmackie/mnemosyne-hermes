@@ -4,8 +4,8 @@
     "core/beam.py": {
       "original_sha256": "00d79c0642a01b666473fd6e36749ed012802930ea8694eb24f3b17593a20aa0",
       "patch": "core-beam.py.patch",
-      "patch_sha256": "581563573587b004ba393e8a739fa0767d6396df2ae08bb340450a846065f9b4",
-      "patched_sha256": "6e45a1c9215d7312e83241c954e96a2ee2cb9643ba42072eb1c275799692a8eb",
+      "patch_sha256": "96512613de2448f787a6af4631c2ade4da028ca4a6c97a933c446578bd73ddb5",
+      "patched_sha256": "29c9db85a6495e7eb83949d51b3f4c3fac5b2e429fae8141c65c7d340c45d26d",
       "previous_patched_sha256": [
         "daf870115d2f6fd3defab8d953d7e5e6a7cdd20a09d0dc40331decc7b963229a",
         "d19a27c6a9ae60e70f37f4e5c3e4d6e56a238c2fc56dc5fad9e8e888191ba4da",
@@ -77,8 +77,11 @@
     "diagnose.py": {
       "original_sha256": "7c74619bc6e55f66f728ae6ab357e246dbb95342d4de12c19b7390d89e06fd1c",
       "patch": "diagnose.py.patch",
-      "patch_sha256": "9f7313bc184a32bb7d626f376356ec180a96afa4ee7e3b32adbbde8a555852a8",
-      "patched_sha256": "b0be091c40a19643b8c92e68324ed03e5323ed4fb6404e312c2870289e090a0b"
+      "patch_sha256": "7cf042cc8a7b3b04bfd1ddf127e9dffd3308f669941149c014c7eaa8df520161",
+      "patched_sha256": "252b635707294ed1fe2df667623680eee608ca1fa1bfc9a5a756e603a9efd275",
+      "previous_patched_sha256": [
+        "b0be091c40a19643b8c92e68324ed03e5323ed4fb6404e312c2870289e090a0b"
+      ]
     },
     "mcp_tools.py": {
       "original_sha256": "65b766bd2d4a09401c1c0b2ab492ee254cc97fccf493140c2455de12e64c1dda",
