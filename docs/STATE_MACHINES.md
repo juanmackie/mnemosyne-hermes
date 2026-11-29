@@ -4,21 +4,67 @@ This report inventories the principal state machines and confirmed reachable
 failures in the repository. The engine is external; its internal state machine
 and every process-crash interleaving have not been audited.
 
-## Lite store opening and migration
+Two of these machines are declared in code, not only described here: the lite
+store's lifecycle (`src/mnemosyne_lite/state.py`, enforced by
+`tests/test_lite_state.py`) and the lite turn capture (`sync_turn`'s `status` and
+`reason`). The rest are real behaviour that still has no single named table; the
+observability map below says how to see each one without reading the source.
 
-| State | Event | Next state / effect |
-| --- | --- | --- |
-| Unopened | Construct | Create parent directory, connect and classify |
-| Classified foreign or unsupported | Classification | Refuse before persistent database writes |
-| Classified older lite | Open | Back up, configure, migrate in a transaction |
-| Classified current or empty | Open | Configure and initialize schema |
-| Locked | Operational lock error | Retry initialization up to `OPEN_ATTEMPTS`, then fail |
-| Open | Close | Flush this thread's accesses, stop drain, close this thread's connection |
+## Observing a machine
 
-Classification precedes persistent pragmas and DDL. Migration backup precedes
-schema changes. SQLite serializes migration writes; classification and backup
-occur before the write lock, so concurrent migration and retry behavior needs
-further investigation. See `PythonMemoryStorage._init_schema`.
+| Machine | Ask this |
+| --- | --- |
+| Lite store state | `mnemosyne-lite doctor --format json` |
+| Lite store internals | `mnemosyne-lite diagnostics --format json` |
+| Lite turn capture | the `mnemosyne_sync_turn` result: `status` + `reason` |
+| Lite MCP server | the JSON-RPC reply; `isError` separates "no match" from "store broken" |
+| Provider install / deployment | `./install.sh --dry-run`, then `hermes mnemosyne doctor --no-fix` |
+| Provider runtime health | `hermes mnemosyne doctor --no-fix` (exit code and critical checks) |
+| Provider engine patches | the same doctor, plus `python tests/test_engine_patches.py` |
+| Vendored snapshot drift | `python tests/test_vendored_provider.py` |
+| Update | `scripts/update.sh --check` (exit 10 means an update exists) |
+| Maintenance backup / compact | `python scripts/maintenance/mnemosyne-maintain.py verify` |
+
+## Lite store lifecycle (declared)
+
+`StoreState` in `src/mnemosyne_lite/state.py` is the complete set. One policy
+function (`classify_facts`) decides the state; the storage open path and
+`mnemosyne-lite doctor` both call it, so the two cannot disagree.
+`tests/test_lite_state.py` drives every state through both paths and checks that
+classification changes no bytes and creates no files.
+
+| State | Severity | Meaning | Next |
+| --- | --- | --- | --- |
+| `missing` | attention | no file at the path | `mnemosyne-lite init` |
+| `empty` | attention | a SQLite file with no tables | `mnemosyne-lite init` |
+| `legacy` | attention | ours at v0-v2; the next open backs it up and upgrades it | `mnemosyne-lite init` |
+| `current` | ok | ours at v3, the shipped schema | `describe`, `recall` |
+| `newer` | blocked | stamped by a newer release; never downgraded | update the checkout: `scripts/update.sh --apply` |
+| `unrecognised` | blocked | a sentinel outside `0..3` | point `--db-path` at a lite store |
+| `foreign` | blocked | valid SQLite, not this store's schema (an engine bank or another tool) | point `--db-path` at a lite store |
+| `not-sqlite` | blocked | cannot be read as SQLite: wrong file, damaged file, or a directory | point `--db-path` at a SQLite file, or restore a backup into a new path |
+| `locked` | blocked, transient | another connection holds the file | retry; do not diagnose |
+
+`doctor` prints the `Next` column with `--db-path` filled in, so each hint is a
+command you can paste (and it targets the store the report described, not the
+default one).
+
+Exit codes: `0` ok, `1` attention (create or upgrade), `2` blocked. Both
+`doctor` and `diagnostics` return them, but only `doctor` promises to answer
+without opening the store for use, and `diagnostics` adds live counts and
+PRAGMAs to the same report. Classification reads only (no DDL, no DML, no
+persistent pragma) and opens a cleanly checkpointed WAL store with
+`immutable=1`, so it creates no `-shm`/`-wal` sidecar and needs no write access
+to the directory.
+
+Opening for use is a separate sequence with its own states: construct and
+classify, refuse before any write, back up an older store, migrate inside one
+transaction, configure, then commit. A lock during that sequence is retried
+`OPEN_ATTEMPTS` times before it fails. See `PythonMemoryStorage._init_schema`.
+
+SQLite serializes migration writes; classification and backup occur before the
+write lock, so concurrent migration and retry behavior needs further
+investigation.
 
 ## Lite memory and access accounting
 
@@ -40,12 +86,17 @@ successful call creates another memory.
 
 | State | Event | Next state / effect |
 | --- | --- | --- |
-| Received | Skipped execution context, non-user speaker, foreign policy owner, or blank text | Skipped, no write |
-| Received | Otherwise | Capture user text as a memory |
-| Captured | Same request repeated | Capture another memory; there is no deduplication key |
+| Received | `execution_context` is a skip context (`cron`, `flush`, `subagent`, ...) | `status: skipped`, `reason: execution_context`, no write |
+| Received | `speaker` is not `user` | `status: skipped`, `reason: speaker`, no write |
+| Received | `policy_owner` is neither `mnemosyne` nor empty | `status: skipped`, `reason: policy_owner`, no write |
+| Received | blank text | `status: skipped`, `reason: blank_text`, no write |
+| Received | Otherwise | `status: captured`; one memory with `context: sync_turn` |
+| Captured | The same redacted text in the same namespace repeats | `status: duplicate` and `source_memory_id`; no second row |
 
-Input validation precedes dispatch. `session_id` is accepted but does not
-provide deduplication. See `tools.call_tool`.
+Input validation precedes dispatch. The skip rules are checked in that order, and
+the first match is the one reported, so a turn with two causes answers the same
+way every time. The deduplication key is the redacted text plus the namespace;
+`session_id` is accepted but is not part of the key. See `tools._sync_turn`.
 
 ## Confirmed issue and disposition
 

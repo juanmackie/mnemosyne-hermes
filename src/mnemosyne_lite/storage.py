@@ -26,15 +26,10 @@ from .plan import count_sql, fold_accesses, plan_consolidation, predicate
 from .records import Query, ThreadState
 from .redact import redact_capture_secrets
 from .schema import actions_from
+from .state import Severity, StoreState, classify_connection
+from .state import is_lock_error as _is_lock_error
 
 logger = logging.getLogger(__name__)
-
-
-def _is_lock_error(exc: Exception) -> bool:
-    """True for SQLITE_BUSY / SQLITE_LOCKED, which are worth retrying."""
-    text = str(exc).lower()
-    return "locked" in text or "busy" in text
-
 
 # A character FTS5's unicode61 tokenizer would keep: a letter or a digit. `_` is
 # deliberately excluded because that tokenizer treats it as a separator.
@@ -909,6 +904,10 @@ class PythonMemoryStorage:
     def _classify_schema(self, conn: sqlite3.Connection) -> tuple[str, int]:
         """Return ('fresh' | 'ours', user_version) for this file, or raise.
 
+        All policy lives in `state.classify_connection`; this method only turns
+        a blocked report into the exception the caller expects, so the open path
+        and `mnemosyne-lite doctor` can never disagree about what a file is.
+
         Reads only — no DDL, no DML, no persistent pragma — so a refusal leaves
         the file byte-identical. Runs BEFORE the WAL switch in _init_schema,
         because changing the journal mode is itself a write.
@@ -917,60 +916,17 @@ class PythonMemoryStorage:
         classified below FTS_SCHEMA_VERSION predates the full-text index and
         must rebuild it once, while a current one must not.
         """
-        try:
-            version = conn.execute("PRAGMA user_version").fetchone()[0]
-            tables = {
-                row[0]
-                for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
-            }
-        except sqlite3.DatabaseError as e:
+        report = classify_connection(conn, self.db_path)
+        if report.state is StoreState.LOCKED:
             # A lock is transient, not a schema verdict: re-raise it as
             # OperationalError so _init_schema_resilient retries instead of
-            # telling the user their file is not SQLite.
-            if _is_lock_error(e):
-                raise sqlite3.OperationalError(str(e)) from e
-            raise StorageSchemaError(
-                f"{self.db_path} is not a SQLite database ({e}). Nothing was modified."
-            ) from e
-        # The sentinel is checked before the table scan so a file stamped by
-        # another tool is refused whatever its tables look like.
-        if version > self.SCHEMA_VERSION:
-            raise StorageSchemaError(
-                f"{self.db_path} was written by a newer Mnemosyne "
-                f"(user_version={version} > {self.SCHEMA_VERSION}). "
-                "Refusing to downgrade it; nothing was modified."
-            )
-        if version not in (*self.MIGRATABLE_SCHEMA_VERSIONS, self.SCHEMA_VERSION):
-            raise StorageSchemaError(
-                f"{self.db_path} carries an unrecognised user_version={version}. "
-                "Nothing was modified."
-            )
-        if not tables:
-            return "fresh", version
-        if "memories" not in tables:
-            raise StorageSchemaError(
-                f"{self.db_path} is not a Mnemosyne store: it has tables "
-                f"{sorted(tables)[:5]} but no 'memories' table. "
-                "Nothing was modified."
-            )
-        columns = tuple(row[1] for row in conn.execute("PRAGMA table_info(memories)"))
-        accepted_columns = (
-            (self.MEMORY_COLUMNS,)
-            if version == self.SCHEMA_VERSION
-            else (
-                self.MEMORY_COLUMNS,
-                self.PRE_V3_MEMORY_COLUMNS,
-            )
-        )
-        if columns not in accepted_columns:
-            extra = sorted(set(columns) - set(self.PRE_V3_MEMORY_COLUMNS))
-            missing = sorted(set(self.MEMORY_COLUMNS) - set(columns))
-            detail = f"unexpected columns {extra}" if extra else f"missing columns {missing}"
-            raise StorageSchemaError(
-                f"{self.db_path} is not a Mnemosyne store: 'memories' has "
-                f"{len(columns)} columns ({detail}). Nothing was modified."
-            )
-        return "ours", version
+            # telling the user their file is not SQLite. The sqlite text is kept
+            # verbatim because `is_lock_error` recognises it by that text.
+            raise sqlite3.OperationalError(report.sqlite_error or report.detail)
+        if report.severity is Severity.BLOCKED:
+            raise StorageSchemaError(report.detail)
+        kind = "fresh" if report.state is StoreState.EMPTY else "ours"
+        return kind, int(report.schema_version or 0)
 
     def _remove_content_lower(self, conn: sqlite3.Connection) -> None:
         """Rebuild the table without relying on SQLite's DROP COLUMN parser.

@@ -17,6 +17,9 @@ import time
 
 from . import __version__  # one version source; never importlib.metadata("mnemosyne")
 from .db_path import DEFAULT_DB, resolve_db_path  # (that name is the engine's distribution)
+from .schema import SCHEMA_VERSION
+from .state import StoreState
+from .state import inspect as inspect_store
 from .storage import PythonMemoryStorage, StorageError
 
 # Commands that may create a store. Every other command must NOT fabricate an
@@ -451,40 +454,102 @@ def cmd_maintenance(args):
     return 0
 
 
+def cmd_doctor(args):
+    """Report the store's lifecycle state and the next command to run.
+
+    `state.py` declares the states; this prints the live one. Read-only: never
+    creates, migrates or upgrades a store, and answers even when the file is
+    missing, locked, foreign or corrupt. `diagnostics` is this report plus live
+    internals for a store that is already usable.
+
+    Exit code: 0 ok, 1 attention (create or upgrade), 2 blocked (this release
+    will not open it). Scripts and agents branch on the state name or the code,
+    never on the wording of a message.
+    """
+    db_path = os.path.expanduser(resolve_db_path(getattr(args, "db_path", None)))
+    report = inspect_store(db_path)
+    if getattr(args, "format", "text") == "json":
+        print(json.dumps(report.to_dict(), default=str))
+        return report.exit_code
+    schema = (
+        f"v{report.schema_version} (target v{SCHEMA_VERSION})"
+        if report.state in (StoreState.LEGACY, StoreState.CURRENT)
+        else f"absent (target v{SCHEMA_VERSION})"
+        if report.schema_version is None
+        else f"user_version {report.schema_version} (target v{SCHEMA_VERSION})"
+    )
+    print(f"Path:    {report.path}")
+    print(f"State:   {report.state.value} ({report.severity.value})")
+    print(f"Schema:  {schema}")
+    if report.migrations:
+        print(f"Upgrade: {', '.join(report.migrations)} on next open")
+    print(f"Detail:  {report.detail}")
+    print("Next:")
+    for action in report.next_actions:
+        print(f"  {action}")
+    return report.exit_code
+
+
 def cmd_diagnostics(args):
-    """Print diagnostics: counts, sizes, versions and live PRAGMA state."""
-    # Diagnostics is the command you run when the store is missing or suspect,
-    # so it reports the resolved path instead of refusing like the read
-    # commands do. Storage is only opened when the file really exists.
-    db_path = resolve_db_path(getattr(args, "db_path", None))
+    """Print the store's state plus live internals (counts, sizes, PRAGMAs).
+
+    Always answers: a missing, foreign, locked or corrupt store gets a report
+    instead of a traceback, which is the case this command exists for. It never
+    creates a store and never migrates one — a legacy store is reported as
+    `legacy`, not silently upgraded by a diagnostic.
+
+    Exit code follows the state severity, like `doctor`: 0 ok, 1 attention,
+    2 blocked. A store that cannot be read is never reported as a healthy zero.
+    """
+    db_path = os.path.expanduser(resolve_db_path(getattr(args, "db_path", None)))
+    report = inspect_store(db_path)
     diag = {
         "db_path": db_path,
-        "db_exists": os.path.exists(db_path),
-        "db_size_bytes": os.path.getsize(db_path) if os.path.exists(db_path) else 0,
+        "db_exists": report.exists,
+        "db_size_bytes": report.size_bytes,
         "version": __version__,
         "storage": "PythonMemoryStorage",
+        # Same names `mnemosyne-lite doctor` reports, so the two surfaces cannot
+        # describe one file differently.
+        "state": report.state.value,
+        "state_severity": report.severity.value,
+        "state_detail": report.detail,
+        "schema_version": report.schema_version,
+        "schema_target": SCHEMA_VERSION,
+        "next_actions": list(report.next_actions),
         # Filled from the live connection below; they used to be hardcoded
         # ("synchronous": "FULL") while every connection ran NORMAL.
         "synchronous": None,
         "journal_mode": None,
-        "schema_version": None,
         "wal": None,
+        "memory_count": None,
+        "namespace_counts": {},
     }
-    if os.path.exists(db_path):
-        s = _storage(args)
-        diag["memory_count"] = s.count()
-        diag["namespace_counts"] = {}
-        for ns in set(m.get("namespace") for m in s.list_memories(limit=1000)):
-            diag["namespace_counts"][ns] = s.count(namespace=ns)
-        conn = s._conn()
-        sync_value = conn.execute("PRAGMA synchronous").fetchone()[0]
-        diag["synchronous"] = SYNCHRONOUS_NAMES.get(sync_value, sync_value)
-        diag["journal_mode"] = conn.execute("PRAGMA journal_mode").fetchone()[0]
-        diag["schema_version"] = conn.execute("PRAGMA user_version").fetchone()[0]
-        diag["wal"] = str(diag["journal_mode"]).lower() == "wal"
-        s.close()
+    if report.state is StoreState.CURRENT:
+        try:
+            s = _storage(args)
+        except StorageError as exc:
+            # The file changed between classification and open (a lock, or a
+            # replacement). Report it blocked instead of crashing the command
+            # that exists to diagnose exactly this.
+            diag["storage_error"] = str(exc)
+            _emit_value(args, diag)
+            return 2
+        try:
+            diag["memory_count"] = s.count()
+            diag["namespace_counts"] = {}
+            for ns in {m.get("namespace") for m in s.list_memories(limit=1000)}:
+                diag["namespace_counts"][ns] = s.count(namespace=ns)
+            conn = s._conn()
+            sync_value = conn.execute("PRAGMA synchronous").fetchone()[0]
+            diag["synchronous"] = SYNCHRONOUS_NAMES.get(sync_value, sync_value)
+            diag["journal_mode"] = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            diag["schema_version"] = conn.execute("PRAGMA user_version").fetchone()[0]
+            diag["wal"] = str(diag["journal_mode"]).lower() == "wal"
+        finally:
+            s.close()
     _emit_value(args, diag)
-    return 0
+    return report.exit_code
 
 
 def main(argv=None):
@@ -603,6 +668,14 @@ def main(argv=None):
 
     p_diag = sub.add_parser("diagnostics", parents=[common], help="Print diagnostics")
     p_diag.set_defaults(func=cmd_diagnostics)
+
+    p_doctor = sub.add_parser(
+        "doctor",
+        parents=[common],
+        aliases=["status"],
+        help="Report the store's state and next command (exit 0 ok, 1 attention, 2 blocked)",
+    )
+    p_doctor.set_defaults(func=cmd_doctor)
 
     args = parser.parse_args(argv)
     if not args.command:

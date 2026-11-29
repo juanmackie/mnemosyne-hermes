@@ -225,11 +225,20 @@ mnemosyne-lite init               # creates ~/.mnemosyne-lite/mnemosyne.db
 mnemosyne-lite remember --content "decided to use SQLite" --importance 8
 mnemosyne-lite describe           # what the store holds, before searching
 mnemosyne-lite recall --query SQLite --format cards
+mnemosyne-lite doctor             # which state the store is in, and the next command
 mnemosyne-lite diagnostics        # resolved DB path, counts, live PRAGMA state
 ```
 
 Commands: `init`, `remember`, `recall`, `list`, `describe`, `bootstrap`,
-`backup`, `restore`, `maintenance`, `diagnostics`, `mcp`. `recall` and `list`
+`backup`, `restore`, `maintenance`, `doctor` (alias `status`), `diagnostics`,
+`mcp`. `doctor` is read-only and answers even when the store cannot be opened:
+it names one of nine declared states (`missing`, `empty`, `legacy`, `current`,
+`newer`, `unrecognised`, `foreign`, `not-sqlite`, `locked`), prints the command
+that moves it forward, and exits `0`/`1`/`2` for ok/attention/blocked.
+`diagnostics` is the same report plus live counts and PRAGMAs.
+[State machines](docs/STATE_MACHINES.md) documents every state and the machines
+behind them.
+ `recall` and `list`
 print an aligned text table by default; pass `--format json` before or after
 a subcommand for the same JSON document on stdout, or `--format cards` for
 capped cited cards with a `shown N of M` header (`--max-chars N` caps each
@@ -328,7 +337,7 @@ scripts/maintenance/             scheduled maintenance: backup, verify, consolid
 tests/                           contract and regression suites
 scripts/                         repo gates, the smoke lane, re-vendor
 bench/                           recall benchmark harness + its record
-docs/                            AGENT_SETUP, MAINTENANCE, HERMES_INTEGRATION, MCP_CLIENT_CONFIGS
+docs/                            AGENT_SETUP, MAINTENANCE, HERMES_INTEGRATION, STATE_MACHINES
 ```
 
 ## Contributing
