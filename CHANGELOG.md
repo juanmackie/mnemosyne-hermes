@@ -17,10 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Calibrated sqlite-vec distance-to-cosine conversion across `int8`, `float32`,
   and `bit` stores in `core/beam.py` and `core/polyphonic_recall.py`, removed
   per-query episodic `max_distance` min-max normalization so episodic
-  `dense_score` is invariant to `top_k`, honored configured `vec_weight` and
-  vector-only admission (`MNEMOSYNE_VEC_ADMISSION_THRESHOLD`) on working
-  memory, and reported `dense_score: null` when a candidate was not scored by
-  vector search (#65, #66).
+  `dense_score` is invariant to `top_k`, honored configured `vec_weight` on
+  working memory, applied a configurable zero-lexical vector admission
+  threshold (`MNEMOSYNE_VEC_ADMISSION_THRESHOLD`, default `0.80`) across
+  working and episodic tiers, and reported `dense_score: null` when a candidate
+  was not scored by vector search (#65, #66).
 - Cross-tier summary deduplication now requires verified coverage
   (`sleep_coverage_version == 1` and `verified is True`), single-fact scope,
   non-`[pending-ingest]` content, and a `0.05` score margin before suppressing
