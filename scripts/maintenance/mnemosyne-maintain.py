@@ -343,44 +343,9 @@ def _db_file(con: sqlite3.Connection) -> Path | None:
     return None
 
 
-def _config_embedding_model(config: Path) -> str | None:
-    """Top-level ``embedding_model`` from the engine config, without a YAML library."""
-    try:
-        lines = config.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
-        return None
-    for raw in lines:
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#") or raw[:1].isspace():
-            continue
-        key, separator, tail = stripped.partition(":")
-        if separator and key.strip() == "embedding_model":
-            value = _yaml_scalar(tail)
-            if value:
-                return value
-    return None
-
-
-def active_embedding_model(db: Path | None) -> str:
-    """Engine precedence: env > config.yaml > engine default.
-
-    Order matters for the same reason ``resolve_db_path`` documents: reading the
-    wrong file makes every comparable row look mismatched.
-    """
-    env = os.environ.get("MNEMOSYNE_EMBEDDING_MODEL", "").strip()
-    if env:
-        return env
-    candidates = []
-    if db is not None:
-        candidates.append(db.parent.parent / "config.yaml")
-    data_dir = os.environ.get("MNEMOSYNE_DATA_DIR", "").strip()
-    if data_dir:
-        candidates.append(Path(data_dir).expanduser() / "config.yaml")
-    for config in candidates:
-        value = _config_embedding_model(config)
-        if value:
-            return value
-    return DEFAULT_EMBEDDING_MODEL
+def active_embedding_model(_db: Path | None = None) -> str:
+    """Match ``mnemosyne.core.embeddings._DEFAULT_MODEL`` (env or default)."""
+    return os.environ.get("MNEMOSYNE_EMBEDDING_MODEL", "").strip() or DEFAULT_EMBEDDING_MODEL
 
 
 def _embedding_model_mismatch(con: sqlite3.Connection, db: Path | None) -> dict | None:
@@ -443,30 +408,45 @@ def memory_telemetry(con: sqlite3.Connection) -> dict:
                 continue
             if table == "episodic_memory" and "vec_episodes" in tables:
                 continue  # counted from vec_episodes below, when readable
-            total = _count(con, f"SELECT COUNT(*) FROM {table}")
+            embeddable = (
+                "WHERE content IS NOT NULL AND length(content) > 0"
+                if _has_column(con, table, "content")
+                else ""
+            )
+            join_filter = (
+                "WHERE t.content IS NOT NULL AND length(t.content) > 0"
+                if _has_column(con, table, "content")
+                else ""
+            )
+            total = _count(con, f"SELECT COUNT(*) FROM {table} {embeddable}")
             if not total:
                 continue
             covered = (
                 _count(
                     con,
                     f"SELECT COUNT(DISTINCT t.id) FROM {table} AS t "
-                    "JOIN memory_embeddings AS me ON me.memory_id = t.id",
+                    f"JOIN memory_embeddings AS me ON me.memory_id = t.id {join_filter}",
                 )
                 or 0
             )
             coverage[table] = {
                 "covered": covered,
                 "total": total,
-                "unembedded": total - covered,
+                "unembedded": max(0, total - covered),
             }
     if vec_ready and "episodic_memory" in tables and "vec_episodes" in tables:
-        total = _count(con, "SELECT COUNT(*) FROM episodic_memory")
-        covered = _count(
+        ep_has_content = _has_column(con, "episodic_memory", "content")
+        ep_where = "WHERE content IS NOT NULL AND length(content) > 0" if ep_has_content else ""
+        ep_join_where = (
+            "WHERE em.content IS NOT NULL AND length(em.content) > 0" if ep_has_content else ""
+        )
+        ep_total = _count(con, f"SELECT COUNT(*) FROM episodic_memory {ep_where}")
+        ep_covered = _count(
             con,
             "SELECT COUNT(*) FROM episodic_memory AS em "
-            "JOIN vec_episodes AS ve ON ve.rowid = em.rowid",
+            f"JOIN vec_episodes AS ve ON ve.rowid = em.rowid {ep_join_where}",
         )
-        if total and covered is not None:
+        if ep_total and ep_covered is not None:
             orphans = _count(
                 con,
                 "SELECT COUNT(*) FROM vec_episodes AS ve "
@@ -474,9 +454,9 @@ def memory_telemetry(con: sqlite3.Connection) -> dict:
                 "WHERE em.rowid IS NULL",
             )
             coverage["episodic_memory"] = {
-                "covered": covered,
-                "total": total,
-                "unembedded": total - covered,
+                "covered": ep_covered,
+                "total": ep_total,
+                "unembedded": max(0, ep_total - ep_covered),
                 "orphans": orphans or 0,
             }
             if orphans:
@@ -1047,9 +1027,9 @@ def orphan_counts(con: sqlite3.Connection) -> dict[str, int]:
         for table, owner in ORPHAN_SWEEP_TABLES:
             if table not in tables or owner not in tables:
                 continue
-            value = _orphan_rowids(con, table, owner)
-            if value:
-                counts[table] = len(value)
+            rowids = _orphan_rowids(con, table, owner)
+            if rowids:
+                counts[table] = len(rowids)
     return counts
 
 
@@ -1099,12 +1079,25 @@ def _counts_line(counts: dict[str, int]) -> str:
     return " ".join(f"{key}={value}" for key, value in sorted(counts.items()))
 
 
+def _unreadable_vec_tables(con: sqlite3.Connection) -> list[str]:
+    """Return vec0 tables present in the store when sqlite-vec cannot load."""
+    tables = _tables(con)
+    present = sorted(
+        table for table, owner in ORPHAN_SWEEP_TABLES if table in tables and owner in tables
+    )
+    if not present or load_sqlite_vec(con, tables):
+        return []
+    return present
+
+
 def cmd_sweep_orphans(args) -> int:
     """Delete embeddings that point at a memory row which no longer exists.
 
     Orphan rows are pure waste: they slow vec0 scans and can surface as recall
     hits for a memory the user already deleted. Deletion is idempotent, scoped
     to rows with no owner, and skipped (not failed) when a writer holds the DB.
+    When vec0 tables exist but ``sqlite_vec`` cannot load in this interpreter,
+    fail loudly instead of pretending those tables are clean.
     """
     db = resolve_db_path(args.db_path, hermes_home(args.hermes_home))
     if not db.exists():
@@ -1113,6 +1106,7 @@ def cmd_sweep_orphans(args) -> int:
     con = connect_readonly(db)
     try:
         counts = orphan_counts(con)
+        skipped_vec = _unreadable_vec_tables(con)
     finally:
         con.close()
     deleted: dict[str, int] = {}
@@ -1132,26 +1126,29 @@ def cmd_sweep_orphans(args) -> int:
                 return 0
             warn(f"sweep-orphans FAILED: {exc}")
             return 1
-    if args.json:
-        say(
-            json.dumps(
-                {
-                    "db": str(db),
-                    "dry_run": bool(args.dry_run),
-                    "orphans": counts,
-                    "deleted": deleted,
-                },
-                indent=2,
-            )
+    if skipped_vec:
+        warn(
+            "sweep-orphans FAILED: cannot inspect or clean vec0 table(s) "
+            f"{', '.join(skipped_vec)} without sqlite-vec; run with the engine Python interpreter"
         )
-        return 0
+    if args.json:
+        payload: dict = {
+            "db": str(db),
+            "dry_run": bool(args.dry_run),
+            "orphans": counts,
+            "deleted": deleted,
+        }
+        if skipped_vec:
+            payload["skipped_vec_tables"] = skipped_vec
+        say(json.dumps(payload, indent=2))
+        return 1 if skipped_vec else 0
     if args.dry_run:
         if counts or args.verbose:
             say(f"sweep-orphans: dry-run, {_counts_line(counts) or 'no orphan rows'}")
-        return 0
+        return 1 if skipped_vec else 0
     if deleted or args.verbose:
         say(f"sweep-orphans: deleted {_counts_line(deleted) or 'no orphan rows'}")
-    return 0
+    return 1 if skipped_vec else 0
 
 
 # Runs inside the engine interpreter: the model, the DB and the vector store all
@@ -1203,12 +1200,6 @@ def cmd_backfill(args) -> int:
     """Embed rows that have no vector yet, using the engine's own model."""
     home = hermes_home(args.hermes_home)
     db = resolve_db_path(args.db_path, home)
-    if db.name != "mnemosyne.db":
-        warn(
-            "backfill FAILED: the engine only targets a database named 'mnemosyne.db' "
-            f"(resolved '{db.name}')"
-        )
-        return 78
     if not db.exists():
         warn(f"backfill FAILED: no database at {db}; run the provider once or pass --db-path")
         return 1
@@ -1239,7 +1230,7 @@ def cmd_backfill(args) -> int:
         warn(f"backfill FAILED ({proc.returncode}):")
         warn("\n".join(output.splitlines()[-8:] or ["no output"]))
         return proc.returncode
-    if args.verbose and output:
+    if (args.dry_run or args.verbose) and output:
         say(f"backfill: {output.splitlines()[-1]}")
     return 0
 

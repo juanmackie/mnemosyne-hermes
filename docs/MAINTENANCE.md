@@ -89,15 +89,24 @@ python3 $S backfill -v                 # embed rows that have no vector yet
 
 `sweep-orphans` deletes only vector rows whose memory row no longer exists,
 in `vec_working`, `vec_episodes` and `memory_embeddings`, and nothing else. A
-second run deletes zero. `backfill` asks the engine to embed the rows that have
-none and to mirror the vectors it already has; it never rewrites a row's
-content, skips a row that changed while its batch was embedding, and commits
-per batch so an interrupted run resumes where it stopped. `--dry-run` prints
-the plan and loads no model; `--include-mismatched-model` also re-embeds
-vectors left behind by a previous embedding model, which is the defect the
-engine's diagnose check reports. Neither command can create a database, and
-neither summarises or reindexes every row -- that stays the deliberate
-`mnemosyne reindex`.
+second run deletes zero. When the store contains `vec_working` or
+`vec_episodes`, run `sweep-orphans` under the engine Python interpreter (with
+`sqlite-vec` installed) — running it without `sqlite-vec` exits non-zero rather
+than reporting unreadable vec0 tables as clean. `backfill` asks the engine to
+embed rows with non-empty content that have no vector yet and to mirror the
+vectors it already has; it works on any resolved database path, never rewrites
+a row's content, skips a row that changed while its batch was embedding, and
+commits per batch (`--batch-size`, default 64) so an interrupted run resumes
+where it stopped. `--dry-run` prints the plan and loads no model;
+`--include-mismatched-model` also re-embeds vectors left behind by a previous
+embedding model. Neither command can create a database, and neither summarises
+or reindexes every row — that stays the deliberate `mnemosyne reindex`.
+
+`verify` warns when working or episodic embedding coverage drops below 99%
+(configurable via `MNEMOSYNE_EMBEDDING_COVERAGE_WARN`), fails (exit 1) when an
+unembedded gap reaches `MNEMOSYNE_EMBEDDING_GAP_ERROR` (optional integer), and
+fails (exit 1) when a majority of stored embeddings were built by a different
+model than `MNEMOSYNE_EMBEDDING_MODEL` (or the default `BAAI/bge-small-en-v1.5`).
 
 The database is resolved exactly as the provider resolves it: `--db-path`, then
 `memory.mnemosyne.db_path` in the Hermes config, then `MNEMOSYNE_DB_PATH`, then

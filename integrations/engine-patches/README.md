@@ -114,9 +114,12 @@ vec_type, dim)`. It inverts the scale sqlite-vec used at insert time and clamps
 the result to [-1, 1], so a distance from an `int8`, `bit` or `float32` table
 becomes a comparable cosine estimate.
 
-Working memory (#65): a row whose calibrated cosine is at least 0.65 is a
-recall candidate even with zero lexical overlap, and the configured
+Working memory (#65): a row whose calibrated cosine meets the configurable
+vector admission threshold (`MNEMOSYNE_VEC_ADMISSION_THRESHOLD`, default `0.80`)
+is a recall candidate even with zero lexical overlap, and the configured
 `vec_weight` blends that similarity instead of a hardcoded 0.80/0.20 split.
+Episodic scoring clamps negative cosines at `0.0` in `base_score` while
+preserving the signed calibrated cosine in `dense_score`.
 Rows that entered recall without a vector candidate report
 `"dense_score": null`; `0.0` now always means a measured orthogonal match, so
 tools that read `dense_score` must treat a missing value as "not computed".

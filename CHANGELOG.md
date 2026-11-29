@@ -12,6 +12,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Calibrated sqlite-vec distance-to-cosine conversion across `int8`, `float32`,
+  and `bit` stores in `core/beam.py` and `core/polyphonic_recall.py`, removed
+  per-query episodic `max_distance` min-max normalization so episodic
+  `dense_score` is invariant to `top_k`, honored configured `vec_weight` and
+  vector-only admission (`MNEMOSYNE_VEC_ADMISSION_THRESHOLD`) on working
+  memory, and reported `dense_score: null` when a candidate was not scored by
+  vector search (#65, #66).
+- Cross-tier summary deduplication now requires verified coverage
+  (`sleep_coverage_version == 1` and `verified is True`), single-fact scope,
+  non-`[pending-ingest]` content, and a `0.05` score margin before suppressing
+  a working-memory source fact, and records dedup decisions in `explain` (#68).
+- Vector coverage (`vec_working_coverage`), `diagnose`, `doctor` (P61), and
+  `scripts/maintenance/mnemosyne-maintain.py` now count all embeddable
+  `working_memory` rows (plus `vec_episodes` when `sqlite-vec` loads), fail
+  loudly on majority embedding-model mismatch, cascade vector deletion on
+  `_trim_working_memory`, clear stale `vec_working` vectors on reused rowids,
+  and provide resumable `backfill_missing_embeddings` / `sweep_orphan_vectors`
+  repair commands (#65, #67).
+
 ### Changed
 
 - `MNEMOSYNE_SLEEP_VERIFY` now allows genuine paraphrased LLM consolidation

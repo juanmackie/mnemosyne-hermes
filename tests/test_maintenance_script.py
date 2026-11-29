@@ -580,11 +580,26 @@ def test_plain_stdlib_runs_cleanly_without_sqlite_vec(tmp_path):
     assert "vec_working" not in verify.stdout, "an unreadable vec0 table is not a count"
 
     dry = run("sweep-orphans", "--db-path", str(db), "--dry-run", env=env)
-    assert dry.returncode == 0, dry.stderr
-    assert "vec_working" not in dry.stdout
+    assert dry.returncode == 1, "unreadable vec0 table must fail loudly instead of reporting clean"
+    assert "vec_working" in dry.stderr
     sweep = run("sweep-orphans", "--db-path", str(db), env=env)
-    assert sweep.returncode == 0, sweep.stderr
-    assert "vec_" not in sweep.stdout
+    assert sweep.returncode == 1, "unreadable vec0 table must fail loudly"
+    assert "vec_working" in sweep.stderr
+
+
+def test_empty_content_rows_do_not_trigger_unfixable_coverage_gap(tmp_path):
+    db = make_engine_db(tmp_path / "mnemosyne.db", working=100, embedded=100, consolidated=100)
+    con = sqlite3.connect(db)
+    con.execute("DELETE FROM episodic_memory")
+    con.execute(
+        "INSERT INTO working_memory (id, content, consolidated_at) VALUES ('empty-1', '', 't')"
+    )
+    con.commit()
+    con.close()
+
+    result = run("verify", "--db-path", str(db), env={"MNEMOSYNE_EMBEDDING_GAP_ERROR": "1"})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == ""
 
 
 def test_majority_embedding_model_mismatch_fails_verify(tmp_path):
@@ -607,43 +622,22 @@ def test_majority_embedding_model_mismatch_fails_verify(tmp_path):
     assert matching.stdout.strip() == "", "the active model agreeing makes the store coherent"
 
 
-def test_active_embedding_model_is_read_from_the_engine_config(tmp_path):
-    store = tmp_path / "hermes" / "mnemosyne" / "data"
-    store.mkdir(parents=True)
-    db = make_engine_db(store / "mnemosyne.db", embedded=200, consolidated=200)
-    con = sqlite3.connect(db)
-    con.execute("UPDATE memory_embeddings SET model = 'custom/local-model'")
-    con.commit()
-    con.close()
-    (store.parent / "config.yaml").write_text(
-        "# engine configuration\nembedding_model: custom/local-model\n", encoding="utf-8"
-    )
-    result = run("verify", "--db-path", str(db))
-    assert result.returncode == 0, result.stdout
-    assert result.stdout.strip() == ""
-
-    (store.parent / "config.yaml").write_text(
-        "embedding_model: BAAI/bge-small-en-v1.5  # reverted\n", encoding="utf-8"
-    )
-    reverted = run("verify", "--db-path", str(db))
-    assert reverted.returncode == 1
-    assert "custom/local-model" in reverted.stdout
-
-
 # --------------------------------------------------------------------------- #
 # Issue #67 item 4: engine-side backfill, guarded like every other engine call
 # --------------------------------------------------------------------------- #
-def test_backfill_refuses_missing_db_and_nonstandard_name(tmp_path):
+def test_backfill_refuses_missing_db_and_accepts_custom_name(tmp_path):
     missing = tmp_path / "mnemosyne.db"
     result = run("backfill", "--db-path", str(missing))
     assert result.returncode == 1
     assert "no database" in result.stderr
     assert not missing.exists(), "backfill must never let the engine create a store"
 
-    custom = make_db(tmp_path / "custom.db")
-    wrong_name = run("backfill", "--db-path", str(custom))
-    assert wrong_name.returncode == 78
-    assert "mnemosyne.db" in wrong_name.stderr
+    custom = make_engine_db(tmp_path / "custom.db", working=2, embedded=1, consolidated=0)
+    engine = shutil.which("mnemosyne")
+    if engine and pathlib.Path(engine).with_name("python").exists():
+        plan = run("backfill", "--db-path", str(custom), "--dry-run")
+        assert plan.returncode == 0, plan.stdout + plan.stderr
+        assert '"working_missing": 1' in plan.stdout, "dry-run prints the plan without -v"
 
 
 def test_backfill_reports_a_missing_engine_function(tmp_path):

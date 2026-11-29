@@ -32,6 +32,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 
 import pytest
 
@@ -435,7 +436,7 @@ SCENARIOS[scenario]()
 
 
 @pytest.fixture(scope="module")
-def engine_overlay() -> pathlib.Path:
+def engine_overlay() -> Iterator[pathlib.Path]:
     source = HELPERS._engine_package_root()
     if source is None:
         if os.environ.get("MNEMOSYNE_REQUIRE_ENGINE") == "1":
