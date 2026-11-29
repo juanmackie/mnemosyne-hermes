@@ -10,12 +10,14 @@ is refused until its patches have been audited.
 
 | Patch | Behavior |
 | --- | --- |
-| `core-beam.py.patch` | Update, get, invalidate, and forget use the existing scope helpers with one runtime snapshot and matching binds. Global working rows are editable across sessions. Successful updates clear recall caches; FTS/vector refresh stays intact. Remember dedup remains session-local, with a comment explaining that boundary. Entity recall extracts capped candidate phrases instead of fuzzy-matching the raw query string, then unions per-candidate matches (raw query kept as the fallback when extraction yields nothing). |
+| `core-beam.py.patch` | Update, get, invalidate, and forget use the existing scope helpers with one runtime snapshot and matching binds. Global working rows are editable across sessions. Successful updates clear recall caches; FTS/vector refresh stays intact. Remember dedup remains session-local, with a comment explaining that boundary. Entity recall extracts capped candidate phrases instead of fuzzy-matching the raw query string, then unions per-candidate matches (raw query kept as the fallback when extraction yields nothing). Dense scores are calibrated cosines, and vector-only working rows are recall candidates; see the calibrated-vector section below. |
 | `core-config.py.patch` | `config.yaml` is written and read as UTF-8 on every platform. The seed header contains an em dash; written through the locale encoding on Windows it landed as a cp1252 byte that the UTF-8 readers (this module and the Hermes provider) then refused to decode. A file an older release wrote in the locale encoding is still read once through that encoding, so an upgrade keeps its values. |
 | `core-entities.py.patch` | Entity fuzzy-match keeps its exact match set with a content-aware pre-filter and a threshold-bounded banded Levenshtein: substring containment selects the loose prefix bound, other pairs are capped at length-ratio (disjoint alphabets score 0), and the surviving matrix aborts outside a Ukkonen band of ±max_dist. Long queries no longer fan out to hundreds of full Python matrices per recall. |
 | `core-memory.py.patch` | The wrapper reports BEAM update success. BEAM authorizes the mutation; an existing legacy mirror is updated through the same connection and deferred transaction. Missing legacy rows do not turn a successful BEAM edit into `not_found`; denied IDs and rolled-back edits emit no wrapper update event. |
 | `mcp_tools.py.patch` | An update with no fields returns a validation error before constructing a memory instance. |
 | `core-llm-conflict-detector.py.patch` | Optional consolidation lock coordination yields during conflict-model calls and retains protection for cost logging. |
+| `core-polyphonic-recall.py.patch` | The polyphonic vector voice scores with the shared calibrated distance-to-cosine helper, maps cosine onto [0, 1] like its numpy fallback, and reports `cosine_similarity` in its metadata. |
+| `core-recall-diagnostics.py.patch` | The explain trace tolerates `dense_score: null` when no vector candidate scored a row, and carries the cross-tier dedup decisions in `dedup_decisions`. |
 | `diagnose.py.patch` | Provider diagnostics accept an explicit store and profile log directory instead of deriving another database from the environment. |
 | `dr-recovery.py.patch` | Backup/restore gzips the raw SQLite page image from `sqlite3.backup()` instead of an `iterdump()` SQL-text dump, so vec0 shadow tables survive the round trip. Restore sniffs the payload and still accepts legacy SQL-text dumps. The pre-restore emergency copy also uses `sqlite3.backup()`, so uncheckpointed WAL frames survive it. Return shapes, filenames, and the metadata sidecar are unchanged. |
 
@@ -105,6 +107,52 @@ Set `MNEMOSYNE_SLEEP_VERIFY=0` to stop checking new summaries. The current patch
 
 `MNEMOSYNE_SLEEP_DEMOTE_SOURCES` lowers the recall weight of a working row whose content was consolidated into a summary that passed the `MNEMOSYNE_SLEEP_VERIFY` coverage check. The row's `importance` is capped at 0.25 (an idempotent one-way `MIN(importance, 0.25)`; rows already at or below the cap are untouched). Rows are never deleted and stay retrievable, and `mnemosyne_forget` remains the only deletion path. Groups whose summary failed the coverage check, and stores running with `MNEMOSYNE_SLEEP_VERIFY` explicitly disabled, are never demoted, so the flag alone cannot silently demote an unverified summary. Demotion counts appear in `consolidation_log.summary_preview` as `demoted=N` and in the `demoted_rows` field of the sleep report; no content is recorded. Reversing a demotion requires restoring `importance` by hand. Set `MNEMOSYNE_SLEEP_DEMOTE_SOURCES=0` to opt out of demotion; coverage verification and its metadata are unaffected.
 
+### Calibrated vector scores and cross-tier dedup
+
+The three diffs share one helper, `beam._vec_distance_to_cosine(distance,
+vec_type, dim)`. It inverts the scale sqlite-vec used at insert time and clamps
+the result to [-1, 1], so a distance from an `int8`, `bit` or `float32` table
+becomes a comparable cosine estimate.
+
+Working memory (#65): a row whose calibrated cosine is at least 0.65 is a
+recall candidate even with zero lexical overlap, and the configured
+`vec_weight` blends that similarity instead of a hardcoded 0.80/0.20 split.
+Rows that entered recall without a vector candidate report
+`"dense_score": null`; `0.0` now always means a measured orthogonal match, so
+tools that read `dense_score` must treat a missing value as "not computed".
+
+Episodic (#66): `dense_score` is that cosine, not a min-max ratio over the
+current candidate set. It no longer changes with `top_k`, the best candidate
+no longer reports 1.0, and working and episodic scores are directly
+comparable. The `memory_embeddings` fallback reports `1 - cos`, so both
+backends agree.
+
+Polyphonic (#65): the vector voice uses the same helper and maps cosine onto
+[0, 1] exactly like its numpy fallback, so its score no longer depends on the
+quantization type and never collapses to zero for a negative cosine. The old
+per-type formulas (`1 - d/2` for int8, `1 - d/dim` for bit, `1/(1+d)` for
+float32) disagreed with each other and with the fallback.
+
+Cross-tier dedup (#68): a summary stands in for a covered working row only
+when it is a verified summary (`sleep_coverage_version: 1` and
+`verified: true`), not a `[pending-ingest]` bundle, covers at most one working
+row, is not an exact source hit, and outscores that row by more than 0.05.
+Every other summary keeps both itself and its covered rows, so a legacy,
+unverified or multi-fact consolidation bundle never hides the canonical
+working fact. `explain` reports each decision in `explain.dedup_decisions`; a
+dropped working row appears as
+`{"dropped_wm_id": ..., "kept_ep_id": ..., "reason": ...}`.
+`MNEMOSYNE_CROSS_TIER_DEDUP=0` still disables the dedup itself. Incomplete
+summaries are filtered before that toggle, so disabling dedup cannot expose an
+unverified summary in place of its source.
+
+Quantization limits the accuracy of these scores. The `int8` path reproduces
+the float cosine to about 0.03 for structured vectors, but for dense
+embedding vectors the rounded values shrink the stored norm and the estimate
+reads up to about 0.07 high. The `bit` path is coarser still: sign bits carry
+far less signal, and its linear map is exact only at cosine 1, 0 and -1. Use
+the scores for ranking within a tier, not as calibrated probabilities.
+
 ### Episodic degradation preservation guard (on by default)
 
 `MNEMOSYNE_DEGRADE_VERIFY` applies a key-token check to each tier-1→2 and tier-2→3 degradation step before the engine rewrites an episodic row in place. A key token is any run of letters and digits that contains a digit or a capital letter (identifiers, numbers, versions, names). After the tier's compression (LLM or keyless truncation), every key token of the stored content must still appear in the compressed text. A step that drops one is cancelled: it is counted in the `coverage_rejected` field of the degradation report (or `coverage_guard: not_evaluated` under `dry_run`), and the row stays at its current tier with its recall weight unchanged. Lowercase prose is not checked, so truncation that drops only prose is allowed. The check does not split groups, retry, or write new rows. It is a deterministic text check, not proof that compression preserved meaning, and it cannot recover content already lost by earlier transitions. Set `MNEMOSYNE_DEGRADE_VERIFY=0` to restore the unguarded in-place rewrite behavior.
@@ -149,6 +197,7 @@ python scripts/apply_engine_patches.py --dry-run
 python scripts/apply_engine_patches.py
 MNEMOSYNE_REQUIRE_ENGINE=1 python tests/test_provider_engine_contract.py
 python tests/test_engine_patches.py
+python tests/test_engine_vector_scoring_and_dedup.py
 ```
 
 The applier reads distribution metadata without importing engine modules or

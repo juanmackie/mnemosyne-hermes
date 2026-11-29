@@ -1,0 +1,73 @@
+--- a/core/polyphonic_recall.py
++++ b/core/polyphonic_recall.py
+@@ -256,6 +256,7 @@
+                 from mnemosyne.core.beam import (
+                     _vec_available,
+                     _effective_vec_type,
++                    _vec_distance_to_cosine,
+                 )
+ 
+                 if _vec_available(conn):
+@@ -319,37 +320,24 @@
+                             dist = rowid_to_dist.get(row["rowid"])
+                             if dist is None:
+                                 continue
+-                            # Normalize sqlite-vec distances to a
+-                            # cosine-similarity-compatible [0, 1] scale
+-                            # so cross-tier dedup against the WM tier's
+-                            # numpy cosine values is meaningful.
+-                            #
+-                            # /review (4-source: Codex structured P2,
+-                            # Codex adversarial MEDIUM, Claude
+-                            # CRITICAL, perf HIGH) caught the pre-fix
+-                            # behavior of using `1.0 - distance`
+-                            # directly: bit-type Hamming distance is
+-                            # an int in [0, EMBEDDING_DIM_BITS], so
+-                            # the score went heavily negative
+-                            # (~-383). WM cosine is in [-1, 1].
+-                            # Dedup at `sim > existing.score` then
+-                            # always preferred WM hits over EM
+-                            # sqlite-vec hits, silently inverting the
+-                            # tier-priority semantics for bit-quantized
+-                            # vectors. Normalize per vec_type:
+-                            #   bit:    1 - dist/EMBEDDING_DIM_BITS
+-                            #   int8:   1 - dist/2  (cosine_dist in
+-                            #                       [0, 2] for unit
+-                            #                       vectors)
+-                            #   raw f32: 1/(1+dist) (L2 → (0, 1])
++                            # LOCAL PATCH (issue #65): score with the shared
++                            # calibrated distance->cosine map in
++                            # `beam._vec_distance_to_cosine`, then map cosine
++                            # onto [0, 1] exactly as the numpy fallback below
++                            # does. The replaced formulas were mutually
++                            # inconsistent (`1 - dist/2` for int8,
++                            # `1 - dist/dim` for bit, `1/(1+dist)` for
++                            # float32), so the same pair of vectors scored
++                            # differently per vector type and cross-tier dedup
++                            # against WM cosine values picked a winner by
++                            # quantization, not by similarity. The [0, 1] map
++                            # also keeps a negative cosine from collapsing the
++                            # voice score to 0 or below.
+                             raw_dist = float(dist)
+-                            if vec_type == "bit":
+-                                # Resolved from configured model dim
+-                                sim = 1.0 - (raw_dist / _EMBEDDING_DIM_BITS)
+-                            elif vec_type == "int8":
+-                                sim = 1.0 - (raw_dist / 2.0)
+-                            else:
+-                                sim = 1.0 / (1.0 + raw_dist)
++                            cos_sim = _vec_distance_to_cosine(
++                                raw_dist, vec_type, int(_EMBEDDING_DIM_BITS)
++                            )
++                            sim = min(1.0, max(0.0, (cos_sim + 1.0) / 2.0))
+                             existing = by_id.get(mid)
+                             if existing is None or sim > existing.score:
+                                 by_id[mid] = RecallResult(
+@@ -358,6 +346,7 @@
+                                     voice="vector",
+                                     metadata={
+                                         "similarity": sim,
++                                        "cosine_similarity": cos_sim,
+                                         "raw_distance": raw_dist,
+                                         "vec_type": vec_type,
+                                         "embedding_tier": "episodic",
