@@ -318,6 +318,142 @@ def _prefetch_content_char_limit() -> int:
 
 
 
+def _prefetch_recent_session_user_limit() -> int:
+    """Return the bounded recent-session continuity row count (0..3)."""
+    raw = os.environ.get("MNEMOSYNE_PREFETCH_RECENT_USER_LIMIT", "2").strip()
+    try:
+        return min(3, max(0, int(raw)))
+    except ValueError:
+        logger.warning(
+            "Invalid MNEMOSYNE_PREFETCH_RECENT_USER_LIMIT=%r; using default 2",
+            raw,
+        )
+        return 2
+
+
+# LOCAL PATCH: P62 semantic recent-session continuity uses a 0.45 default.
+def _prefetch_recent_user_similarity() -> float:
+    """Minimum cosine similarity for semantic recent-session continuity."""
+    default = 0.45
+    raw = os.environ.get(
+        "MNEMOSYNE_PREFETCH_RECENT_USER_MIN_SIMILARITY", str(default)
+    ).strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning(
+            "Invalid MNEMOSYNE_PREFETCH_RECENT_USER_MIN_SIMILARITY=%r; using default %s",
+            raw,
+            default,
+        )
+        return default
+    if not 0.0 <= value <= 1.0:
+        logger.warning(
+            "Out-of-range MNEMOSYNE_PREFETCH_RECENT_USER_MIN_SIMILARITY=%r; using default %s",
+            raw,
+            default,
+        )
+        return default
+    return value
+
+
+# LOCAL PATCH: P62 reuses the engine's local query embedding; no second model,
+# provider key or network call is introduced.
+def _prefetch_query_embedding(query: str) -> Optional[Any]:
+    """Return the local query embedding already used by engine recall, if available."""
+    try:
+        from mnemosyne.core import embeddings
+
+        return embeddings.embed_query(query)
+    except Exception as exc:
+        logger.debug("Mnemosyne: recent context embedding unavailable: %s", exc)
+        return None
+
+
+# LOCAL PATCH: P62 compares bounded local vectors instead of adding a second
+# similarity model to the automatic-context path.
+def _recent_user_semantically_related(query_embedding: Any, stored_json: Any) -> bool:
+    """Compare bounded local vectors without another model or network call."""
+    if query_embedding is None or not isinstance(stored_json, str):
+        return False
+    try:
+        query_vector = list(query_embedding)
+        stored_vector = json.loads(stored_json)
+        if not isinstance(stored_vector, list) or len(query_vector) != len(stored_vector):
+            return False
+        dot = sum(
+            float(a) * float(b) for a, b in zip(query_vector, stored_vector, strict=True)
+        )
+        query_norm = sum(float(value) ** 2 for value in query_vector) ** 0.5
+        stored_norm = sum(float(value) ** 2 for value in stored_vector) ** 0.5
+        denominator = query_norm * stored_norm
+        return denominator > 0 and dot / denominator >= _prefetch_recent_user_similarity()
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+# LOCAL PATCH: P62 restores recent-session continuity: the newest one or two
+# user rows from the active session are injected when they share a meaningful
+# token with the query or clear the semantic gate. Global rows are excluded, so
+# this is conversation continuity, not a second global recall path.
+def _prefetch_recent_session_users(beam, query: str) -> List[Dict[str, Any]]:
+    """Return lexically or semantically connected recent user rows from this session."""
+    if not _parse_env_bool("MNEMOSYNE_PREFETCH_RECENT_USER", True):
+        return []
+    limit = _prefetch_recent_session_user_limit()
+    if limit == 0:
+        return []
+    query_tokens = _prefetch_tokens(query)
+    if not query_tokens:
+        return []
+    try:
+        rows = beam.conn.execute(
+            """
+            SELECT id, content, source, timestamp, importance, trust_tier,
+                   scope, veracity, embedding_json
+            FROM working_memory
+            LEFT JOIN memory_embeddings ON memory_embeddings.memory_id = working_memory.id
+            WHERE session_id = ? AND scope = 'session'
+              AND content LIKE '[USER]%'
+              AND (valid_until IS NULL OR valid_until > ?)
+              AND superseded_by IS NULL
+            ORDER BY timestamp DESC, id DESC
+            LIMIT ?
+            """,
+            (beam.session_id, datetime.now().isoformat(), limit),
+        ).fetchall()
+    except Exception as exc:
+        logger.debug("Mnemosyne: recent session context read failed: %s", exc)
+        return []
+    out: List[Dict[str, Any]] = []
+    query_embedding = None
+    for row in rows:
+        content = row["content"] if hasattr(row, "keys") else row[1]
+        lexical = bool(query_tokens.intersection(_prefetch_tokens(content)))
+        semantic = False
+        if not lexical and _prefetch_recent_user_similarity() > 0:
+            if query_embedding is None:
+                query_embedding = _prefetch_query_embedding(query)
+            stored_json = row["embedding_json"] if hasattr(row, "keys") else row[8]
+            semantic = _recent_user_semantically_related(query_embedding, stored_json)
+        if not (lexical or semantic):
+            continue
+        if _is_low_quality_prefetch(content):
+            continue
+        out.append({
+            "id": row["id"] if hasattr(row, "keys") else row[0],
+            "content": content,
+            "source": row["source"] if hasattr(row, "keys") else row[2],
+            "timestamp": row["timestamp"] if hasattr(row, "keys") else row[3],
+            "importance": row["importance"] if hasattr(row, "keys") else row[4],
+            "trust_tier": row["trust_tier"] if hasattr(row, "keys") else row[5],
+            "scope": row["scope"] if hasattr(row, "keys") else row[6],
+            "veracity": row["veracity"] if hasattr(row, "keys") else row[7],
+            "tier": "working",
+        })
+    return out
+
+
 def _sync_turn_user_limit() -> int:
     """Return the per-turn user content truncation limit.
 
@@ -2840,6 +2976,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             (name, os.environ.get(name, ""))
             for name in (
                 "MNEMOSYNE_PREFETCH_CONTENT_CHARS",
+                "MNEMOSYNE_PREFETCH_RECENT_USER",
+                "MNEMOSYNE_PREFETCH_RECENT_USER_LIMIT",
+                "MNEMOSYNE_PREFETCH_RECENT_USER_MIN_SIMILARITY",
                 "MNEMOSYNE_PREFETCH_TOTAL_CHARS",
                 "MNEMOSYNE_PREFETCH_MODEL_SLOT_LIMIT",
                 "MNEMOSYNE_PREFETCH_MODEL_SLOT_MIN_OVERLAP",
@@ -3280,7 +3419,14 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             with self._prefetch_cache_lock:
                 self._prefetch_stats["last_lock_wait_ms"] = lock_wait_ms
                 self._prefetch_stats["last_recall_ms"] = recall_ms
-            if not results:
+            # LOCAL PATCH: P62 adds lexically or semantically connected recent
+            # session user rows for continuity, even when recall is empty.
+            recent_users = (
+                _prefetch_recent_session_users(self._beam, query)
+                if profile.top_k > 0
+                else []
+            )
+            if not results and not recent_users:
                 bank_counts = {
                     "rows_seen": 0, "selected": 0, "skipped_low_quality": 0,
                     "skipped_source": 0, "skipped_relevance": 0,
@@ -3328,8 +3474,26 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     filtered = kept
             if profile.semantic_dedup:
                 filtered = _semantic_dedup_prefetch(filtered)
-            # Cap back to the intended injection size after over-fetch+filter.
-            filtered = filtered[:profile.top_k]
+            # LOCAL PATCH: P62 reserve slots for recent session continuity and
+            # drop duplicates between the two sources.
+            recent_unique: List[Dict[str, Any]] = []
+            recent_texts: Set[str] = set()
+            for recent in recent_users:
+                recent_text = " ".join(str(recent.get("content") or "").split()).casefold()
+                if recent_text and recent_text not in recent_texts:
+                    recent_texts.add(recent_text)
+                    recent_unique.append(recent)
+            if recent_unique:
+                filtered = [
+                    row for row in filtered
+                    if " ".join(str(row.get("content") or "").split()).casefold()
+                    not in recent_texts
+                ]
+                room = max(profile.top_k - len(recent_unique), 0)
+                filtered = filtered[:room] + recent_unique[:profile.top_k]
+            else:
+                # Cap back to the intended injection size after over-fetch+filter.
+                filtered = filtered[:profile.top_k]
             counts["selected"] = len(filtered)
             self._prefetch_call_state.bank_counts = dict(counts)
             self._prefetch_last_bank_counts = counts

@@ -17,9 +17,9 @@
   },
   "files": {
     "hermes_memory_provider/__init__.py": {
-      "sha256": "H4AtXdkPl24C5xccP206UhYZXbDGlSWi2v2QRnoNLEs",
-      "bytes": 302061,
-      "lines": 6305
+      "sha256": "kMBeWUlKmRlFjuZBy1gDnmxIhsRb4lajpFeuy-8rXxQ",
+      "bytes": 309237,
+      "lines": 6469
     },
     "hermes_memory_provider/audit.py": {
       "sha256": "D9GLkqzg6Nd--AdouH1YIe731WhXpFwvgZEKgGRcAdg",
@@ -118,7 +118,8 @@
       "P54 opt-out switch MNEMOSYNE_LABEL_STRICT_ABSTAIN for P51 strict label abstention and complete recall-guard keys in _prefetch_cache_key",
       "P57 hydrate P50 label index on initialize() and batch recall/prefetch metadata reads (eliminates double N+1 beam.get())",
       "P58 prefetch relative adjusted-score floor (min_relative_score=0.45) drops weak trailing distractors",
-      "P59 opt-in multi-signal recall confidence verdict (MNEMOSYNE_RECALL_CONFIDENCE_ENABLED) and content-free per-band diagnostics"
+      "P59 opt-in multi-signal recall confidence verdict (MNEMOSYNE_RECALL_CONFIDENCE_ENABLED) and content-free per-band diagnostics",
+      "P62 recent-session continuity: up to two newest session user rows are injected when they share a meaningful token with the query or clear the 0.45 cosine gate; global rows excluded, no second model call, every knob in the prefetch cache key"
     ],
     "hermes_memory_provider/cli.py": [
       "P4 doctor names the required engine and the install command on failure",
