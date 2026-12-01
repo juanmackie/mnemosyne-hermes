@@ -39,6 +39,14 @@ resolves the visible rowids first (one indexed read, capped at 900) and hands
   (999) as well as `vec0`'s `k` ceiling (4096). Above the cap the previous
   k-before-filter path applies unchanged.
 
+`working_memory(scope)` is indexed so that OR plans as a `MULTI-INDEX OR`.
+Without it, `idx_wm_context_global` is a partial index and cannot serve the OR,
+so the visible-rowid resolve scanned the whole store: 45.87 ms versus 0.01 ms
+(isolated, 100,612 rows), and explicit recall p50 89.4 -> 29.5 ms end to end over
+six alternating rounds. The index must be created **after** the v2.2 `scope`
+migration; next to the other early index statements it raises
+`no such column: scope` on a pre-migration store.
+
 An explicit `k` above 4096 is clamped with a warning in both the working and
 episodic searches. Unclamped, `mnemosyne_recall` with `limit >= 1366` raised
 `OperationalError` straight out of the tool (`k = limit * 3` versus the 4096
