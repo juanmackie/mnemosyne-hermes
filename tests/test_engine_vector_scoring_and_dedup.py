@@ -589,9 +589,21 @@ def scenario_fts_query_terms():
     # Real content terms must survive the filter.
     assert {"orion", "gateway"} <= terms, terms
 
+    # The scope index must stay partial on the global disjunct. A plain index
+    # on scope also enables the OR plan but wins the planner's choice for
+    # session-scoped reads, turning the continuity query into a whole-store scan.
+    memory = _memory("fts_terms")
+    indexes = {
+        row[0] for row in memory.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='working_memory'"
+            " AND name LIKE 'idx_wm_scope%'"
+        )
+    }
+    assert "idx_wm_scope_global" in indexes, indexes
+    assert "idx_wm_scope" not in indexes, indexes
+
     # Behavioural proof: 200 rows sharing the filler wording must not be
     # candidates for a query whose only wide term was filtered out.
-    memory = _memory("fts_terms")
     _register("orion gateway note", 0.9)
     for index in range(200):
         memory.remember(f"unrelated filler row number {index} for scale testing only", importance=0.1, scope="session")

@@ -39,13 +39,22 @@ resolves the visible rowids first (one indexed read, capped at 900) and hands
   (999) as well as `vec0`'s `k` ceiling (4096). Above the cap the previous
   k-before-filter path applies unchanged.
 
-`working_memory(scope)` is indexed so that OR plans as a `MULTI-INDEX OR`.
-Without it, `idx_wm_context_global` is a partial index and cannot serve the OR,
-so the visible-rowid resolve scanned the whole store: 45.87 ms versus 0.01 ms
-(isolated, 100,612 rows), and explicit recall p50 89.4 -> 29.5 ms end to end over
-six alternating rounds. The index must be created **after** the v2.2 `scope`
-migration; next to the other early index statements it raises
-`no such column: scope` on a pre-migration store.
+`idx_wm_scope_global` is a **partial** index, `working_memory(scope) WHERE
+scope = 'global'`, so the session/global visibility predicate can plan as a
+`MULTI-INDEX OR`. Without it the visible-rowid resolve scanned the whole store:
+45.18 ms against 0.01 ms isolated at 100,612 rows, and over six alternating
+rounds recall p50 91.1 -> 26.4 ms and prefetch p50 89.1 -> 26.9 ms.
+
+It must stay partial. A plain index on `scope` also enables the `MULTI-INDEX OR`
+but becomes a better candidate than `idx_wm_session` for every session-scoped
+query: the recent-session continuity read went from a 0.22 ms session seek to a
+28.8 ms scan of every session row, which silently consumed most of the resolve
+win (prefetch p50 improved only 2.7% instead of 69.9%). Partial, the index
+serves the global disjunct and leaves session reads on the session index.
+
+The index must be created **after** the v2.2 `scope` migration; next to the
+other early index statements it raises `no such column: scope` on a pre-migration
+store.
 
 An explicit `k` above 4096 is clamped with a warning in both the working and
 episodic searches. Unclamped, `mnemosyne_recall` with `limit >= 1366` raised
