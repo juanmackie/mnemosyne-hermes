@@ -52,6 +52,17 @@ episodic searches. Unclamped, `mnemosyne_recall` with `limit >= 1366` raised
 `OperationalError` straight out of the tool (`k = limit * 3` versus the 4096
 ceiling); a large internal `top_k` lost the whole vector voice silently.
 
+`_fts_query_terms` drops the terms the product stamps on a stored turn rather
+than the user's target (`user`, `assistant`) and `only` joined the existing
+function-word set. A working-memory FTS match on any one of them selects the
+whole store, and the OR ranker then scores every row: on 100,612 rows `"user"`
+matched 100,092 and one recall query took 480 ms against 1 ms without it. Over
+50 real queries the term cost fell from 2,734 ms to 643 ms (p90 257 -> 6.6 ms),
+and at the same store size the paired medians moved recall p50 -12.6% and
+prefetch p50 -9.8% with `recall_at_5` 0.68, `precision_at_5` 0.500 and
+`prefetch_recall` 0.56 unchanged. The filter lives in `_fts_query_terms`, not in
+`_FACT_MATCH_STOPWORDS`, so lexical precision gates keep the original wording.
+
 The recall-counter attribution commit runs under `PRAGMA synchronous=NORMAL`
 scoped to that commit, then restores the previous mode; a caller transaction
 keeps its own durability setting. Attribution still persists. Measured on the

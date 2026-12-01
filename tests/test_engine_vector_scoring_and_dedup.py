@@ -578,9 +578,33 @@ def scenario_vector_bounds():
     memory.conn.close()
 
 
+def scenario_fts_query_terms():
+    """A corpus-wide filler term must not reach the FTS query."""
+    from mnemosyne.core import beam as engine_beam
+
+    terms = {t.strip('"').casefold() for t in engine_beam._fts_query_terms(
+        "only the user asked about orion gateway")}
+    assert "only" not in terms, terms
+    assert "user" not in terms, terms
+    # Real content terms must survive the filter.
+    assert {"orion", "gateway"} <= terms, terms
+
+    # Behavioural proof: 200 rows sharing the filler wording must not be
+    # candidates for a query whose only wide term was filtered out.
+    memory = _memory("fts_terms")
+    _register("orion gateway note", 0.9)
+    for index in range(200):
+        memory.remember(f"unrelated filler row number {index} for scale testing only", importance=0.1, scope="session")
+    wanted = memory.remember("orion gateway note", importance=0.9, scope="session")
+    rows = engine_beam._fts_search_working(memory.conn, "only user orion gateway", k=50)
+    assert [row["id"] for row in rows] == [wanted], [row["id"] for row in rows]
+    memory.conn.close()
+
+
 SCENARIOS = {
     "calibration": scenario_calibration,
     "vector_bounds": scenario_vector_bounds,
+    "fts_query_terms": scenario_fts_query_terms,
     "episodic_dense": scenario_episodic_dense,
     "working_vector": scenario_working_vector,
     "dedup": scenario_dedup,
@@ -650,6 +674,12 @@ def test_scoped_vector_bounds_and_attribution_durability(
     engine_overlay: pathlib.Path, tmp_path: pathlib.Path
 ) -> None:
     _run_scenario(engine_overlay, "vector_bounds", tmp_path)
+
+
+def test_corpus_wide_filler_terms_never_reach_the_fts_query(
+    engine_overlay: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    _run_scenario(engine_overlay, "fts_query_terms", tmp_path)
 
 
 if __name__ == "__main__":
