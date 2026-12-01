@@ -11,6 +11,10 @@ Covers three audited engine fixes:
 * #68 -- a summary may stand in for its source only when it is a verified,
   single-fact, non-``[pending-ingest]`` summary that beats the source by more
   than 0.05; ``explain`` must report the decision.
+* Scoped vector recall and the vec0 ``k`` ceiling -- a visibility-scoped query
+  returns ``k`` of the *visible* rows instead of ``k`` of the whole store, an
+  explicit ``k`` above vec0's 4096 ceiling keeps its candidates, and the
+  bounded recall attribution leaves the connection's durability mode intact.
 
 The test reconstructs an isolated copy from the audited engine originals,
 applies the repository patches, and runs each scenario in a subprocess with a
@@ -529,8 +533,54 @@ def scenario_polyphonic_voice():
     memory.conn.close()
 
 
+def scenario_vector_bounds():
+    """Scoped vector candidates, the vec0 k ceiling, and attribution durability."""
+    from mnemosyne.core import beam as engine_beam
+
+    _register(QUERY, 1.0)
+    _register("orion same session low similarity", 0.20)
+    _register("orion other session high similarity", 0.98)
+    memory = _memory("bounds")
+    own = memory.remember("orion same session low similarity", importance=0.5, scope="session")
+    foreign = memory.remember("orion other session high similarity", importance=0.5, scope="session")
+    memory.conn.execute(
+        "UPDATE working_memory SET session_id = 'some-other-session' WHERE id = ?", (foreign,)
+    )
+    memory.conn.commit()
+
+    # The closer candidate belongs to another session, so a k-of-the-whole-store
+    # window would spend its only slot on a row this caller cannot see.
+    scoped_sql = "wm.session_id = ? AND wm.superseded_by IS NULL"
+    scoped = engine_beam._wm_vec_search_sqlite(
+        memory.conn, _vector_for(QUERY), 1,
+        where_sql=scoped_sql, where_params=(memory.session_id,),
+    )
+    assert [row["id"] for row in scoped] == [own], scoped
+
+    # An explicit k above vec0's ceiling must keep the vector voice instead of
+    # raising, or silently returning nothing.
+    engine_beam._vec_insert(memory.conn, 9001, _vector_for(QUERY).tolist())
+    memory.conn.commit()
+    assert engine_beam._vec_search(memory.conn, _vector_for(QUERY).tolist(), k=4500), (
+        "episodic vector search lost every candidate above the vec0 k ceiling"
+    )
+
+    # Recall-counter attribution runs in a bounded durability mode that must be
+    # restored, and the counter it commits must survive the trade.
+    before = memory.conn.execute("PRAGMA synchronous").fetchone()[0]
+    memory.recall(QUERY, top_k=5)
+    after = memory.conn.execute("PRAGMA synchronous").fetchone()[0]
+    assert before == after == 2, (before, after)
+    counted = memory.conn.execute(
+        "SELECT COUNT(*) FROM working_memory WHERE recall_count > 0"
+    ).fetchone()[0]
+    assert counted > 0, counted
+    memory.conn.close()
+
+
 SCENARIOS = {
     "calibration": scenario_calibration,
+    "vector_bounds": scenario_vector_bounds,
     "episodic_dense": scenario_episodic_dense,
     "working_vector": scenario_working_vector,
     "dedup": scenario_dedup,
@@ -594,6 +644,12 @@ def test_polyphonic_vector_voice_is_calibrated(
     engine_overlay: pathlib.Path, tmp_path: pathlib.Path
 ) -> None:
     _run_scenario(engine_overlay, "polyphonic_voice", tmp_path)
+
+
+def test_scoped_vector_bounds_and_attribution_durability(
+    engine_overlay: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    _run_scenario(engine_overlay, "vector_bounds", tmp_path)
 
 
 if __name__ == "__main__":

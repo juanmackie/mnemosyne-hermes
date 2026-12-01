@@ -4,9 +4,10 @@
     "core/beam.py": {
       "original_sha256": "00d79c0642a01b666473fd6e36749ed012802930ea8694eb24f3b17593a20aa0",
       "patch": "core-beam.py.patch",
-      "patch_sha256": "11b18c83caacb9e807f6a6517e31d02800ca33b025cca01f8044886ced3c1557",
-      "patched_sha256": "2301bd21ca611c503769346fca541cd15a7c41b69e633320fded10b5a1bee684",
+      "patch_sha256": "038f4e7b40a0a3043e293c078bb666593c020045ebc9da582f769944e31d1bef",
+      "patched_sha256": "d543446c4253320d680e81820f257a2ca35d746fb9d1d83b9b19d22dcd462924",
       "previous_patched_sha256": [
+        "2301bd21ca611c503769346fca541cd15a7c41b69e633320fded10b5a1bee684",
         "daf870115d2f6fd3defab8d953d7e5e6a7cdd20a09d0dc40331decc7b963229a",
         "d19a27c6a9ae60e70f37f4e5c3e4d6e56a238c2fc56dc5fad9e8e888191ba4da",
         "287e030cc7f45aa0db3f4c7a00c742bd4de699c5e9af6e68ba35fd25c0608836",

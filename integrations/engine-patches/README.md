@@ -10,7 +10,7 @@ is refused until its patches have been audited.
 
 | Patch | Behavior |
 | --- | --- |
-| `core-beam.py.patch` | Update, get, invalidate, and forget use the existing scope helpers with one runtime snapshot and matching binds. Global working rows are editable across sessions. Successful updates clear recall caches; FTS/vector refresh stays intact. Remember dedup remains session-local, with a comment explaining that boundary. Entity recall extracts capped candidate phrases instead of fuzzy-matching the raw query string, then unions per-candidate matches (raw query kept as the fallback when extraction yields nothing). Dense scores are calibrated cosines, and vector-only working rows are recall candidates; see the calibrated-vector section below. Vector coverage counts every working row, and the missing or orphaned vectors it exposes can be backfilled or swept. |
+| `core-beam.py.patch` | Update, get, invalidate, and forget use the existing scope helpers with one runtime snapshot and matching binds. Global working rows are editable across sessions. Successful updates clear recall caches; FTS/vector refresh stays intact. Remember dedup remains session-local, with a comment explaining that boundary. Entity recall extracts capped candidate phrases instead of fuzzy-matching the raw query string, then unions per-candidate matches (raw query kept as the fallback when extraction yields nothing). Dense scores are calibrated cosines, and vector-only working rows are recall candidates; see the calibrated-vector section below. Vector coverage counts every working row, and the missing or orphaned vectors it exposes can be backfilled or swept. Visibility-scoped vector recall, the vec0 `k` ceiling, and the bounded recall attribution are described below. |
 | `core-config.py.patch` | `config.yaml` is written and read as UTF-8 on every platform. The seed header contains an em dash; written through the locale encoding on Windows it landed as a cp1252 byte that the UTF-8 readers (this module and the Hermes provider) then refused to decode. A file an older release wrote in the locale encoding is still read once through that encoding, so an upgrade keeps its values. |
 | `core-entities.py.patch` | Entity fuzzy-match keeps its exact match set with a content-aware pre-filter and a threshold-bounded banded Levenshtein: substring containment selects the loose prefix bound, other pairs are capped at length-ratio (disjoint alphabets score 0), and the surviving matrix aborts outside a Ukkonen band of ±max_dist. Long queries no longer fan out to hundreds of full Python matrices per recall. |
 | `core-memory.py.patch` | The wrapper reports BEAM update success. BEAM authorizes the mutation; an existing legacy mirror is updated through the same connection and deferred transaction. Missing legacy rows do not turn a successful BEAM edit into `not_found`; denied IDs and rolled-back edits emit no wrapper update event. |
@@ -20,6 +20,38 @@ is refused until its patches have been audited.
 | `core-recall-diagnostics.py.patch` | The explain trace tolerates `dense_score: null` when no vector candidate scored a row, and carries the cross-tier dedup decisions in `dedup_decisions`. |
 | `diagnose.py.patch` | Provider diagnostics accept an explicit store and profile log directory instead of deriving another database from the environment. They report working-memory rows with no vector at all, vectors whose memory row is gone, and episodic rows missing from `vec_episodes`, and fail `embedding_model_match` when most stored vectors came from a model other than the active one. |
 | `dr-recovery.py.patch` | Backup/restore gzips the raw SQLite page image from `sqlite3.backup()` instead of an `iterdump()` SQL-text dump, so vec0 shadow tables survive the round trip. Restore sniffs the payload and still accepts legacy SQL-text dumps. The pre-restore emergency copy also uses `sqlite3.backup()`, so uncheckpointed WAL frames survive it. Return shapes, filenames, and the metadata sidecar are unchanged. |
+
+### Vector bounds in `core-beam.py.patch`
+
+`vec0` applies `k` at the index level and only then joins, so a
+visibility-scoped working-memory vector query used to take k-of-the-whole
+store and discard the rows the caller cannot see. `_wm_vec_search_sqlite`
+resolves the visible rowids first (one indexed read, capped at 900) and hands
+`vec0` a bounded `rowid IN (...)` set with `k = min(k, visible)`, so `k` means
+"k of the visible rows". Two measured details keep that true:
+
+- `vec0` treats `rowid IN (...)` as a pre-filter only when the set has two or
+  more bound values. A single bound rowid takes the equality path, where `k`
+  applies first and the filter then drops the only candidate, so a one-row set
+  is bound twice. Do not "simplify" that away: the query returns nothing for a
+  session that holds exactly one visible row.
+- The 900-rowid cap stays below the oldest supported `MAX_VARIABLE_NUMBER`
+  (999) as well as `vec0`'s `k` ceiling (4096). Above the cap the previous
+  k-before-filter path applies unchanged.
+
+An explicit `k` above 4096 is clamped with a warning in both the working and
+episodic searches. Unclamped, `mnemosyne_recall` with `limit >= 1366` raised
+`OperationalError` straight out of the tool (`k = limit * 3` versus the 4096
+ceiling); a large internal `top_k` lost the whole vector voice silently.
+
+The recall-counter attribution commit runs under `PRAGMA synchronous=NORMAL`
+scoped to that commit, then restores the previous mode; a caller transaction
+keeps its own durability setting. Attribution still persists. Measured on the
+session-scoped instrument (50 threads, 3 repeats): dev `prefetch_recall` 0.56
+and holdout 0.52 unchanged, holdout `recall_at_5` 0.66 -> 0.68, `precision_at_5`
+0.380 -> 0.464, prefetch p50 33.48 -> 23.42 ms. At 100,612 rows the scoped
+candidate search costs ~7 ms of median prefetch latency and returns
+`precision_at_5` 0.424 -> 0.500.
 
 P31 removes import-time default database initialization from `core.memory`.
 Each real constructor (including the standalone default-memory helper) still
