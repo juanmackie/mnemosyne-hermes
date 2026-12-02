@@ -220,6 +220,29 @@ if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
 
 
+def test_probe_payload_ignores_native_logging_after_the_json():
+    """The engine's libraries log after the payload, so position is not identity.
+
+    ``cmd_backfill`` concatenates the probe's stdout and stderr; on the CI
+    interpreter onnxruntime writes a warning after the JSON object, and taking
+    the last line therefore emitted a log line instead of the result.
+    """
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("mnemosyne_maintain", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    result = {"result": {"status": "dry_run", "working_missing": 7}}
+    output = (
+        json.dumps(result) + "\n"
+        "[W:onnxruntime:Default, device_discovery.cc:95 GetPciBusId] Skipping pci_bus_id"
+    )
+    assert json.loads(module._probe_payload(output)) == result
+    # No JSON at all still reports the last line, so a crash stays readable.
+    assert module._probe_payload("cannot import the engine\nno such table") == "no such table"
+
+
 def test_unique_snapshot_path_reservation_is_atomic_under_threads(tmp_path):
     import importlib.util
     import threading

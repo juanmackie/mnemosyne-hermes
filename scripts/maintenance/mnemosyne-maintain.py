@@ -1205,6 +1205,26 @@ def engine_python(home: Path) -> str | None:
     return None
 
 
+def _probe_payload(output: str) -> str:
+    """The probe's JSON line, which is not always the last line it wrote.
+
+    ``output`` concatenates stdout and stderr, and the engine's native
+    libraries log after the payload, so position says nothing about which line
+    is the result. Pick the last line that parses as a JSON object; fall back to
+    the final line so a crash still shows something.
+    """
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    for line in reversed(lines):
+        if not line.startswith("{"):
+            continue
+        try:
+            json.loads(line)
+        except ValueError:
+            continue
+        return line
+    return lines[-1] if lines else ""
+
+
 def cmd_backfill(args) -> int:
     """Embed rows that have no vector yet, using the engine's own model."""
     home = hermes_home(args.hermes_home)
@@ -1240,7 +1260,7 @@ def cmd_backfill(args) -> int:
         warn("\n".join(output.splitlines()[-8:] or ["no output"]))
         return proc.returncode
     if (args.dry_run or args.verbose) and output:
-        say(f"backfill: {output.splitlines()[-1]}")
+        say(f"backfill: {_probe_payload(output)}")
     return 0
 
 
