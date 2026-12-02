@@ -11,6 +11,10 @@ Covers three audited engine fixes:
 * #68 -- a summary may stand in for its source only when it is a verified,
   single-fact, non-``[pending-ingest]`` summary that beats the source by more
   than 0.05; ``explain`` must report the decision.
+* Scoped vector recall and the vec0 ``k`` ceiling -- a visibility-scoped query
+  returns ``k`` of the *visible* rows instead of ``k`` of the whole store, an
+  explicit ``k`` above vec0's 4096 ceiling keeps its candidates, and the
+  bounded recall attribution leaves the connection's durability mode intact.
 
 The test reconstructs an isolated copy from the audited engine originals,
 applies the repository patches, and runs each scenario in a subprocess with a
@@ -529,8 +533,90 @@ def scenario_polyphonic_voice():
     memory.conn.close()
 
 
+def scenario_vector_bounds():
+    """Scoped vector candidates, the vec0 k ceiling, and attribution durability."""
+    from mnemosyne.core import beam as engine_beam
+
+    _register(QUERY, 1.0)
+    _register("orion same session low similarity", 0.20)
+    _register("orion other session high similarity", 0.98)
+    memory = _memory("bounds")
+    own = memory.remember("orion same session low similarity", importance=0.5, scope="session")
+    foreign = memory.remember("orion other session high similarity", importance=0.5, scope="session")
+    memory.conn.execute(
+        "UPDATE working_memory SET session_id = 'some-other-session' WHERE id = ?", (foreign,)
+    )
+    memory.conn.commit()
+
+    # The closer candidate belongs to another session, so a k-of-the-whole-store
+    # window would spend its only slot on a row this caller cannot see.
+    scoped_sql = "wm.session_id = ? AND wm.superseded_by IS NULL"
+    scoped = engine_beam._wm_vec_search_sqlite(
+        memory.conn, _vector_for(QUERY), 1,
+        where_sql=scoped_sql, where_params=(memory.session_id,),
+    )
+    assert [row["id"] for row in scoped] == [own], scoped
+
+    # An explicit k above vec0's ceiling must keep the vector voice instead of
+    # raising, or silently returning nothing.
+    engine_beam._vec_insert(memory.conn, 9001, _vector_for(QUERY).tolist())
+    memory.conn.commit()
+    assert engine_beam._vec_search(memory.conn, _vector_for(QUERY).tolist(), k=4500), (
+        "episodic vector search lost every candidate above the vec0 k ceiling"
+    )
+
+    # Recall-counter attribution runs in a bounded durability mode that must be
+    # restored, and the counter it commits must survive the trade.
+    before = memory.conn.execute("PRAGMA synchronous").fetchone()[0]
+    memory.recall(QUERY, top_k=5)
+    after = memory.conn.execute("PRAGMA synchronous").fetchone()[0]
+    assert before == after == 2, (before, after)
+    counted = memory.conn.execute(
+        "SELECT COUNT(*) FROM working_memory WHERE recall_count > 0"
+    ).fetchone()[0]
+    assert counted > 0, counted
+    memory.conn.close()
+
+
+def scenario_fts_query_terms():
+    """A corpus-wide filler term must not reach the FTS query."""
+    from mnemosyne.core import beam as engine_beam
+
+    terms = {t.strip('"').casefold() for t in engine_beam._fts_query_terms(
+        "only the user asked about orion gateway")}
+    assert "only" not in terms, terms
+    assert "user" not in terms, terms
+    # Real content terms must survive the filter.
+    assert {"orion", "gateway"} <= terms, terms
+
+    # The scope index must stay partial on the global disjunct. A plain index
+    # on scope also enables the OR plan but wins the planner's choice for
+    # session-scoped reads, turning the continuity query into a whole-store scan.
+    memory = _memory("fts_terms")
+    indexes = {
+        row[0] for row in memory.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='working_memory'"
+            " AND name LIKE 'idx_wm_scope%'"
+        )
+    }
+    assert "idx_wm_scope_global" in indexes, indexes
+    assert "idx_wm_scope" not in indexes, indexes
+
+    # Behavioural proof: 200 rows sharing the filler wording must not be
+    # candidates for a query whose only wide term was filtered out.
+    _register("orion gateway note", 0.9)
+    for index in range(200):
+        memory.remember(f"unrelated filler row number {index} for scale testing only", importance=0.1, scope="session")
+    wanted = memory.remember("orion gateway note", importance=0.9, scope="session")
+    rows = engine_beam._fts_search_working(memory.conn, "only user orion gateway", k=50)
+    assert [row["id"] for row in rows] == [wanted], [row["id"] for row in rows]
+    memory.conn.close()
+
+
 SCENARIOS = {
     "calibration": scenario_calibration,
+    "vector_bounds": scenario_vector_bounds,
+    "fts_query_terms": scenario_fts_query_terms,
     "episodic_dense": scenario_episodic_dense,
     "working_vector": scenario_working_vector,
     "dedup": scenario_dedup,
@@ -594,6 +680,18 @@ def test_polyphonic_vector_voice_is_calibrated(
     engine_overlay: pathlib.Path, tmp_path: pathlib.Path
 ) -> None:
     _run_scenario(engine_overlay, "polyphonic_voice", tmp_path)
+
+
+def test_scoped_vector_bounds_and_attribution_durability(
+    engine_overlay: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    _run_scenario(engine_overlay, "vector_bounds", tmp_path)
+
+
+def test_corpus_wide_filler_terms_never_reach_the_fts_query(
+    engine_overlay: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    _run_scenario(engine_overlay, "fts_query_terms", tmp_path)
 
 
 if __name__ == "__main__":
