@@ -220,6 +220,29 @@ if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
 
 
+def test_probe_payload_ignores_native_logging_after_the_json():
+    """The engine's libraries log after the payload, so position is not identity.
+
+    ``cmd_backfill`` concatenates the probe's stdout and stderr; on the CI
+    interpreter onnxruntime writes a warning after the JSON object, and taking
+    the last line therefore emitted a log line instead of the result.
+    """
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("mnemosyne_maintain", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    result = {"result": {"status": "dry_run", "working_missing": 7}}
+    output = (
+        json.dumps(result) + "\n"
+        "[W:onnxruntime:Default, device_discovery.cc:95 GetPciBusId] Skipping pci_bus_id"
+    )
+    assert json.loads(module._probe_payload(output)) == result
+    # No JSON at all still reports the last line, so a crash stays readable.
+    assert module._probe_payload("cannot import the engine\nno such table") == "no such table"
+
+
 def test_unique_snapshot_path_reservation_is_atomic_under_threads(tmp_path):
     import importlib.util
     import threading
@@ -393,7 +416,19 @@ def add_vec_tables(
     """Real vec0 tables: only readable once sqlite-vec is loaded on the connection."""
     sqlite_vec = pytest.importorskip("sqlite_vec")
     con = sqlite3.connect(path)
-    sqlite_vec.load(con)
+    # A load needs the connection to opt in on some interpreters (uv's standalone
+    # CPython refuses with "not authorized" otherwise; Debian's build allows it
+    # already). A build compiled without loadable extensions cannot do it at all,
+    # and the vec0 assertions are then untestable here, so skip rather than fail.
+    try:
+        con.enable_load_extension(True)
+        try:
+            sqlite_vec.load(con)
+        finally:
+            con.enable_load_extension(False)
+    except (AttributeError, sqlite3.OperationalError) as exc:
+        con.close()
+        pytest.skip(f"sqlite-vec is not loadable in this interpreter: {exc}")
     con.execute(f"CREATE VIRTUAL TABLE vec_working USING vec0(embedding float32[{dim}])")
     con.execute(f"CREATE VIRTUAL TABLE vec_episodes USING vec0(embedding float32[{dim}])")
     vector = "[" + ",".join(["0.0"] * dim) + "]"

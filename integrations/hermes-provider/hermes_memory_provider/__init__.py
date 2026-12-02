@@ -3420,10 +3420,16 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 self._prefetch_stats["last_lock_wait_ms"] = lock_wait_ms
                 self._prefetch_stats["last_recall_ms"] = recall_ms
             # LOCAL PATCH: P62 adds lexically or semantically connected recent
-            # session user rows for continuity, even when recall is empty.
+            # session user rows for continuity only when recall returned nothing
+            # to inject. Injecting beside a distilled fact that already answers
+            # the query put a raw transcript row into automatic context, which
+            # the published prefetch evaluation grades irrelevant
+            # (held-distractor: 13/14 cases). Token-coverage and "no distilled
+            # row" gates cost the session workload more (0.36 recall) because a
+            # genuine continuation shares the conversation's vocabulary.
             recent_users = (
                 _prefetch_recent_session_users(self._beam, query)
-                if profile.top_k > 0
+                if profile.top_k > 0 and not results
                 else []
             )
             if not results and not recent_users:
