@@ -528,7 +528,12 @@ def test_maintenance_backfill_dry_run_uses_the_patched_engine(
         },
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    payload = result.stdout.strip().splitlines()[-1]
+    # Native libraries log to stdout after the payload, so find the line rather
+    # than assuming the last one is JSON.
+    payload = next(
+        (line for line in result.stdout.splitlines() if "backfill: " in line), ""
+    )
+    assert payload, result.stdout + result.stderr
     planned = json.loads(payload.split("backfill: ", 1)[1])["result"]
     assert planned["status"] == "dry_run", planned
     assert planned["working_missing"] == 7, planned

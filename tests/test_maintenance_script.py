@@ -393,7 +393,19 @@ def add_vec_tables(
     """Real vec0 tables: only readable once sqlite-vec is loaded on the connection."""
     sqlite_vec = pytest.importorskip("sqlite_vec")
     con = sqlite3.connect(path)
-    sqlite_vec.load(con)
+    # A load needs the connection to opt in on some interpreters (uv's standalone
+    # CPython refuses with "not authorized" otherwise; Debian's build allows it
+    # already). A build compiled without loadable extensions cannot do it at all,
+    # and the vec0 assertions are then untestable here, so skip rather than fail.
+    try:
+        con.enable_load_extension(True)
+        try:
+            sqlite_vec.load(con)
+        finally:
+            con.enable_load_extension(False)
+    except (AttributeError, sqlite3.OperationalError) as exc:
+        con.close()
+        pytest.skip(f"sqlite-vec is not loadable in this interpreter: {exc}")
     con.execute(f"CREATE VIRTUAL TABLE vec_working USING vec0(embedding float32[{dim}])")
     con.execute(f"CREATE VIRTUAL TABLE vec_episodes USING vec0(embedding float32[{dim}])")
     vector = "[" + ",".join(["0.0"] * dim) + "]"

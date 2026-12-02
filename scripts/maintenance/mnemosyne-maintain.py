@@ -318,6 +318,8 @@ def load_sqlite_vec(con: sqlite3.Connection, tables: set[str]) -> bool:
     ``sqlite_vec`` is optional on purpose: this script must run under a plain
     stdlib interpreter, where a vec0 table is unreadable (``no such module:
     vec0``). Reporting nothing is honest; reporting 0/N is a false alarm.
+    The load needs ``enable_load_extension`` on interpreters that do not allow
+    it by default, and is turned back off immediately after the load.
     """
     if not tables & {"vec_working", "vec_episodes"}:
         return False
@@ -325,8 +327,15 @@ def load_sqlite_vec(con: sqlite3.Connection, tables: set[str]) -> bool:
         import sqlite_vec
     except Exception:
         return False
+    # Some interpreters only permit an extension load after the connection opts
+    # in (uv's standalone CPython raises "not authorized" otherwise). Without
+    # this, vec coverage was silently reported as unavailable on those builds.
     try:
-        sqlite_vec.load(con)
+        con.enable_load_extension(True)
+        try:
+            sqlite_vec.load(con)
+        finally:
+            con.enable_load_extension(False)
     except Exception:
         return False
     return True
