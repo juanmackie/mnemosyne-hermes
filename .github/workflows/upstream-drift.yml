@@ -112,7 +112,7 @@ jobs:
         with:
           fetch-depth: 0
       # astral-sh/setup-uv v10.3.2
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
 
       - name: Resolve the newest mnemosyne-memory on PyPI
         id: latest
@@ -166,7 +166,7 @@ jobs:
         with:
           fetch-depth: 0
       # astral-sh/setup-uv v10.3.2
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
 
       - name: Install the pinned patched engine
         run: |
@@ -259,7 +259,7 @@ jobs:
         with:
           fetch-depth: 0
       # astral-sh/setup-uv v10.3.2
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
 
       - name: Resolve the newest hermes-agent on PyPI
         id: latest
