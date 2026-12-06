@@ -167,6 +167,33 @@ def test_engine_commands_refuse_to_create_a_missing_database(tmp_path):
     assert not db.exists()
 
 
+def test_consolidate_passes_all_sessions_to_the_engine_cli(tmp_path):
+    """Fix 1: the daily job consolidates database-wide, not one session.
+
+    engine_cmd resolves the CLI from PATH (MNEMOSYNE_CLI, then which), so a
+    stub ``mnemosyne`` on PATH records the exact argv the job would run.
+    """
+    db = make_db(tmp_path / "mnemosyne.db", rows=5)
+    stub_dir = tmp_path / "bin"
+    stub_dir.mkdir()
+    argv_log = tmp_path / "argv.log"
+    stub = stub_dir / "mnemosyne"
+    stub.write_text(
+        "#!/bin/bash\n"
+        'printf "%s\n" "$@" >> "$STUB_ARGV"\n',
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    env = {
+        "PATH": str(stub_dir) + os.pathsep + os.environ.get("PATH", ""),
+        "STUB_ARGV": str(argv_log),
+    }
+    result = run("consolidate", "--db-path", str(db), env=env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    recorded = argv_log.read_text(encoding="utf-8").split()
+    assert recorded == ["sleep", "--all-sessions"], recorded
+
+
 def test_report_is_one_line_with_integrity(tmp_path):
     db = make_db(tmp_path / "mnemosyne.db", rows=42)
     result = run("report", "--db-path", str(db))
@@ -573,6 +600,70 @@ def test_orphans_are_reported_and_swept_idempotently(tmp_path):
         assert con.execute("SELECT COUNT(*) FROM memory_embeddings").fetchone()[0] == 200
         assert con.execute("SELECT COUNT(*) FROM working_memory").fetchone()[0] == 200
         assert con.execute("SELECT COUNT(*) FROM episodic_memory").fetchone()[0] == 5
+    finally:
+        con.close()
+    ids = run("sweep-orphans", "--db-path", str(db), "--json")
+    assert json.loads(ids.stdout)["orphans"] == {}
+    again = run("sweep-orphans", "--db-path", str(db))
+    assert again.returncode == 0 and again.stdout.strip() == "", "second sweep is a quiet no-op"
+
+
+def test_orphan_gists_are_reported_and_swept_idempotently(tmp_path):
+    """Fix 5: gists join the orphan machinery, with upstream's owner set.
+
+    Owner set is working_memory, memories and episodic_memory, exactly as
+    upstream mnemosyne/diagnose.py (v3.15.1) builds live_ids. make_engine_db
+    has no ``memories`` table, so the test creates one itself.
+    """
+    db = make_engine_db(tmp_path / "mnemosyne.db", embedded=200, consolidated=200)
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT)")
+    con.execute("INSERT INTO memories (id, content) VALUES ('legacy-1', 'old note')")
+    # Upstream gists schema (mnemosyne/core/episodic_graph.py): id TEXT
+    # PRIMARY KEY, text, memory_id TEXT (plus timestamp/participants columns
+    # the sweep never reads).
+    con.execute(
+        "CREATE TABLE gists ("
+        "id TEXT PRIMARY KEY, text TEXT, timestamp TEXT, "
+        "participants_json TEXT, location TEXT, emotion TEXT, "
+        "time_scope TEXT, memory_id TEXT, created_at TEXT)"
+    )
+    con.executemany(
+        "INSERT INTO gists (id, text, memory_id) VALUES (?, ?, ?)",
+        [
+            ("gist-wm", "owned by working memory", "wm-1"),
+            ("gist-em", "owned by episodic memory", "em-1"),
+            ("gist-legacy", "owned by a legacy memories row", "legacy-1"),
+            ("gist-gone", "owner deleted", "gone-1"),
+            ("gist-null", "no owner recorded", None),
+        ],
+    )
+    con.commit()
+    con.close()
+
+    verify = run("verify", "--db-path", str(db))
+    assert verify.returncode == 0, verify.stderr
+    assert "1 orphan gists row(s)" in verify.stdout
+
+    report = run("report", "--db-path", str(db))
+    assert "gists=1" in report.stdout
+
+    before = db.read_bytes()
+    dry = run("sweep-orphans", "--db-path", str(db), "--dry-run")
+    assert dry.returncode == 0, dry.stderr
+    assert "gists=1" in dry.stdout
+    assert db.read_bytes() == before, "a dry run must not write"
+
+    swept = run("sweep-orphans", "--db-path", str(db))
+    assert swept.returncode == 0, swept.stderr
+    assert "deleted gists=1" in swept.stdout
+
+    con = sqlite3.connect(db)
+    try:
+        remaining = {row[0] for row in con.execute("SELECT id FROM gists")}
+        assert remaining == {"gist-wm", "gist-em", "gist-legacy", "gist-null"}, (
+            "only the orphan gist may go; the NULL-memory_id gist survives"
+        )
     finally:
         con.close()
     ids = run("sweep-orphans", "--db-path", str(db), "--json")

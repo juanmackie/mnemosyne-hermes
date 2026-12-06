@@ -142,6 +142,44 @@ def test_apply_fast_forwards_reinstalls_and_forwards_install_args(repos, fake_he
     assert len((user / "install.log").read_text().splitlines()) == 1
 
 
+def test_install_state_stamp_detects_hand_fast_forward(repos, fake_hermes):
+    """Issue #72: a checkout fast-forwarded without the installer is not
+    "up to date" — the stamp says which revision was actually installed."""
+    import json
+
+    seed, user = repos
+    _publish(seed)
+    applied = _run(user, "--apply")
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    stamp_path = user / ".git" / "mnemosyne-install-state.json"
+    assert stamp_path.is_file(), "a successful --apply must write the stamp"
+    stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
+    assert stamp["commit"] == _git(user, "rev-parse", "HEAD")
+    assert "manifest_sha256" in stamp and "timestamp" in stamp
+    assert len((user / "install.log").read_text().splitlines()) == 1
+
+    # The #72 scenario: the user fast-forwards the checkout by hand, so git
+    # refs say "up to date" but the installed engine is the old one.
+    _publish(seed, "second feature")
+    _git(user, "fetch", "-q", "origin")
+    _git(user, "merge", "-q", "--ff-only", "origin/main")
+    assert _git(user, "rev-parse", "HEAD") == _git(seed, "rev-parse", "HEAD")
+
+    checked = _run(user, "--check")
+    assert checked.returncode == 10, checked.stdout + checked.stderr
+    assert "Installed revision differs" in checked.stdout
+
+    reapplied = _run(user, "--apply")
+    assert reapplied.returncode == 0, reapplied.stdout + reapplied.stderr
+    assert len((user / "install.log").read_text().splitlines()) == 2
+    stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
+    assert stamp["commit"] == _git(user, "rev-parse", "HEAD")
+
+    assert _run(user, "--apply").returncode == 0  # stamped: second apply is a no-op
+    assert len((user / "install.log").read_text().splitlines()) == 2
+    assert _run(user, "--check").returncode == 0
+
+
 def test_failed_install_rolls_back_to_the_previous_commit(repos):
     seed, user = repos
     before = _git(user, "rev-parse", "HEAD")

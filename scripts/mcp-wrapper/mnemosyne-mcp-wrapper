@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Canonical repo copy of the TrueNAS MCP wrapper.
+#
+# This is the wrapper that launches the engine MCP server (`mnemosyne mcp`)
+# on the TrueNAS host, versioned here so the deployment is reproducible.
+# Install it at /opt/data/mnemosyne-venv/bin/mnemosyne-mcp-wrapper and
+# restart the MCP process (the wrapper is read at process start, so a
+# running server keeps the old environment until it is restarted).
+#
+# Single patched engine: the MCP process must import the venv's patched
+# engine, not the stale mixed-revision overlay that used to shadow it.
+# The overlay is stripped from PYTHONPATH below; it is kept on disk on the
+# host for one release as a rollback, but nothing imports it any more.
+set -eu
+
+# Strip /opt/data/runtime-overlay from the inherited PYTHONPATH. The overlay
+# carries a stale mixed-revision mnemosyne package (3/10 current-patched,
+# 3/10 stale, 4/10 pristine per the manifest at the time of the fix) and
+# used to win the import because PYTHONPATH put it first. Everything else
+# on PYTHONPATH (for example /opt/hermes) is kept.
+if [ -n "${PYTHONPATH:-}" ]; then
+  _cleaned=""
+  _old_ifs="$IFS"
+  IFS=":"
+  for _entry in $PYTHONPATH; do
+    case "$_entry" in
+      /opt/data/runtime-overlay|/opt/data/runtime-overlay/) ;;
+      *) _cleaned="${_cleaned:+$_cleaned:}$_entry" ;;
+    esac
+  done
+  IFS="$_old_ifs"
+  if [ -n "$_cleaned" ]; then
+    export PYTHONPATH="$_cleaned"
+  else
+    unset PYTHONPATH
+  fi
+  unset _cleaned _old_ifs _entry
+fi
+
+export MNEMOSYNE_EMBEDDING_MODEL=BAAI/bge-small-en-v1.5
+export MNEMOSYNE_DATA_DIR=/opt/data/mnemosyne_data
+export MNEMOSYNE_VEC_TYPE=int8
+export MNEMOSYNE_VEC_WEIGHT=0.5
+export MNEMOSYNE_FTS_WEIGHT=0.3
+export MNEMOSYNE_IMPORTANCE_WEIGHT=0.2
+export MNEMOSYNE_WM_MAX_ITEMS=10000
+export MNEMOSYNE_RECENCY_HALFLIFE=168
+export MNEMOSYNE_HOTNESS=1
+export MNEMOSYNE_HOTNESS_WEIGHT=0.10
+export MNEMOSYNE_ENHANCED_RECALL=1
+export MNEMOSYNE_DIFF_AUDIT=1
+
+# Measured recall guards (scorecard, synthetic corpus): with these three
+# flags on, fabricated-query returns fall from 2,803/2,851 to 0/2,851 and
+# expired facts served from 45 of 1,289 probes to 0, at tool answerable
+# recall 1.000 and prefetch 0.982. They were opt-in engine-patch code and
+# simply never exported where MCP recall happens; they are now the default
+# here. MNEMOSYNE_RECALL_SCORE_FLOOR stays off: its threshold retuning is
+# still pending (bench/PRECISION_RECALL_RESULTS.md).
+export MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS=1
+export MNEMOSYNE_CAPTURE_TEMPORAL=1
+export MNEMOSYNE_RECALL_CORRECTION_PRIORITY=1
+
+# Prefer the mnemosyne binary next to this wrapper (the venv that owns it);
+# fall back to whatever `mnemosyne` resolves to on PATH.
+BIN="$(dirname "$0")/mnemosyne"
+[ -x "$BIN" ] || BIN="mnemosyne"
+exec "$BIN" mcp

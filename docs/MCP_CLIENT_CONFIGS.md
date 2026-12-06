@@ -81,3 +81,23 @@ trusts the list never offers a call that fails with "Unknown tool".
 Use the same `mcpServers` shape as the lite examples above, with
 command `mnemosyne`, args `["mcp"]`, and the engine's data directory
 in the environment.
+
+The shipped wrapper is `scripts/mcp-wrapper/mnemosyne-mcp-wrapper`
+(canonical repo copy of the TrueNAS wrapper; install it at
+`/opt/data/mnemosyne-venv/bin/mnemosyne-mcp-wrapper` and restart the MCP
+process). It strips `/opt/data/runtime-overlay` from `PYTHONPATH`, so the
+MCP process imports the venv's patched engine — a single copy, not the
+stale mixed-revision overlay that used to shadow it. `scripts/check_mcp_engine.py`
+(registered in `scripts/checks.sh`) gates this: it hashes the engine the
+MCP interpreter actually imports against
+`integrations/engine-patches/manifest.json` and fails loudly on a mismatch.
+
+The wrapper also exports the measured recall guards by default:
+`MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS=1`,
+`MNEMOSYNE_CAPTURE_TEMPORAL=1` and
+`MNEMOSYNE_RECALL_CORRECTION_PRIORITY=1`. On the repo's synthetic
+scorecard corpus, those three flags cut fabricated-query returns from
+2,803/2,851 to 0/2,851 and expired facts served from 45 of 1,289 probes
+to 0, at tool answerable recall 1.000 and prefetch 0.982.
+`MNEMOSYNE_RECALL_SCORE_FLOOR` stays off: its threshold retuning is
+still pending (see `bench/PRECISION_RECALL_RESULTS.md`).

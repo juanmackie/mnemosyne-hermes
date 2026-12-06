@@ -74,6 +74,7 @@ ORPHAN_LABELS = (
     ("orphan_memory_embeddings", "memory_embeddings"),
     ("vec_working_orphans", "vec_working"),
     ("vec_episodes_orphans", "vec_episodes"),
+    ("gists_orphan_memory_id", "gists"),
 )
 ORPHAN_SWEEP_TABLES = (("vec_working", "working_memory"), ("vec_episodes", "episodic_memory"))
 
@@ -485,6 +486,31 @@ def memory_telemetry(con: sqlite3.Connection) -> dict:
             if orphans:
                 telemetry["orphan_memory_embeddings"] = orphans
 
+    # Gists are derived summaries keyed by memory_id, exactly as upstream
+    # mnemosyne/diagnose.py (v3.15.1) counts them: the owner set is
+    # working_memory, memories and episodic_memory (live_ids), and a gist is
+    # orphaned when its memory_id is in none of them. A gist with a NULL
+    # memory_id has no owner to lose, so it is never counted.
+    if "gists" in tables:
+        gist_owners = [
+            table
+            for table in ("working_memory", "memories", "episodic_memory")
+            if table in tables
+        ]
+        if gist_owners:
+            clauses = " AND ".join(
+                f"NOT EXISTS (SELECT 1 FROM {table} AS live "
+                "WHERE live.id = gists.memory_id)"
+                for table in gist_owners
+            )
+            orphans = _count(
+                con,
+                "SELECT COUNT(*) FROM gists "
+                f"WHERE memory_id IS NOT NULL AND {clauses}",
+            )
+            if orphans:
+                telemetry["gists_orphan_memory_id"] = orphans
+
     if vec_ready and "vec_working" in tables and "working_memory" in tables:
         orphan_vec = _count(
             con,
@@ -875,7 +901,7 @@ def cmd_consolidate(args) -> int:
         return 0
     cmd = engine_cmd(hermes_home(args.hermes_home))
     if cmd is not None:
-        rc, output = run_engine(hermes_home(args.hermes_home), ["sleep"], db)
+        rc, output = run_engine(hermes_home(args.hermes_home), ["sleep", "--all-sessions"], db)
     else:
         hermes = shutil.which("hermes")
         if not hermes:
@@ -1018,7 +1044,7 @@ def cmd_compact(args) -> int:
 
 
 def orphan_counts(con: sqlite3.Connection) -> dict[str, int]:
-    """Count vector rows whose memory row no longer exists (read-only)."""
+    """Count orphan rows whose memory row no longer exists (read-only)."""
     tables = _tables(con)
     counts: dict[str, int] = {}
     if "memory_embeddings" in tables:
@@ -1032,6 +1058,25 @@ def orphan_counts(con: sqlite3.Connection) -> dict[str, int]:
             value = _count(con, f"SELECT COUNT(*) FROM memory_embeddings WHERE {clauses}")
             if value:
                 counts["memory_embeddings"] = value
+    if "gists" in tables:
+        gist_owners = [
+            table
+            for table in ("working_memory", "memories", "episodic_memory")
+            if table in tables
+        ]
+        if gist_owners:
+            clauses = " AND ".join(
+                f"NOT EXISTS (SELECT 1 FROM {table} AS live "
+                "WHERE live.id = gists.memory_id)"
+                for table in gist_owners
+            )
+            value = _count(
+                con,
+                "SELECT COUNT(*) FROM gists "
+                f"WHERE memory_id IS NOT NULL AND {clauses}",
+            )
+            if value:
+                counts["gists"] = value
     if load_sqlite_vec(con, tables):
         for table, owner in ORPHAN_SWEEP_TABLES:
             if table not in tables or owner not in tables:
@@ -1071,6 +1116,27 @@ def _delete_orphans(con: sqlite3.Connection) -> dict[str, int]:
         removed = con.execute(f"DELETE FROM memory_embeddings WHERE {clauses}").rowcount
         if removed:
             deleted["memory_embeddings"] = removed
+    # Gists: same owner set as upstream mnemosyne/diagnose.py live_ids
+    # (working_memory, memories, episodic_memory). Delete only gists whose
+    # memory_id is set and matches no live row; NULL-memory_id gists survive.
+    if "gists" in tables:
+        gist_owners = [
+            table
+            for table in ("working_memory", "memories", "episodic_memory")
+            if table in tables
+        ]
+        if gist_owners:
+            clauses = " AND ".join(
+                f"NOT EXISTS (SELECT 1 FROM {table} AS live "
+                "WHERE live.id = gists.memory_id)"
+                for table in gist_owners
+            )
+            removed = con.execute(
+                "DELETE FROM gists "
+                f"WHERE memory_id IS NOT NULL AND {clauses}"
+            ).rowcount
+            if removed:
+                deleted["gists"] = removed
     if load_sqlite_vec(con, tables):
         for table, owner in ORPHAN_SWEEP_TABLES:
             if table not in tables or owner not in tables:
@@ -1100,7 +1166,7 @@ def _unreadable_vec_tables(con: sqlite3.Connection) -> list[str]:
 
 
 def cmd_sweep_orphans(args) -> int:
-    """Delete embeddings that point at a memory row which no longer exists.
+    """Delete embeddings and gists that point at a memory row which no longer exists.
 
     Orphan rows are pure waste: they slow vec0 scans and can surface as recall
     hits for a memory the user already deleted. Deletion is idempotent, scoped
