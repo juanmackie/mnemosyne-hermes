@@ -90,8 +90,11 @@
     "mcp_tools.py": {
       "original_sha256": "65b766bd2d4a09401c1c0b2ab492ee254cc97fccf493140c2455de12e64c1dda",
       "patch": "mcp_tools.py.patch",
-      "patch_sha256": "1b400601bd772a4167760e4323f3ba374a6979007ec4b2c3541eac6bb856870b",
-      "patched_sha256": "8d540920eb006a9edbb2f7983572d68ee438a4257445159bf3eea664e738afcd"
+      "patch_sha256": "c4bd2ee119f9a557af0c938528382d704b7a2ee37d02a4beb64d76f9f9b9f695",
+      "patched_sha256": "27e69dcf18e3ba4e79410312ac2fb2090126497f4b5da51ddb42e91d35a81ae2",
+      "previous_patched_sha256": [
+        "8d540920eb006a9edbb2f7983572d68ee438a4257445159bf3eea664e738afcd"
+      ]
     },
     "dr/recovery.py": {
       "original_sha256": "26d602fb2009c8ae46853d5dcf356e3a94a11117acffdfac684ba55963eefd06",

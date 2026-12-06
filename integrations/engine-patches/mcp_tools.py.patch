@@ -10,3 +10,15 @@
      bank = _resolve_bank(arguments)
      mem = _create_instance(author_id=arguments.get("author_id"), author_type=arguments.get("author_type"), channel_id=arguments.get("channel_id"), bank=bank)
      ok = mem.update(memory_id, content=content, importance=importance)
+@@ -1191,7 +1194,10 @@
+ 
+ def get_tool_definitions() -> List[Dict[str, Any]]:
+     """Return all tool definitions for MCP server registration."""
+-    return TOOLS
++    # LOCAL PATCH: tools/list must match MCP dispatch (28 tools, not 36).
++    # The 8 provider-exclusive tools have no MCP handler; advertising them
++    # makes every MCP client offer calls that fail with "Unknown tool".
++    return [t for t in TOOLS if t["name"] in _TOOL_HANDLERS]
+ 
+ 
+ # Keep the exact pre-lazy-import star-import surface.  ``Mnemosyne`` remains
