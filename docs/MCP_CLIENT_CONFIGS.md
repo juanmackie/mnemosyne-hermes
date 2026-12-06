@@ -61,3 +61,23 @@ mnemosyne-lite diagnostics        # prints the resolved DB path
 For the provider, the database path precedence and the setup runbook, see
 [AGENT_SETUP.md](AGENT_SETUP.md), [HERMES_INTEGRATION.md](HERMES_INTEGRATION.md)
 and `integrations/hermes-provider/README.md`.
+
+## Engine MCP server (not lite)
+
+The engine's standalone `mnemosyne mcp` server is a different server
+from the lite server above: it is backed by the BEAM store Hermes uses,
+not by `~/.mnemosyne-lite/mnemosyne.db`.
+
+Mnemosyne provides 36 tools in total. Over MCP (stdio or SSE) only 28
+are callable. The remaining 8 — `mnemosyne_persona_demote`,
+`mnemosyne_persona_list`, `mnemosyne_persona_promote`,
+`mnemosyne_persona_reinforce`, `mnemosyne_sync_pull`,
+`mnemosyne_sync_push`, `mnemosyne_sync_status`, and
+`mnemosyne_triple_end` — are implemented exclusively in the Hermes
+provider and cannot be called through the MCP server. Since this fix,
+`tools/list` advertises only the 28 callable tools, so a client that
+trusts the list never offers a call that fails with "Unknown tool".
+
+Use the same `mcpServers` shape as the lite examples above, with
+command `mnemosyne`, args `["mcp"]`, and the engine's data directory
+in the environment.
