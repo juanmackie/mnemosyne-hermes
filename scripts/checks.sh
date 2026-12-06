@@ -33,6 +33,11 @@ run "${PYTHON_BIN:-python3}" scripts/sim.py validate
 # skipping. The plain test file is also collected by `pytest tests`; this
 # wrapper is what the engine-contract CI job depends on.
 run "${PYTHON_BIN:-python3}" scripts/check_engine_contract.py
+# The MCP server imports whatever its own interpreter resolves, not the
+# provider engine doctor gates: hash that engine against the manifest and
+# fail loudly if the wrapper puts the stale overlay back on PYTHONPATH.
+# Skips (loudly) without the engine, like the other engine-backed lanes.
+run "${PYTHON_BIN:-python3}" scripts/check_mcp_engine.py
 # Memory-quality scorecard: proves the instrument (deterministic corpus, A/A
 # control, admission-floor revert detection) on a small held-out split. It is a
 # gate on the *instrument*, not on product quality; quality is reported weekly

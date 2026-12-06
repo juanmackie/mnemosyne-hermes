@@ -517,12 +517,64 @@ if [[ -f "$CONFIG_FILE" ]]; then
   if ! CONFIG_OLD_PROVIDER="$("$VENV_PY" - "$CONFIG_FILE" <<'CONFIGREAD'
 import pathlib
 import sys
-import yaml
 
-data = yaml.safe_load(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}
-memory = data.get("memory") if isinstance(data, dict) else None
-provider = memory.get("provider", "") if isinstance(memory, dict) else ""
-print(provider if isinstance(provider, str) else "")
+def _strip_yaml_comment(value):
+    quote = ""
+    for index, char in enumerate(value):
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char == "#" and (index == 0 or value[index - 1] in " \t"):
+            return value[:index].strip()
+    return value.strip()
+
+
+def _yaml_scalar(raw):
+    value = _strip_yaml_comment(raw)
+    if len(value) >= 2 and value[0] in "'\"" and value[-1] == value[0]:
+        return value[1:-1]
+    return value
+
+
+def _memory_provider(path):
+    """Read memory.provider without a YAML dependency (stdlib only).
+
+    Same indentation-aware scalar pattern as the maintenance script's
+    _config_db_path: PyYAML is not part of the Hermes venv (Hermes 0.22
+    dropped it), so importing it here blocked every install and update.
+    Only the one scalar this installer needs is read; anything else in
+    the file is ignored. An unreadable file or unterminated quote fails
+    loudly instead of guessing.
+    """
+    try:
+        lines = pathlib.Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        raise SystemExit(1)
+    stack = []
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        key, separator, tail = stripped.partition(":")
+        if not separator:
+            continue
+        key = key.strip()
+        value = _yaml_scalar(tail)
+        if value[:1] in ("'", '"'):
+            raise SystemExit(1)  # unterminated quote: refuse to guess
+        while stack and indent <= stack[-1][0]:
+            stack.pop()
+        if not value:
+            stack.append((indent, key))
+            continue
+        if key == "provider" and [name for _, name in stack] == ["memory"]:
+            return value
+    return ""
+
+print(_memory_provider(sys.argv[1]))
 CONFIGREAD
 )"; then
     fail "could not read the current memory.provider before installation"
@@ -762,19 +814,68 @@ elif [[ ! -f "$CONFIG_FILE" ]]; then
 fi
 
 # Check only the selected value; never print the full config, which can contain
-# sensitive settings. PyYAML is part of the Hermes CLI's runtime dependencies.
+# sensitive settings.
 if ! "$VENV_PY" - "$CONFIG_FILE" <<'CONFIGEOF'
 import pathlib
 import sys
 
-try:
-    import yaml
-    config = yaml.safe_load(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}
-except Exception:
-    raise SystemExit(1)
+def _strip_yaml_comment(value):
+    quote = ""
+    for index, char in enumerate(value):
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char == "#" and (index == 0 or value[index - 1] in " \t"):
+            return value[:index].strip()
+    return value.strip()
 
-memory = config.get("memory") if isinstance(config, dict) else None
-raise SystemExit(0 if isinstance(memory, dict) and memory.get("provider") == "mnemosyne" else 1)
+
+def _yaml_scalar(raw):
+    value = _strip_yaml_comment(raw)
+    if len(value) >= 2 and value[0] in "'\"" and value[-1] == value[0]:
+        return value[1:-1]
+    return value
+
+
+def _memory_provider(path):
+    """Read memory.provider without a YAML dependency (stdlib only).
+
+    Same indentation-aware scalar pattern as the maintenance script's
+    _config_db_path: PyYAML is not part of the Hermes venv (Hermes 0.22
+    dropped it), so importing it here blocked every install and update.
+    Only the one scalar this installer needs is read; anything else in
+    the file is ignored. An unreadable file or unterminated quote fails
+    loudly instead of guessing.
+    """
+    try:
+        lines = pathlib.Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        raise SystemExit(1)
+    stack = []
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        key, separator, tail = stripped.partition(":")
+        if not separator:
+            continue
+        key = key.strip()
+        value = _yaml_scalar(tail)
+        if value[:1] in ("'", '"'):
+            raise SystemExit(1)  # unterminated quote: refuse to guess
+        while stack and indent <= stack[-1][0]:
+            stack.pop()
+        if not value:
+            stack.append((indent, key))
+            continue
+        if key == "provider" and [name for _, name in stack] == ["memory"]:
+            return value
+    return ""
+
+raise SystemExit(0 if _memory_provider(sys.argv[1]) == "mnemosyne" else 1)
 CONFIGEOF
 then
   fail "Hermes config does not select memory.provider=mnemosyne; refusing to report a successful install"

@@ -313,6 +313,24 @@ def test_fresh_config_fallback_without_cli(installer):
     assert config.read_text() == "memory:\n  provider: mnemosyne\n"
 
 
+def test_install_reads_config_without_pyyaml(installer):
+    """Fix 3: the installer must not need PyYAML in the Hermes venv.
+
+    Hermes 0.22 dropped PyYAML, so the fixture's fake yaml.py is removed
+    entirely; --dry-run must still read memory.provider and exit 0, with
+    the config untouched.
+    """
+    run, _, _, _, home, installs, _ = installer
+    (run.modules / "yaml.py").unlink()
+    before = (home / "config.yaml").read_bytes()
+    result = run("--dry-run")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "yaml" not in result.stderr.lower()
+    assert (home / "config.yaml").read_bytes() == before
+    assert not installs.exists()
+    assert not (home / "plugins").exists()
+
+
 def test_dry_run_does_not_mutate_without_cli(installer):
     run, _, _, _, home, installs, _ = installer
     before = (home / "config.yaml").read_bytes()

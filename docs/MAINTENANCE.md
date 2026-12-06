@@ -80,15 +80,15 @@ S=scripts/maintenance/mnemosyne-maintain.py
 python3 $S report                      # one line: size, freelist, WAL, integrity, row counts
 python3 $S verify                      # quick_check; -v for detail; --json for machines
 python3 $S backup -v                   # snapshot + integrity check + retention
-python3 $S consolidate -v              # tier consolidation, database-wide
+python3 $S consolidate -v              # tier consolidation, database-wide (passes --all-sessions to the engine CLI)
 python3 $S hygiene -v                  # noise audit, report only
 python3 $S compact -v                  # VACUUM if freelist > 20%; --force to test
-python3 $S sweep-orphans -v            # delete vectors whose memory row is gone
+python3 $S sweep-orphans -v            # delete vectors and gists whose memory row is gone
 python3 $S backfill -v                 # embed rows that have no vector yet
 ```
 
-`sweep-orphans` deletes only vector rows whose memory row no longer exists,
-in `vec_working`, `vec_episodes` and `memory_embeddings`, and nothing else. A
+`sweep-orphans` deletes only vector rows and gists whose memory row no longer exists,
+in `vec_working`, `vec_episodes`, `memory_embeddings` and `gists`, and nothing else. A
 second run deletes zero. When the store contains `vec_working` or
 `vec_episodes`, run `sweep-orphans` under the engine Python interpreter (with
 `sqlite-vec` installed) — running it without `sqlite-vec` exits non-zero rather
