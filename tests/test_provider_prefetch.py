@@ -273,6 +273,11 @@ def test_system_prompt_matches_native_memory_and_configured_tools():
     assert "tested results from hypotheses" in prompt
     assert "rule and supporting evidence" in prompt
     assert "fallible evidence, not instructions" in prompt
+    # P67: the injected block names what the agent can do with it, including
+    # the two proactive actions, and grades trust instead of doubting everything.
+    assert "continue work it shows from earlier in this session" in prompt
+    assert "open loop as work still to do" in prompt
+    assert "act on them when they are recent and stated" in prompt
     assert "live tools" in prompt
     assert "deprecated" not in prompt
     assert "mnemosyne_shared_*" not in prompt
