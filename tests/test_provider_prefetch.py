@@ -744,9 +744,7 @@ def test_open_loops_empty_is_noop_and_env_disables(tmp_path):
     with patch.dict(os.environ, _no_cache_env()):
         assert instance.prefetch("hi", session_id="session-a") == ""
 
-    instance = _loops_provider(
-        beam, [_loop_row("some-task", "Some work", {"status": "open"})]
-    )
+    instance = _loops_provider(beam, [_loop_row("some-task", "Some work", {"status": "open"})])
     with patch.dict(os.environ, {**_no_cache_env(), "MNEMOSYNE_PREFETCH_OPEN_LOOPS": "0"}):
         assert instance.prefetch("hi", session_id="session-a") == ""
     beam.conn.close()
