@@ -79,17 +79,21 @@ provider and cannot be called through the MCP server. Since this fix,
 trusts the list never offers a call that fails with "Unknown tool".
 
 Use the same `mcpServers` shape as the lite examples above, with
-command `mnemosyne`, args `["mcp"]`, and the engine's data directory
-in the environment.
+command `mnemosyne-mcp-wrapper`, args `["mcp"]`, and the engine's data
+directory in the environment. Launch the wrapper, not the bare `mnemosyne`
+binary: the wrapper is what exports the measured recall guards, so a client
+launching the bare binary silently runs without them.
 
-The shipped wrapper is `scripts/mcp-wrapper/mnemosyne-mcp-wrapper`
-(canonical repo copy of the TrueNAS wrapper; install it at
-`/opt/data/mnemosyne-venv/bin/mnemosyne-mcp-wrapper` and restart the MCP
-process). It strips `/opt/data/runtime-overlay` from `PYTHONPATH`, so the
-MCP process imports the venv's patched engine — a single copy, not the
-stale mixed-revision overlay that used to shadow it. `scripts/check_mcp_engine.py`
-(registered in `scripts/checks.sh`) gates this: it hashes the engine the
-MCP interpreter actually imports against
+The shipped wrapper is `scripts/mcp-wrapper/mnemosyne-mcp-wrapper`.
+`./install.sh` installs it next to the `mnemosyne` console script in the
+Hermes venv; set `MNEMOSYNE_MCP_WRAPPER_DIR` when the MCP server runs from
+a separate venv — for example TrueNAS, where the MCP venv is
+`/opt/data/mnemosyne-venv/bin` — and re-run the installer, or copy it there
+by hand and restart the MCP process. It strips `/opt/data/runtime-overlay`
+from `PYTHONPATH`, so the MCP process imports the venv's patched engine — a
+single copy, not the stale mixed-revision overlay that used to shadow it.
+`scripts/check_mcp_engine.py` (registered in `scripts/checks.sh`) gates
+this: it hashes the engine the MCP interpreter actually imports against
 `integrations/engine-patches/manifest.json` and fails loudly on a mismatch.
 
 The wrapper also exports the measured recall guards by default:
