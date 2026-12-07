@@ -30,7 +30,6 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 
 REQUIRE_ENGINE = os.environ.get("MNEMOSYNE_REQUIRE_ENGINE", "0") == "1"
@@ -145,9 +144,7 @@ def _run_mcp_session(server_path, tmp):
         capture_output=True,
         timeout=120,
     )
-    assert proc.returncode == 0, (
-        f"mnemosyne mcp exited {proc.returncode}: {proc.stderr[-2000:]}"
-    )
+    assert proc.returncode == 0, f"mnemosyne mcp exited {proc.returncode}: {proc.stderr[-2000:]}"
     responses = {}
     for line in proc.stdout.splitlines():
         if not line.strip():
@@ -203,9 +200,7 @@ def _probe_listed_tools(server_path, tmp, names):
         capture_output=True,
         timeout=120,
     )
-    assert proc.returncode == 0, (
-        f"mnemosyne mcp exited {proc.returncode}: {proc.stderr[-2000:]}"
-    )
+    assert proc.returncode == 0, f"mnemosyne mcp exited {proc.returncode}: {proc.stderr[-2000:]}"
     responses = {}
     for line in proc.stdout.splitlines():
         if not line.strip():
@@ -243,8 +238,7 @@ def test_mcp_tools_list_matches_dispatch():
         assert "result" in listed, f"tools/list failed: {listed}"
         names = [t["name"] for t in listed["result"]["tools"]]
         assert names == EXPECTED_MCP_TOOLS, (
-            "tools/list does not match the 28 MCP-callable tools "
-            f"(got {len(names)}: {names})"
+            f"tools/list does not match the 28 MCP-callable tools (got {len(names)}: {names})"
         )
         assert not (set(names) & PROVIDER_ONLY_TOOLS), (
             "tools/list advertises provider-exclusive tools: "
@@ -252,9 +246,7 @@ def test_mcp_tools_list_matches_dispatch():
         )
 
         # Probe every listed tool: none may answer "Unknown tool".
-        probe_ids, probe_responses, _probe_stderr = _probe_listed_tools(
-            server_path, tmp, names
-        )
+        probe_ids, probe_responses, _probe_stderr = _probe_listed_tools(server_path, tmp, names)
         failures = []
         for request_id, name in probe_ids.items():
             response = probe_responses.get(request_id)

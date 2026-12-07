@@ -179,8 +179,7 @@ def test_consolidate_passes_all_sessions_to_the_engine_cli(tmp_path):
     argv_log = tmp_path / "argv.log"
     stub = stub_dir / "mnemosyne"
     stub.write_text(
-        "#!/bin/bash\n"
-        'printf "%s\n" "$@" >> "$STUB_ARGV"\n',
+        '#!/bin/bash\nprintf "%s\n" "$@" >> "$STUB_ARGV"\n',
         encoding="utf-8",
     )
     stub.chmod(0o755)
