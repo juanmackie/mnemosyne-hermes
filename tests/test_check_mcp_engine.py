@@ -52,12 +52,7 @@ def _stub_python(tmp_path, *, engine_file):
     """A stub interpreter: answers the gate's import probe, nothing else."""
     stub = tmp_path / "fake-python"
     stub.write_text(
-        "#!/bin/bash\n"
-        'if [ "$1" = "-c" ]; then\n'
-        f'  echo "{engine_file}"\n'
-        "  exit 0\n"
-        "fi\n"
-        "exit 1\n",
+        f'#!/bin/bash\nif [ "$1" = "-c" ]; then\n  echo "{engine_file}"\n  exit 0\nfi\nexit 1\n',
         encoding="utf-8",
     )
     stub.chmod(0o755)
@@ -71,8 +66,8 @@ def _good_wrapper(tmp_path):
         "# Strip /opt/data/runtime-overlay from the inherited PYTHONPATH.\n"
         'if [ -n "${PYTHONPATH:-}" ]; then\n'
         '  _cleaned=""\n'
-        '  for _entry in ${PYTHONPATH//:/ }; do\n'
-        "    case \"$_entry\" in\n"
+        "  for _entry in ${PYTHONPATH//:/ }; do\n"
+        '    case "$_entry" in\n'
         "      /opt/data/runtime-overlay|/opt/data/runtime-overlay/) ;;\n"
         '      *) _cleaned="${_cleaned:+$_cleaned:}$_entry" ;;\n'
         "    esac\n"
@@ -91,8 +86,14 @@ def test_gate_passes_on_matching_hashes(tmp_path, capsys):
     )
     stub = _stub_python(tmp_path, engine_file=str(package / "__init__.py"))
     rc = module.main(
-        ["--python", str(stub), "--manifest", str(manifest_path),
-         "--wrapper", str(_good_wrapper(tmp_path))]
+        [
+            "--python",
+            str(stub),
+            "--manifest",
+            str(manifest_path),
+            "--wrapper",
+            str(_good_wrapper(tmp_path)),
+        ]
     )
     assert rc == 0
     out = capsys.readouterr().out
@@ -102,14 +103,18 @@ def test_gate_passes_on_matching_hashes(tmp_path, capsys):
 
 def test_gate_fails_on_a_mismatched_file(tmp_path, capsys):
     module = _load_gate()
-    package, manifest_path = _fake_engine(
-        tmp_path, files={"core/beam.py": b"beam patched\n"}
-    )
+    package, manifest_path = _fake_engine(tmp_path, files={"core/beam.py": b"beam patched\n"})
     (package / "core" / "beam.py").write_bytes(b"beam STALE\n")
     stub = _stub_python(tmp_path, engine_file=str(package / "__init__.py"))
     rc = module.main(
-        ["--python", str(stub), "--manifest", str(manifest_path),
-         "--wrapper", str(_good_wrapper(tmp_path))]
+        [
+            "--python",
+            str(stub),
+            "--manifest",
+            str(manifest_path),
+            "--wrapper",
+            str(_good_wrapper(tmp_path)),
+        ]
     )
     assert rc == 1
     assert "core/beam.py" in capsys.readouterr().err
@@ -117,14 +122,18 @@ def test_gate_fails_on_a_mismatched_file(tmp_path, capsys):
 
 def test_gate_fails_on_a_missing_engine_file(tmp_path, capsys):
     module = _load_gate()
-    package, manifest_path = _fake_engine(
-        tmp_path, files={"core/beam.py": b"beam patched\n"}
-    )
+    package, manifest_path = _fake_engine(tmp_path, files={"core/beam.py": b"beam patched\n"})
     (package / "core" / "beam.py").unlink()
     stub = _stub_python(tmp_path, engine_file=str(package / "__init__.py"))
     rc = module.main(
-        ["--python", str(stub), "--manifest", str(manifest_path),
-         "--wrapper", str(_good_wrapper(tmp_path))]
+        [
+            "--python",
+            str(stub),
+            "--manifest",
+            str(manifest_path),
+            "--wrapper",
+            str(_good_wrapper(tmp_path)),
+        ]
     )
     assert rc == 1
     assert "missing" in capsys.readouterr().err
@@ -132,19 +141,15 @@ def test_gate_fails_on_a_missing_engine_file(tmp_path, capsys):
 
 def test_gate_fails_when_the_wrapper_adds_the_overlay(tmp_path, capsys):
     module = _load_gate()
-    package, manifest_path = _fake_engine(
-        tmp_path, files={"core/beam.py": b"beam patched\n"}
-    )
+    package, manifest_path = _fake_engine(tmp_path, files={"core/beam.py": b"beam patched\n"})
     stub = _stub_python(tmp_path, engine_file=str(package / "__init__.py"))
     bad_wrapper = tmp_path / "wrapper-bad"
     bad_wrapper.write_text(
-        "#!/usr/bin/env bash\n"
-        'export PYTHONPATH="/opt/data/runtime-overlay:/opt/hermes"\n',
+        '#!/usr/bin/env bash\nexport PYTHONPATH="/opt/data/runtime-overlay:/opt/hermes"\n',
         encoding="utf-8",
     )
     rc = module.main(
-        ["--python", str(stub), "--manifest", str(manifest_path),
-         "--wrapper", str(bad_wrapper)]
+        ["--python", str(stub), "--manifest", str(manifest_path), "--wrapper", str(bad_wrapper)]
     )
     assert rc == 1
     assert "runtime-overlay" in capsys.readouterr().err
@@ -158,8 +163,14 @@ def test_gate_skips_when_the_engine_is_absent(tmp_path, capsys, monkeypatch):
     stub.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
     stub.chmod(0o755)
     rc = module.main(
-        ["--python", str(stub), "--manifest", str(manifest_path),
-         "--wrapper", str(_good_wrapper(tmp_path))]
+        [
+            "--python",
+            str(stub),
+            "--manifest",
+            str(manifest_path),
+            "--wrapper",
+            str(_good_wrapper(tmp_path)),
+        ]
     )
     assert rc == 0
     assert "SKIP" in capsys.readouterr().out
@@ -170,8 +181,14 @@ def test_gate_skips_when_the_manifest_is_absent(tmp_path, capsys):
     package, _ = _fake_engine(tmp_path, files={"core/beam.py": b"beam patched\n"})
     stub = _stub_python(tmp_path, engine_file=str(package / "__init__.py"))
     rc = module.main(
-        ["--python", str(stub), "--manifest", str(tmp_path / "nope.json"),
-         "--wrapper", str(_good_wrapper(tmp_path))]
+        [
+            "--python",
+            str(stub),
+            "--manifest",
+            str(tmp_path / "nope.json"),
+            "--wrapper",
+            str(_good_wrapper(tmp_path)),
+        ]
     )
     assert rc == 0
     assert "SKIP" in capsys.readouterr().out

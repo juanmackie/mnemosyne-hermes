@@ -493,20 +493,16 @@ def memory_telemetry(con: sqlite3.Connection) -> dict:
     # memory_id has no owner to lose, so it is never counted.
     if "gists" in tables:
         gist_owners = [
-            table
-            for table in ("working_memory", "memories", "episodic_memory")
-            if table in tables
+            table for table in ("working_memory", "memories", "episodic_memory") if table in tables
         ]
         if gist_owners:
             clauses = " AND ".join(
-                f"NOT EXISTS (SELECT 1 FROM {table} AS live "
-                "WHERE live.id = gists.memory_id)"
+                f"NOT EXISTS (SELECT 1 FROM {table} AS live WHERE live.id = gists.memory_id)"
                 for table in gist_owners
             )
             orphans = _count(
                 con,
-                "SELECT COUNT(*) FROM gists "
-                f"WHERE memory_id IS NOT NULL AND {clauses}",
+                f"SELECT COUNT(*) FROM gists WHERE memory_id IS NOT NULL AND {clauses}",
             )
             if orphans:
                 telemetry["gists_orphan_memory_id"] = orphans
@@ -1060,20 +1056,16 @@ def orphan_counts(con: sqlite3.Connection) -> dict[str, int]:
                 counts["memory_embeddings"] = value
     if "gists" in tables:
         gist_owners = [
-            table
-            for table in ("working_memory", "memories", "episodic_memory")
-            if table in tables
+            table for table in ("working_memory", "memories", "episodic_memory") if table in tables
         ]
         if gist_owners:
             clauses = " AND ".join(
-                f"NOT EXISTS (SELECT 1 FROM {table} AS live "
-                "WHERE live.id = gists.memory_id)"
+                f"NOT EXISTS (SELECT 1 FROM {table} AS live WHERE live.id = gists.memory_id)"
                 for table in gist_owners
             )
             value = _count(
                 con,
-                "SELECT COUNT(*) FROM gists "
-                f"WHERE memory_id IS NOT NULL AND {clauses}",
+                f"SELECT COUNT(*) FROM gists WHERE memory_id IS NOT NULL AND {clauses}",
             )
             if value:
                 counts["gists"] = value
@@ -1121,19 +1113,15 @@ def _delete_orphans(con: sqlite3.Connection) -> dict[str, int]:
     # memory_id is set and matches no live row; NULL-memory_id gists survive.
     if "gists" in tables:
         gist_owners = [
-            table
-            for table in ("working_memory", "memories", "episodic_memory")
-            if table in tables
+            table for table in ("working_memory", "memories", "episodic_memory") if table in tables
         ]
         if gist_owners:
             clauses = " AND ".join(
-                f"NOT EXISTS (SELECT 1 FROM {table} AS live "
-                "WHERE live.id = gists.memory_id)"
+                f"NOT EXISTS (SELECT 1 FROM {table} AS live WHERE live.id = gists.memory_id)"
                 for table in gist_owners
             )
             removed = con.execute(
-                "DELETE FROM gists "
-                f"WHERE memory_id IS NOT NULL AND {clauses}"
+                f"DELETE FROM gists WHERE memory_id IS NOT NULL AND {clauses}"
             ).rowcount
             if removed:
                 deleted["gists"] = removed
