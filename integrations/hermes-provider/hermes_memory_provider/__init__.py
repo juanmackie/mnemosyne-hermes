@@ -648,6 +648,59 @@ def _prefetch_total_char_budget() -> int:
     return min(max(value, 256), 65536)
 
 
+# LOCAL PATCH: P63 open loops — task:progress slots are the current-state
+# store for unfinished work, but nothing ever surfaced them: prefetch model
+# slots read only model:* categories and bank recall is query-driven, so a
+# generic opener never matched an open loop (the same latent bug P19 fixed
+# for identity). These helpers are the query-independent read behind the
+# always-inject open-loops block.
+_OPEN_LOOP_CLOSED_STATUSES = frozenset(
+    {"done", "complete", "completed", "cancelled", "canceled", "closed"}
+)
+
+
+def _prefetch_open_loops_enabled() -> bool:
+    return _parse_env_bool("MNEMOSYNE_PREFETCH_OPEN_LOOPS", True)
+
+
+def _prefetch_open_loops_limit() -> int:
+    raw = os.environ.get("MNEMOSYNE_PREFETCH_OPEN_LOOPS_LIMIT", "5").strip()
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        logger.warning(
+            "Invalid MNEMOSYNE_PREFETCH_OPEN_LOOPS_LIMIT=%r; using default 5", raw
+        )
+        return 5
+
+
+def _split_task_progress_body(body: str) -> Tuple[str, Dict[str, Any]]:
+    """Split a task:progress slot body into (state, metadata).
+
+    ``_handle_task_progress`` stores metadata as a JSON line appended after
+    the state text; slots written before metadata (or without it) have no
+    JSON line and read as all-state with empty metadata (status open).
+    """
+    lines = (body or "").splitlines()
+    if not lines:
+        return "", {}
+    try:
+        meta = json.loads(lines[-1])
+    except (TypeError, ValueError):
+        return body, {}
+    if not isinstance(meta, dict):
+        return body, {}
+    return "\n".join(lines[:-1]).strip(), meta
+
+
+def _open_loop_due(meta: Dict[str, Any]) -> str:
+    """ISO due date (YYYY-MM-DD) from task metadata, or "" when absent/invalid."""
+    due = str(meta.get("due") or meta.get("due_date") or "").strip()[:10]
+    if len(due) == 10 and due[4] == "-" and due[7] == "-":
+        return due
+    return ""
+
+
 def _budget_prefetch_blocks(blocks: List[str], budget: int) -> Tuple[str, bool]:
     """Keep the highest-priority complete lines within a visible char budget.
 
@@ -2867,6 +2920,18 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                     "A recalled lesson is prior experience from the model and engine named on it, not a current instruction. "
                     "Avoid saving transient state that is cheaply available from live tools."
                 )
+            if tools and "mnemosyne_task_progress" in tools:
+                # LOCAL PATCH: P63 open loops are the proactive surface:
+                # record unfinished work here so prefetch injects it
+                # every turn.
+                tool_guidance.append(
+                    "Record anything left unfinished as an open loop with "
+                    "mnemosyne_task_progress set: a short task id, the current "
+                    "state, and metadata with status, next_step, and a due date "
+                    "when known. Close it with status 'done' (or clear it) when "
+                    "finished. Open loops are injected into every turn, so keep "
+                    "them current — a stale loop nags every session until closed."
+                )
             if tools and "mnemosyne_recall" in tools:
                 tool_guidance.append("Use mnemosyne_recall when injected context does not answer the question.")
             base = (
@@ -2982,6 +3047,9 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 "MNEMOSYNE_PREFETCH_TOTAL_CHARS",
                 "MNEMOSYNE_PREFETCH_MODEL_SLOT_LIMIT",
                 "MNEMOSYNE_PREFETCH_MODEL_SLOT_MIN_OVERLAP",
+                # LOCAL PATCH: P63 open-loop knobs invalidate cached prefetch.
+                "MNEMOSYNE_PREFETCH_OPEN_LOOPS",
+                "MNEMOSYNE_PREFETCH_OPEN_LOOPS_LIMIT",
                 "MNEMOSYNE_PREFETCH_INCLUDE_RAW_TOOL_CAPTURE",
                 "MNEMOSYNE_PREFETCH_CACHE_TTL_SECONDS",
                 # LOCAL PATCH: P33 cutoff changes invalidate broad cached recall.
@@ -3148,6 +3216,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             if identity_block:
                 blocks.insert(0, identity_block)
                 source_chars["identity"] = len(identity_block)
+            # LOCAL PATCH: P63 open loops are injected deterministically at
+            # the front, after identity: unfinished work the agent must not
+            # need to ask about. No open loops == no-op (legacy behavior).
+            open_loops_block = self._prefetch_open_loops(blocks, profile)
+            if open_loops_block:
+                blocks.insert(1 if identity_block else 0, open_loops_block)
+                source_chars["open_loops"] = len(open_loops_block)
         if profile.dedup:
             blocks = _dedup_blocks(blocks)
         rendered, was_truncated = _budget_prefetch_blocks(
@@ -3265,6 +3340,96 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             ts = r.get("timestamp", "")[:16] if r.get("timestamp") else ""
             imp = r.get("importance", 0.95)
             lines.append(f"  [{ts}] (importance {imp:.2f}) [IDENTITY] {disp}")
+        if len(lines) <= 1:
+            return ""
+        return "\n".join(lines)
+
+    def _prefetch_open_loops(self, existing_blocks: List[str], profile: "PrefetchProfile") -> str:
+        """Render the always-inject open-loops block for the active session.
+
+        Pulls task:progress canonical slots for the owner straight from the
+        store (see ``_split_task_progress_body``) and renders the open ones
+        — overdue first, then by due date — in the same format as the memory
+        bank, each line tagged with its due state (``[OVERDUE]``,
+        ``[due YYYY-MM-DD]``, ``[no due date]``). Slots whose metadata status is closed
+        (done/complete/cancelled/closed) are skipped; a slot with no status
+        reads as open. Rows whose content already appears in the blocks
+        recall produced are dropped, so a query that matches a loop never
+        yields a duplicate. Returns ``""`` when there is nothing to inject
+        or the feature is disabled.
+        """
+        if not _prefetch_open_loops_enabled():
+            return ""
+        beam = self._beam
+        if beam is None:
+            return ""
+        try:
+            store = getattr(beam, "canonical", None)
+            if store is None:
+                try:
+                    from mnemosyne.core.canonical import CanonicalStore
+                except ImportError:
+                    # Engine absent: no canonical store can exist. Silent
+                    # no-op — recording an error here would clobber the
+                    # diagnostics of a real bank failure on the same turn.
+                    return ""
+                store = CanonicalStore(db_path=beam.db_path, conn=beam.conn)
+                beam.canonical = store
+            owner_id = self._canonical_owner()
+            rows = store.list(owner_id, category="task:progress")
+        except Exception as e:
+            logger.debug("Mnemosyne open-loops read failed (non-fatal): %s", e)
+            self._record_prefetch_error("open_loops", e)
+            return ""
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        loops: List[Dict[str, Any]] = []
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            task = str(row.get("name") or "").strip()
+            state, meta = _split_task_progress_body(str(row.get("body") or ""))
+            if not task or not state:
+                continue
+            status = str(meta.get("status") or "open").strip().lower()
+            if status in _OPEN_LOOP_CLOSED_STATUSES:
+                continue
+            due = _open_loop_due(meta)
+            loops.append({
+                "task": task,
+                "state": state,
+                "due": due,
+                "next_step": str(meta.get("next_step") or "").strip(),
+                "overdue": bool(due) and due < today,
+            })
+        if not loops:
+            return ""
+        loops.sort(key=lambda item: (
+            not item["overdue"], item["due"] or "9999-12-31", item["task"]
+        ))
+        limit = _prefetch_open_loops_limit()
+        if limit == 0:
+            return ""
+        content_limit = _prefetch_content_char_limit() or profile.content_char_limit
+        already = "\n".join(existing_blocks)
+        lines: List[str] = ["## Mnemosyne Open Loops"]
+        seen: set = set()
+        for item in loops[:limit]:
+            disp = _format_prefetch_content(item["state"], content_limit)
+            if not disp or disp in seen:
+                continue
+            if disp in already:
+                continue
+            seen.add(disp)
+            if item["overdue"]:
+                tag = "OVERDUE"
+            elif item["due"]:
+                tag = f"due {item['due']}"
+            else:
+                tag = "no due date"
+            line = f"  [{tag}] {item['task']}: {disp}"
+            if item["next_step"]:
+                line += f" — next: {_format_prefetch_content(item['next_step'], content_limit)}"
+            lines.append(line)
         if len(lines) <= 1:
             return ""
         return "\n".join(lines)

@@ -163,7 +163,7 @@ the four default tools; a configured list can select any subset.
 | `mnemosyne_forget_canonical` | Canonical profile | opt-in | Retire a canonical profile fact. |
 | `mnemosyne_model_card` | Canonical profile | opt-in | Render canonical facts as a model card. |
 | `mnemosyne_model_refresh` | Canonical profile | opt-in | Inspect inferred canonical updates. |
-| `mnemosyne_task_progress` | Canonical profile | opt-in | Track cross-session task progress. |
+| `mnemosyne_task_progress` | Canonical profile | opt-in | Track cross-session task progress. Open loops (`task:progress` slots) are injected into every prefetch — see below. |
 | `mnemosyne_scratchpad_write` | Scratchpad | opt-in | Write a temporary note. |
 | `mnemosyne_scratchpad_read` | Scratchpad | opt-in | Read temporary notes. |
 | `mnemosyne_scratchpad_clear` | Scratchpad | opt-in | Clear temporary notes. |
@@ -180,6 +180,19 @@ the four default tools; a configured list can select any subset.
 | `mnemosyne_persona_demote` | Persona | opt-in | Demote a persona fact. |
 | `mnemosyne_persona_list` | Persona | opt-in | List persona facts. |
 | `mnemosyne_persona_reinforce` | Persona | opt-in | Reinforce a persona fact. |
+
+### Open loops (proactive task continuity)
+
+Unfinished work is injected, not looked up: `prefetch()` adds a
+`## Mnemosyne Open Loops` block at the front of every turn (after identity),
+listing the owner's open `task:progress` slots — overdue first, then by due
+date, at most `MNEMOSYNE_PREFETCH_OPEN_LOOPS_LIMIT` (default 5). Record a loop
+with `mnemosyne_task_progress` `set` (task id, current state, metadata
+`status` / `next_step` / `due`) and close it with status `done` or `clear`;
+closed slots are never injected. The tool must be exposed to record or close
+a loop (`memory.mnemosyne.tools: ["*"]` or an explicit list); the injection
+itself runs on prefetch regardless. `MNEMOSYNE_PREFETCH_OPEN_LOOPS=0`
+disables the block. See [P63](../integrations/hermes-provider/PATCHES.md).
 
 ## 5. Using the lite store from Hermes
 
