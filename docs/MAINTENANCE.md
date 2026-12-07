@@ -12,6 +12,9 @@ something else.
 
 ## Install it
 
+`./install.sh` registers these jobs by default. Standalone, or to repair them
+after moving the checkout:
+
 ```bash
 git clone https://github.com/juanmackie/mnemosyne-hermes.git
 cd mnemosyne-hermes
@@ -51,6 +54,7 @@ HERMES_HOME=/path/to/hermes-home scripts/maintenance/install-crons.sh
 | `mnemosyne-verify` | Sunday 03:10 | `verify --full` | Full `integrity_check` + WAL/freelist thresholds |
 | `mnemosyne-hygiene` | Sunday 03:40 | `hygiene` | Noise audit — reports candidates, deletes nothing |
 | `mnemosyne-compact` | 1st of month 03:30 | `compact` | `VACUUM`, only above a 20% freelist, after a verified checkpoint |
+| `mnemosyne-update-check` | daily 09:00 | `update.sh --check --quiet` | Notify-only update check — prints the new commits when an update exists, nothing when current; never applies anything |
 
 The schedules are deliberately spread out: nothing here runs at the same minute
 as anything else, and compaction is monthly because it is the only command that
@@ -71,8 +75,9 @@ If you never hear from these jobs, that is the intended state. `hermes cron runs
 
 ## The commands, by hand
 
-The installer only schedules `scripts/maintenance/mnemosyne-maintain.py`. You can
-run the same commands yourself at any time.
+The installer schedules `scripts/maintenance/mnemosyne-maintain.py` for the
+five maintenance jobs, and `scripts/update.sh --check --quiet` for the daily
+update check. You can run the same commands yourself at any time.
 
 ```bash
 S=scripts/maintenance/mnemosyne-maintain.py

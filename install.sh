@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install or remove the canonical Hermes memory provider (vendored, engine-backed).
 #
-#   ./install.sh [--dry-run] [--yes] [--venv DIR | --python PATH] [--hermes-home DIR] [--db-path PATH]
+#   ./install.sh [--dry-run] [--yes] [--venv DIR | --python PATH] [--hermes-home DIR] [--db-path PATH] [--no-crons]
 #   ./install.sh --uninstall [--purge] [--yes] [--venv DIR | --python PATH] [--hermes-home DIR]
 #
 # What it does, in order:
@@ -11,6 +11,13 @@
 #   4. set memory.provider=mnemosyne via `hermes config set` (never a blind
 #      rewrite of config.yaml)
 #   5. verify: engine importable, provider importable, exactly one registration
+#   6. run `hermes mnemosyne doctor --no-fix` before the install is committed;
+#      a doctor failure rolls back to the previous provider and config
+#   7. install the MCP wrapper next to the `mnemosyne` console script, so MCP
+#      clients get the patched engine and the measured recall flags
+#   8. register the scheduled jobs (maintenance + daily update check), unless
+#      --no-crons; a missing Hermes cron warns loudly instead of failing
+#      the install, because memory must work even where no scheduler exists
 #
 # Nothing here creates or opens the memory database. The resolved DB path is
 # printed up front so you can check it before anything is written.
@@ -26,6 +33,8 @@ ASSUME_YES=false
 UNINSTALL=false
 PURGE=false
 COPY_MODE=false
+NO_CRONS=false
+MCP_WRAPPER_SRC="$ROOT/scripts/mcp-wrapper/mnemosyne-mcp-wrapper"
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 VENV="${HERMES_VENV:-}"
 PY_OVERRIDE=""
@@ -38,7 +47,7 @@ usage() {
 Install or remove the canonical Hermes memory provider (vendored, engine-backed).
 
   ./install.sh [--dry-run] [--yes] [--copy] [--venv DIR | --python PATH]
-               [--hermes-home DIR] [--db-path PATH]
+               [--hermes-home DIR] [--db-path PATH] [--no-crons]
   ./install.sh --uninstall [--purge] [--yes] [--venv DIR | --python PATH] [--hermes-home DIR]
 
 Install, in order:
@@ -48,6 +57,9 @@ Install, in order:
   4. set memory.provider=mnemosyne via `hermes config set` (never a blind
      rewrite of config.yaml)
   5. verify: engine importable, provider importable, exactly one registration
+  6. run `hermes mnemosyne doctor --no-fix` before the install is committed
+  7. install the MCP wrapper next to the `mnemosyne` console script
+  8. register the scheduled jobs (maintenance + daily update check)
 
 Nothing here creates or opens the memory database. The resolved DB path is
 printed up front so you can check it before anything is written.
@@ -67,6 +79,12 @@ Options:
   --python PATH        the Hermes venv's python, when you know it exactly
   --hermes-home DIR    Hermes home (default: $HERMES_HOME or ~/.hermes)
   --db-path PATH       memory database path to report (default: env/MNEMOSYNE)
+  --no-crons           skip step 8: do not register the scheduled jobs
+                       (backup, consolidation, update check). Re-run
+                       scripts/maintenance/install-crons.sh to add them later.
+                       The MCP wrapper directory can be overridden with
+                       MNEMOSYNE_MCP_WRAPPER_DIR when the MCP server runs
+                       from a separate venv than the Hermes one.
 EOF
 }
 
@@ -90,6 +108,10 @@ while [[ $# -gt 0 ]]; do
     ;;
   --copy)
     COPY_MODE=true
+    shift
+    ;;
+  --no-crons)
+    NO_CRONS=true
     shift
     ;;
   --venv)
@@ -172,6 +194,122 @@ acquire_installer_lock() {
 
 PLUGIN_LINK="$HERMES_HOME/plugins/mnemosyne"
 CONFIG_FILE="$HERMES_HOME/config.yaml"
+
+# --- MCP wrapper + scheduled jobs (steps 7-8) --------------------------------
+# The engine MCP server (`mnemosyne mcp`) reads its environment from the
+# process that launches it. The shipped wrapper
+# (scripts/mcp-wrapper/mnemosyne-mcp-wrapper) is what puts the patched
+# engine and the measured recall flags on that process. It is installed
+# next to the `mnemosyne` console script the engine install just placed,
+# so any MCP client launching the wrapper gets the patched engine.
+# MNEMOSYNE_MCP_WRAPPER_DIR overrides the target directory for hosts
+# whose MCP server runs from a separate venv than the Hermes one
+# (for example TrueNAS, where the MCP venv is /opt/data/mnemosyne-venv).
+# A missing wrapper source (a partial checkout) or a missing console
+# script only warns: the provider itself is installed either way, and the
+# note names the exact manual copy.
+mcp_wrapper_target_dir() {
+  if [[ -n "${MNEMOSYNE_MCP_WRAPPER_DIR:-}" ]]; then
+    printf '%s' "$MNEMOSYNE_MCP_WRAPPER_DIR"
+    return 0
+  fi
+  local candidate
+  for candidate in "$VENV/bin" "$VENV/Scripts"; do
+    if [[ -x "$candidate/mnemosyne" || -x "$candidate/mnemosyne.exe" ]]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  printf ''
+}
+
+install_mcp_wrapper() {
+  local target_dir target tmp
+  if [[ ! -f "$MCP_WRAPPER_SRC" ]]; then
+    note "NOTE: MCP wrapper source missing at $MCP_WRAPPER_SRC; skipping wrapper install."
+    note "      Copy scripts/mcp-wrapper/mnemosyne-mcp-wrapper next to the 'mnemosyne' binary yourself."
+    WRAPPER_STATUS="skipped (wrapper source missing)"
+    return 0
+  fi
+  target_dir="$(mcp_wrapper_target_dir)"
+  if [[ -z "$target_dir" ]]; then
+    note "NOTE: no 'mnemosyne' console script found in $VENV; skipping wrapper install."
+    note "      Copy $MCP_WRAPPER_SRC next to the 'mnemosyne' binary your MCP server launches, then restart it."
+    note "      Or set MNEMOSYNE_MCP_WRAPPER_DIR to that binary's directory and re-run this installer."
+    WRAPPER_STATUS="skipped (no mnemosyne console script found)"
+    return 0
+  fi
+  target="$target_dir/mnemosyne-mcp-wrapper"
+  if [[ -f "$target" ]] && cmp -s "$MCP_WRAPPER_SRC" "$target"; then
+    note "MCP wrapper already current at $target"
+    WRAPPER_STATUS="already current at $target"
+    return 0
+  fi
+  # Gate the engine the MCP process will actually import, when the gate is
+  # shipped in this checkout — checked against the wrapper source BEFORE
+  # anything is copied, so a mismatch fails the install with nothing left
+  # behind. A wrapper pointing at an unpatched engine is worse than no wrapper.
+  if [[ -f "$ROOT/scripts/check_mcp_engine.py" ]]; then
+    if ! "$VENV_PY" "$ROOT/scripts/check_mcp_engine.py" --python "$VENV_PY" --wrapper "$MCP_WRAPPER_SRC"; then
+      fail "MCP engine gate failed for $target_dir; see scripts/check_mcp_engine.py"
+    fi
+  fi
+  mkdir -p "$target_dir"
+  tmp="$target.tmp.$$"
+  cp "$MCP_WRAPPER_SRC" "$tmp" && chmod +x "$tmp" && mv "$tmp" "$target" || {
+    rm -f "$tmp"
+    fail "could not install the MCP wrapper at $target"
+  }
+  note "installed MCP wrapper at $target"
+  WRAPPER_STATUS="installed at $target"
+}
+
+remove_mcp_wrapper() {
+  # Uninstall removes the wrapper only when it is byte-identical to the
+  # shipped file: never delete a foreign script that happens to share the name.
+  local dir target
+  local dirs=("$VENV/bin" "$VENV/Scripts")
+  [[ -n "${MNEMOSYNE_MCP_WRAPPER_DIR:-}" ]] && dirs+=("$MNEMOSYNE_MCP_WRAPPER_DIR")
+  for dir in "${dirs[@]}"; do
+    target="$dir/mnemosyne-mcp-wrapper"
+    if [[ -f "$target" && -f "$MCP_WRAPPER_SRC" ]] && cmp -s "$MCP_WRAPPER_SRC" "$target"; then
+      rm -f "$target"
+      note "removed MCP wrapper $target"
+    fi
+  done
+}
+
+install_scheduled_jobs() {
+  # Default on; --no-crons opts out. install-crons.sh is idempotent, so
+  # re-running this installer (including update.sh --apply) repairs missing
+  # jobs instead of duplicating them. A missing Hermes cron must not block
+  # memory from working, so a failure here warns loudly with the manual
+  # command instead of failing the install.
+  if [[ "$NO_CRONS" == true ]]; then
+    note "scheduled jobs skipped (--no-crons); run scripts/maintenance/install-crons.sh yourself for backup, consolidation and the daily update check."
+    CRONS_STATUS="skipped (--no-crons)"
+    return 0
+  fi
+  if [[ ! -f "$ROOT/scripts/maintenance/install-crons.sh" ]]; then
+    note "NOTE: scripts/maintenance/install-crons.sh is missing from this checkout; skipping scheduled jobs."
+    note "      Without them there is no backup, no consolidation and no update check."
+    CRONS_STATUS="skipped (install-crons.sh missing)"
+    return 0
+  fi
+  echo "== Installing scheduled jobs"
+  if [[ -n "$HERMES_CLI" ]]; then
+    HERMES_BIN="$HERMES_CLI"
+    export HERMES_BIN
+  fi
+  if HERMES_HOME="$HERMES_HOME" bash "$ROOT/scripts/maintenance/install-crons.sh"; then
+    CRONS_STATUS="6 jobs registered (backup, consolidate, verify, hygiene, compact, update-check)"
+  else
+    note "WARNING: scheduled jobs could not be installed (see above)."
+    note "      Run it yourself: bash $ROOT/scripts/maintenance/install-crons.sh"
+    note "      Without them there is no backup, no consolidation and no update check."
+    CRONS_STATUS="could not be installed (see above)"
+  fi
+}
 
 # Record every copied package file so doctor and installer can reject drift,
 # including edits to helper modules or plugin metadata. Runtime bytecode caches
@@ -404,6 +542,7 @@ Hermes provider uninstall plan
   venv             : $VENV
   plugin link      : $PLUGIN_LINK   (removed)
   provider package : mnemosyne-hermes-provider   (uninstalled)
+  MCP wrapper      : removed when it matches the shipped file
   memory DB path   : $DB_PATH
 EOF
   if [[ "$PURGE" == true ]]; then
@@ -457,6 +596,9 @@ EOF
   else
     note "Hermes PM owns provider dependencies; no packages were removed directly"
   fi
+
+  remove_mcp_wrapper
+  note "scheduled jobs were left in place; remove them with scripts/maintenance/install-crons.sh --uninstall"
 
   if [[ "$PURGE" == true ]]; then
     if [[ "$HERMES_PM" != true ]]; then
@@ -581,6 +723,12 @@ CONFIGREAD
   fi
 fi
 
+if [[ "$NO_CRONS" == true ]]; then
+  JOBS_PLAN="skipped (--no-crons)"
+else
+  JOBS_PLAN="6 jobs (backup, consolidate, verify, hygiene, compact, update-check)"
+fi
+
 cat <<EOF
 Hermes provider install plan
   repo             : $ROOT
@@ -591,6 +739,9 @@ Hermes provider install plan
   memory DB path   : $DB_PATH
                      (nothing is created or opened by this script)
   engine pin       : $ENGINE_PIN
+  MCP wrapper      : ${MNEMOSYNE_MCP_WRAPPER_DIR:-$VENV/bin}/mnemosyne-mcp-wrapper
+  scheduled jobs   : $JOBS_PLAN
+  doctor           : hermes mnemosyne doctor --no-fix (runs before the install is committed)
 EOF
 if [[ "$HERMES_PM" == true ]]; then
   echo "  dependency owner : Hermes PM (provider pyproject declaration; hermes pm install)"
@@ -955,19 +1106,46 @@ LOADERPY
   fi
 fi
 
+# --- 6. doctor: the acceptance gate, before the install is committed -------
+# A doctor failure here still rolls back (cleanup_deploy restores the
+# previous provider and config), so a broken install never reports success.
+if [[ -n "$HERMES_CLI" ]]; then
+  echo "== Running doctor"
+  if ! "$HERMES_CLI" mnemosyne doctor --no-fix; then
+    fail "hermes mnemosyne doctor --no-fix failed; refusing to report a successful install"
+  fi
+  DOCTOR_STATUS="passed"
+else
+  note "NOTE: no Hermes CLI was found; could not run 'hermes mnemosyne doctor --no-fix'."
+  note "      Run it yourself after install; it must exit 0."
+  DOCTOR_STATUS="not run (no Hermes CLI — run 'hermes mnemosyne doctor --no-fix' yourself)"
+fi
+
 # Keep the old plugin and config available until every activation check passed.
 DEPLOY_COMMITTED=true
 rm -rf "$DEPLOY_ROOT"
 DEPLOY_ROOT=""
 
+# --- 7. MCP wrapper ----------------------------------------------------------
+echo "== Installing the MCP wrapper"
+install_mcp_wrapper
+
+# --- 8. scheduled jobs --------------------------------------------------------
+install_scheduled_jobs
+
 cat <<EOF
 
 Installed.
+  provider : mnemosyne active (doctor $DOCTOR_STATUS)
+  MCP      : $WRAPPER_STATUS
+  jobs     : $CRONS_STATUS
 
 Next:
-  hermes mnemosyne doctor --no-fix     # must exit 0
   hermes mnemosyne stats
   # restart the gateway: provider code is cached per process, so a running
   # gateway keeps executing the old module until it is restarted.
+  # MCP clients: launch mnemosyne-mcp-wrapper (not bare 'mnemosyne') so the
+  # recall flags are active; confirm with: python3 scripts/check_mcp_engine.py
+  # confirm the jobs: scripts/maintenance/install-crons.sh --list
 Database (created on first write, not by this script): $DB_PATH
 EOF

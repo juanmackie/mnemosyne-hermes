@@ -593,3 +593,131 @@ def test_concurrent_installs_serialize_the_shared_hermes_home(installer):
     assert (installed / "__init__.py").is_file()
     assert (installed / "PROVENANCE.json").is_file()
     assert not (home / ".mnemosyne-installer.lock").exists()
+
+
+# --------------------------------------------------------------------------- #
+# Full setup: MCP wrapper, doctor, scheduled jobs (install.sh steps 6-8)
+# --------------------------------------------------------------------------- #
+def _ship_wrapper(run):
+    """Put the real shipped wrapper (and its gate) into the fixture repo."""
+    wrapper_src = ROOT / "scripts/mcp-wrapper/mnemosyne-mcp-wrapper"
+    assert wrapper_src.is_file(), "shipped wrapper missing from the real repo"
+    dest = run.repo / "scripts/mcp-wrapper/mnemosyne-mcp-wrapper"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(wrapper_src, dest)
+    gate_src = ROOT / "scripts/check_mcp_engine.py"
+    gate_dest = run.repo / "scripts/check_mcp_engine.py"
+    gate_dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(gate_src, gate_dest)
+    return dest
+
+
+def _stub_crons(repo, log):
+    """A stand-in install-crons.sh that only records that it was called."""
+    script = repo / "scripts/maintenance/install-crons.sh"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    _script(script, f'printf "%s\\n" "$0 $*" >> "{log.as_posix()}"\n')
+    return script
+
+
+def _stub_mnemosyne_binary(venv):
+    """The `mnemosyne` console script the engine install would place."""
+    binary = venv / "bin/mnemosyne"
+    _script(binary, 'echo "mnemosyne $*"\n')
+    return binary
+
+
+def test_install_installs_mcp_wrapper_and_runs_doctor(installer):
+    run, hermes, venv, _, home, _, hermes_calls = installer
+    hermes(venv / "bin/hermes")
+    wrapper_src = _ship_wrapper(run)
+    _stub_mnemosyne_binary(venv)
+    _stub_crons(run.repo, hermes_calls.parent / "crons.log")
+
+    result = run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    target = venv / "bin/mnemosyne-mcp-wrapper"
+    assert target.is_file(), "wrapper must be installed next to the engine binary"
+    assert os.access(target, os.X_OK), "installed wrapper must be executable"
+    assert target.read_bytes() == wrapper_src.read_bytes()
+    assert "mnemosyne doctor --no-fix" in hermes_calls.read_text()
+    assert "Installed." in result.stdout
+    assert "MCP      : installed at" in result.stdout
+
+
+def test_install_no_crons_skips_scheduled_jobs(installer):
+    run, hermes, venv, _, home, _, _ = installer
+    hermes(venv / "bin/hermes")
+    _ship_wrapper(run)
+    _stub_mnemosyne_binary(venv)
+    crons_log = run.repo / "crons-called.log"
+    _stub_crons(run.repo, crons_log)
+
+    result = run("--no-crons")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not crons_log.exists(), "--no-crons must not invoke install-crons.sh"
+    assert "jobs     : skipped (--no-crons)" in result.stdout
+
+    called = run()
+    assert called.returncode == 0, called.stdout + called.stderr
+    assert crons_log.exists(), "the default install must invoke install-crons.sh"
+    assert "jobs     : 6 jobs registered" in called.stdout
+
+
+def test_install_skips_wrapper_and_crons_when_shipped_files_absent(installer):
+    """The minimal fixture repo has no wrapper source and no install-crons.sh.
+
+    A plain install must still succeed (the provider is the product) and say
+    plainly what it skipped, so a partial checkout never looks complete.
+    """
+    run, hermes, venv, _, home, _, _ = installer
+    hermes(venv / "bin/hermes")
+    result = run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "skipping wrapper install" in result.stdout
+    assert "skipping scheduled jobs" in result.stdout
+    assert "MCP      : skipped" in result.stdout
+
+
+def test_install_wrapper_dir_override(installer):
+    run, hermes, venv, _, home, _, _ = installer
+    hermes(venv / "bin/hermes")
+    _ship_wrapper(run)
+    _stub_mnemosyne_binary(venv)
+    override = run.repo.parent / "mcp-venv-bin"
+    override.mkdir()
+    run.env["MNEMOSYNE_MCP_WRAPPER_DIR"] = str(override)
+
+    result = run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (override / "mnemosyne-mcp-wrapper").is_file()
+    assert not (venv / "bin/mnemosyne-mcp-wrapper").exists()
+
+
+def test_install_uninstall_removes_wrapper(installer):
+    run, hermes, venv, _, home, _, _ = installer
+    hermes(venv / "bin/hermes")
+    _ship_wrapper(run)
+    _stub_mnemosyne_binary(venv)
+    installed = run()
+    assert installed.returncode == 0, installed.stdout + installed.stderr
+    target = venv / "bin/mnemosyne-mcp-wrapper"
+    assert target.is_file()
+
+    result = run("--uninstall")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not target.exists()
+    assert not (home / "plugins" / "mnemosyne").exists()
+    assert "install-crons.sh --uninstall" in result.stdout
+
+
+def test_dry_run_lists_wrapper_jobs_and_doctor(installer):
+    run, hermes, venv, _, home, _, _ = installer
+    hermes(venv / "bin/hermes")
+    result = run("--dry-run")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "MCP wrapper" in result.stdout
+    assert "scheduled jobs" in result.stdout
+    assert "6 jobs" in result.stdout
+    assert "doctor" in result.stdout
+    assert not (venv / "bin/mnemosyne-mcp-wrapper").exists()

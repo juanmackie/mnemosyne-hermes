@@ -32,17 +32,17 @@ Set up the Mnemosyne memory system on this Hermes agent, then keep it updated.
    (if it is already there, run `git pull --ff-only` in it).
 2. Read ~/mnemosyne-hermes/docs/AGENT_SETUP.md and follow it step by step. In
    short: `./install.sh --dry-run`, show me the plan, then `./install.sh --yes`.
+   One command installs the provider, the MCP wrapper, runs doctor, and
+   registers the scheduled jobs (maintenance + daily update check).
    On native Windows use `.\install.ps1 -DryRun`, then `.\install.ps1 -Yes`.
 3. Verify: `hermes mnemosyne doctor --no-fix` must exit 0 and
    `hermes memory status` must show mnemosyne active. Never delete or
    re-initialize an existing memory database.
-4. Install the maintenance jobs: `scripts/maintenance/install-crons.sh --dry-run`,
-   show me the five jobs, then run it without `--dry-run`. These are the backup,
-   consolidation, integrity, hygiene and compaction jobs documented in
-   ~/mnemosyne-hermes/docs/MAINTENANCE.md — read that file first and tell me
-   anything in it that does not match this host.
-5. Do the "Keep it updated" step of that runbook: a daily, notify-only update
-   check. Do NOT auto-apply updates unless I tell you to.
+4. Confirm the scheduled jobs: `scripts/maintenance/install-crons.sh --list`
+   must show six jobs present, including `mnemosyne-update-check`. If any is
+   MISSING, run `scripts/maintenance/install-crons.sh` to repair it.
+5. Do NOT auto-apply updates unless I tell you to. The daily update check
+   notifies; applying is a separate, explicit step.
 6. Finish with a checklist: step, pass/fail, one line of evidence. If a step
    fails twice, stop and show me the exact output.
 
@@ -74,7 +74,12 @@ The installer admits the vendored provider's pinned engine dependencies,
 installs `$HERMES_HOME/plugins/mnemosyne` as a symlink (or verified copy when
 symlinks are unavailable), sets
 `memory.provider: mnemosyne` via `hermes config set`, and verifies that exactly
-one provider registers. Use `./install.sh --copy` to force copy mode; its
+one provider registers. It then runs `hermes mnemosyne doctor --no-fix` before
+the install is committed (a doctor failure rolls back), installs the MCP
+wrapper next to the `mnemosyne` console script, and registers the six
+scheduled jobs (maintenance + daily update check) — pass `--no-crons` to skip
+the jobs, and set `MNEMOSYNE_MCP_WRAPPER_DIR` when the MCP server runs from a
+separate venv than the Hermes one. Use `./install.sh --copy` to force copy mode; its
 format-v1 `PROVENANCE.json` hashes the complete package inventory (excluding
 runtime bytecode caches). `doctor` rejects drift, and install/uninstall refuse
 to overwrite or remove an unverified directory; re-run the installer after
@@ -162,11 +167,13 @@ and complete tool names are maintained in the
 ### Maintenance
 
 An install left alone still needs work: snapshots, tier consolidation, integrity
-checks, noise audits, and occasional compaction. Five jobs cover it, all
-`--no-agent` (no model tokens), all silent unless something needs you:
+checks, noise audits, and occasional compaction. Six jobs cover it, all
+`--no-agent` (no model tokens), all silent unless something needs you.
+`./install.sh` registers them by default; `scripts/maintenance/install-crons.sh`
+is the standalone installer and repair tool:
 
 ```bash
-scripts/maintenance/install-crons.sh --dry-run   # show the five jobs
+scripts/maintenance/install-crons.sh --dry-run   # show the six jobs
 scripts/maintenance/install-crons.sh             # register what is missing
 scripts/maintenance/install-crons.sh --list      # present / MISSING
 ```
@@ -178,6 +185,7 @@ scripts/maintenance/install-crons.sh --list      # present / MISSING
 | `mnemosyne-verify` | Sunday 03:10 | full `integrity_check`, WAL/freelist thresholds |
 | `mnemosyne-hygiene` | Sunday 03:40 | noise audit, report only |
 | `mnemosyne-compact` | 1st 03:30 | `VACUUM` above 20% freelist, after a verified checkpoint |
+| `mnemosyne-update-check` | daily 09:00 | `update.sh --check`, notify only — prints the new commits when an update exists, nothing when current |
 
 The installer is idempotent and repairs stale wrappers; `--uninstall` removes the
 jobs and nothing else. Every command is also runnable by hand —
@@ -202,8 +210,11 @@ scripts/update.sh --apply     # fast-forward, re-run ./install.sh --yes, run doc
 ```
 
 An agent can be told by a scheduled `--check` job, and can apply the update
-itself if you opt in. [`docs/AGENT_SETUP.md`](docs/AGENT_SETUP.md#6-keep-it-updated)
-has the `hermes cron` setup for both. Restart the Hermes gateway after an
+itself if you opt in. The daily notify-only check is installed by default
+(`mnemosyne-update-check`, 09:00 — it prints the new commits when an update
+exists and nothing when current); it never applies anything. [`docs/AGENT_SETUP.md`](docs/AGENT_SETUP.md#6-keep-it-updated)
+has the manual setup for hosts without Hermes cron, the opt-in auto-apply
+job, and the session-start fallback. Restart the Hermes gateway after an
 applied update.
 
 ### Uninstall

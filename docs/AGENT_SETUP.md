@@ -26,6 +26,13 @@ cd mnemosyne-hermes
 ./install.sh --dry-run      # inspect dependency owner, paths and provider selection
 ./install.sh               # install the provider with its audited engine pin
 ```
+One command installs the whole system: the provider, the MCP wrapper
+(`scripts/mcp-wrapper/mnemosyne-mcp-wrapper`, next to the `mnemosyne`
+console script), a `doctor` run before the install is committed, and the
+six scheduled jobs (maintenance + daily update check). Pass `--no-crons`
+to skip the jobs; set `MNEMOSYNE_MCP_WRAPPER_DIR` when the MCP server
+runs from a separate venv than the Hermes one (for example TrueNAS,
+where the MCP venv is `/opt/data/mnemosyne-venv`).
 There is **no curl one-liner** — the installer needs a checkout — and there is
 no native release binary to download. `./install.sh --dry-run` prints the
 resolved venv, DB path and symlink target without writing anything.
@@ -45,8 +52,20 @@ install. Resolve that supported host configuration before continuing.
 hermes mnemosyne doctor --no-fix   # must exit 0
 hermes memory status               # mnemosyne installed / available / active
 ```
-`doctor` prints where memory actually lives (resolved DB path, provider package,
-engine version) and warns if the DB sits outside `$HERMES_HOME`.
+`doctor` already ran during step 1, before the install was committed; run it
+again here to confirm the live state. It prints where memory actually lives
+(resolved DB path, provider package, engine version) and warns if the DB sits
+outside `$HERMES_HOME`.
+
+MCP clients must launch the wrapper, not the bare engine binary, or the
+recall flags are not active:
+
+```bash
+python3 scripts/check_mcp_engine.py   # hashes the engine the MCP interpreter imports
+```
+The wrapper is `scripts/mcp-wrapper/mnemosyne-mcp-wrapper`, installed next
+to the `mnemosyne` console script; the MCP server command is
+`mnemosyne-mcp-wrapper` with args `["mcp"]`. See `docs/MCP_CLIENT_CONFIGS.md`.
 
 ## 3. Database location
 The provider resolves its DB in this order:
@@ -122,8 +141,22 @@ The checkout must be on the selected branch for `--apply` (for example,
 `git checkout release`). The repository currently publishes updates through
 `main`; it does not create release branches for you.
 
-**Notify only (default).** Hermes can run a script on a schedule and deliver its
-output; empty output is silent. Check `hermes cron create --help` on your
+**Notify only (default).** The daily update check is installed by step 1 as
+the `mnemosyne-update-check` job (09:00, notify only): it runs
+`scripts/update.sh --check --quiet`, prints the new commits when an update
+exists, and prints nothing when current. It never applies anything. Confirm
+it with `scripts/maintenance/install-crons.sh --list`; if it is MISSING, run
+`scripts/maintenance/install-crons.sh` to repair it.
+
+**No scheduler?** If the host has no Hermes cron, run the check at session
+start instead — it is cheap, read-only, and quiet when current:
+
+```bash
+scripts/update.sh --check --quiet   # exit 10 + commit list when an update exists
+```
+
+**Manual setup (fallback).** Hermes can run a script on a schedule and deliver
+its output; empty output is silent. Check `hermes cron create --help` on your
 version, then:
 
 ```bash
@@ -167,7 +200,9 @@ daily. Anything that reads Atom feeds can follow
 ## 7. Keep memory healthy
 
 Install the maintenance jobs. They are separate from updates: updates change the
-code, these keep the database itself sound.
+code, these keep the database itself sound. `./install.sh` registers them by
+default (six jobs, including the daily update check); this step is the
+standalone installer and repair tool.
 
 ```bash
 cd ~/mnemosyne-hermes
@@ -176,7 +211,7 @@ scripts/maintenance/install-crons.sh             # create what is missing
 scripts/maintenance/install-crons.sh --list      # confirm: present / MISSING
 ```
 
-Five jobs are registered, all `--no-agent` and silent unless something needs a
+Six jobs are registered, all `--no-agent` and silent unless something needs a
 human:
 
 | Job | Schedule | Effect |
@@ -186,6 +221,7 @@ human:
 | `mnemosyne-verify` | Sunday 03:10 | Full integrity check + thresholds |
 | `mnemosyne-hygiene` | Sunday 03:40 | Noise audit, deletes nothing |
 | `mnemosyne-compact` | 1st 03:30 | `VACUUM` above 20% freelist, after a checkpoint |
+| `mnemosyne-update-check` | daily 09:00 | `update.sh --check`, notify only — new commits printed when an update exists, nothing when current |
 
 **Verify:** run one of them by hand and check the path, not just the exit code:
 
