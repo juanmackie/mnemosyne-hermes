@@ -664,3 +664,158 @@ def test_prefetch_cache_observes_recent_user_changes():
         instance.prefetch(query, session_id="session-a")
 
     assert beam.recall_calls == 4
+
+
+# --------------------------------------------------------------------------- #
+# LOCAL PATCH: P63 open loops — task:progress slots injected into every
+# prefetch, query-independent, overdue first.
+# --------------------------------------------------------------------------- #
+class FakeCanonical:
+    """Minimal CanonicalStore stand-in: list() filtered by category."""
+
+    def __init__(self, rows=None):
+        self.rows = list(rows or [])
+
+    def list(self, owner_id, category=None):
+        return [r for r in self.rows if category is None or r.get("category") == category]
+
+
+def _loop_row(task, state, meta=None, category="task:progress"):
+    body = state
+    if meta:
+        body += "\n" + json.dumps(meta)
+    return {"category": category, "name": task, "body": body, "created_at": "2026-12-07T00:00:00Z"}
+
+
+def _loops_provider(beam, rows):
+    beam.canonical = FakeCanonical(rows)
+    return _provider(beam)
+
+
+def _no_cache_env():
+    return {
+        "MNEMOSYNE_PREFETCH_CACHE_ENABLED": "0",
+        "MNEMOSYNE_PREFETCH_OPEN_LOOPS": "1",
+    }
+
+
+def test_open_loops_injected_on_generic_opener_overdue_first(tmp_path):
+    beam = RecallBeam(rows=[])
+    instance = _loops_provider(
+        beam,
+        [
+            _loop_row("future-task", "Future work", {"status": "open", "due": "2999-12-31"}),
+            _loop_row("overdue-task", "Overdue work", {"status": "open", "due": "2000-01-01"}),
+            _loop_row("undated-task", "Undated work", {"status": "open"}),
+        ],
+    )
+    with patch.dict(os.environ, _no_cache_env()):
+        rendered = instance.prefetch("hi", session_id="session-a")
+    assert "## Mnemosyne Open Loops" in rendered
+    assert rendered.index("overdue-task") < rendered.index("future-task")
+    assert rendered.index("future-task") < rendered.index("undated-task")
+    assert "[OVERDUE] overdue-task: Overdue work" in rendered
+    assert "[due 2999-12-31] future-task: Future work" in rendered
+    assert "[no due date] undated-task: Undated work" in rendered
+    beam.conn.close()
+
+
+def test_open_loops_skip_closed_and_no_status_reads_open(tmp_path):
+    beam = RecallBeam(rows=[])
+    instance = _loops_provider(
+        beam,
+        [
+            _loop_row("done-task", "Finished work", {"status": "done"}),
+            _loop_row("cancelled-task", "Dropped work", {"status": "Cancelled"}),
+            _loop_row("legacy-task", "Old work with no metadata"),
+        ],
+    )
+    with patch.dict(os.environ, _no_cache_env()):
+        rendered = instance.prefetch("hi", session_id="session-a")
+    assert "done-task" not in rendered
+    assert "cancelled-task" not in rendered
+    assert "legacy-task" in rendered
+    beam.conn.close()
+
+
+def test_open_loops_empty_is_noop_and_env_disables(tmp_path):
+    beam = RecallBeam(rows=[])
+    instance = _loops_provider(beam, [])
+    with patch.dict(os.environ, _no_cache_env()):
+        assert instance.prefetch("hi", session_id="session-a") == ""
+
+    instance = _loops_provider(
+        beam, [_loop_row("some-task", "Some work", {"status": "open"})]
+    )
+    with patch.dict(os.environ, {**_no_cache_env(), "MNEMOSYNE_PREFETCH_OPEN_LOOPS": "0"}):
+        assert instance.prefetch("hi", session_id="session-a") == ""
+    beam.conn.close()
+
+
+def test_open_loops_limit_caps_and_zero_disables(tmp_path):
+    rows = [_loop_row(f"task-{i}", f"Work {i}", {"status": "open"}) for i in range(4)]
+    beam = RecallBeam(rows=[])
+    instance = _loops_provider(beam, rows)
+    with patch.dict(os.environ, {**_no_cache_env(), "MNEMOSYNE_PREFETCH_OPEN_LOOPS_LIMIT": "1"}):
+        rendered = instance.prefetch("hi", session_id="session-a")
+    assert rendered.count("task-") == 1
+
+    with patch.dict(os.environ, {**_no_cache_env(), "MNEMOSYNE_PREFETCH_OPEN_LOOPS_LIMIT": "0"}):
+        assert instance.prefetch("hi", session_id="session-a") == ""
+    beam.conn.close()
+
+
+def test_open_loops_dedup_against_bank_recall(tmp_path):
+    beam = RecallBeam(rows=[_row("PR #75 pull is waiting for review", "conversation")])
+    instance = _loops_provider(
+        beam, [_loop_row("pr-task", "PR #75 pull is waiting for review", {"status": "open"})]
+    )
+    with patch.dict(os.environ, _no_cache_env()):
+        rendered = instance.prefetch("PR #75 pull status", session_id="session-a")
+    assert rendered.count("PR #75 pull is waiting for review") == 1
+    beam.conn.close()
+
+
+def test_open_loops_next_step_rendered(tmp_path):
+    beam = RecallBeam(rows=[])
+    instance = _loops_provider(
+        beam,
+        [
+            _loop_row(
+                "gateway-task",
+                "Restart the Hermes gateway",
+                {"status": "open", "next_step": "run hermes gateway restart"},
+            )
+        ],
+    )
+    with patch.dict(os.environ, _no_cache_env()):
+        rendered = instance.prefetch("hi", session_id="session-a")
+    assert "next: run hermes gateway restart" in rendered
+    beam.conn.close()
+
+
+def test_split_task_progress_body_parsing():
+    assert provider_mod._split_task_progress_body("") == ("", {})
+    assert provider_mod._split_task_progress_body("plain state") == ("plain state", {})
+    assert provider_mod._split_task_progress_body(
+        'state line\n{"status": "open", "due": "2026-12-31"}'
+    ) == ("state line", {"status": "open", "due": "2026-12-31"})
+    # A trailing line that is not a JSON object is state, not metadata.
+    assert provider_mod._split_task_progress_body("state\n[1, 2]") == ("state\n[1, 2]", {})
+    assert provider_mod._open_loop_due({"due": "2026-12-31"}) == "2026-12-31"
+    assert provider_mod._open_loop_due({"due_date": "2027-01-15"}) == "2027-01-15"
+    assert provider_mod._open_loop_due({"due": "tomorrow"}) == ""
+    assert provider_mod._open_loop_due({}) == ""
+
+
+def test_open_loops_store_failure_is_silent(tmp_path):
+    class RaisingCanonical:
+        def list(self, owner_id, category=None):
+            raise RuntimeError("canonical store unavailable")
+
+    beam = RecallBeam(rows=[])
+    beam.canonical = RaisingCanonical()
+    instance = _provider(beam)
+    with patch.dict(os.environ, _no_cache_env()):
+        assert instance.prefetch("hi", session_id="session-a") == ""
+    beam.conn.close()

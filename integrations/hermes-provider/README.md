@@ -41,6 +41,24 @@ engine's existing additive consolidation/claim semantics remain in effect.
 does not join its worker. Re-run the installer for the audited engine patch and
 restart the gateway after updating the provider.
 
+## Open loops
+
+Unfinished work is an open loop, and open loops are the proactive surface:
+`prefetch()` injects a `## Mnemosyne Open Loops` block at the front of every
+turn (after identity), query-independent, listing the owner's open
+`task:progress` slots — overdue first, then by due date, at most
+`MNEMOSYNE_PREFETCH_OPEN_LOOPS_LIMIT` (default 5). No open loops is a no-op;
+`MNEMOSYNE_PREFETCH_OPEN_LOOPS=0` disables the block.
+
+Record a loop with the existing `mnemosyne_task_progress` tool (`set` with a
+short task id, the current state, and metadata with `status`, `next_step` and
+a `due` date when known) and close it with status `done` or `clear`. Slots
+with a closed status are never injected; a slot with no status reads as open.
+The loop needs the tool exposed (`memory.mnemosyne.tools: ["*"]` or an
+explicit list including `mnemosyne_task_progress`) to be recorded or closed;
+the injection itself runs on prefetch regardless of tool exposure. See
+[P63](PATCHES.md).
+
 ## Install
 
 Prerequisites: a Hermes install (`$HERMES_HOME`, default `~/.hermes`) and
