@@ -55,6 +55,7 @@ HERMES_HOME=/path/to/hermes-home scripts/maintenance/install-crons.sh
 | `mnemosyne-hygiene` | Sunday 03:40 | `hygiene` | Noise audit — reports candidates, deletes nothing |
 | `mnemosyne-compact` | 1st of month 03:30 | `compact` | `VACUUM`, only above a 20% freelist, after a verified checkpoint |
 | `mnemosyne-update-check` | daily 09:00 | `update.sh --check --quiet` | Notify-only update check — prints the new commits when an update exists, nothing when current; never applies anything |
+| `mnemosyne-doctor-check` | daily 03:00 | `hermes mnemosyne doctor --no-fix` | Drift check — fails the job loudly on any failure; repair by hand (`scripts/apply_engine_patches.py`), never auto-repaired |
 
 The schedules are deliberately spread out: nothing here runs at the same minute
 as anything else, and compaction is monthly because it is the only command that
@@ -76,8 +77,9 @@ If you never hear from these jobs, that is the intended state. `hermes cron runs
 ## The commands, by hand
 
 The installer schedules `scripts/maintenance/mnemosyne-maintain.py` for the
-five maintenance jobs, and `scripts/update.sh --check --quiet` for the daily
-update check. You can run the same commands yourself at any time.
+five maintenance jobs, `scripts/update.sh --check --quiet` for the daily
+update check, and `hermes mnemosyne doctor --no-fix` for the daily doctor
+check. You can run the same commands yourself at any time.
 
 ```bash
 S=scripts/maintenance/mnemosyne-maintain.py
