@@ -73,6 +73,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   timeout, so an open store no longer burns ~3% of a core while idle (30.9 ->
   0.12ms of CPU per idle second). The signal is batched every 64 writes: at
   the drain's own 16-write cadence the wakeups cost 5% of a 5000-row ingest.
+- The injected-memory guidance (P67) now names what the block enables instead
+  of only warning about it: answer from it, continue work it shows from earlier
+  in the session instead of asking again, and treat an open loop as work still
+  to do. Trust is graded by the metadata the block already renders: act on
+  recent, stated rows and verify stale, disputed or inferred ones. No new tool,
+  key or injected content.
 - The lite surface now keeps query predicates, access folding, schema transition
   metadata and MCP tool definitions in small data-oriented modules. Consolidation
   groups and ranks duplicates in SQLite, and tool dispatch uses focused handlers.
@@ -114,6 +120,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   constructors no longer open a default DB on import and can skip config seeding.
 - `doctor --no-fix` uses the active profile and read-only SQLite without creating
   a database, config or diagnostic log.
+- Open loops (P68) are injected only when `mnemosyne_task_progress` is exposed.
+  Under the four default tools the block showed unfinished work the agent could
+  never close, so a finished loop nagged every turn; an operator who wants the
+  block opts into the tool that clears it.
 - Evidence references retain separate internal and platform message-ID
   namespaces, including integer IDs; legacy references remain untyped claims.
 
