@@ -796,3 +796,14 @@ doctor hash audit is unavailable. Regression coverage is in
 | Behaviour | The consumption guidance now covers both injected block headers (`## Mnemosyne Context`, `## Mnemosyne Open Loops`) and gives one decision rule: answer from it, continue the earlier work instead of asking again, treat an open loop as work still to do. Trust is graded by the metadata the block already renders: act on recent, stated rows; check the original source for stale, disputed or inferred ones. No new tool, key, store or injected content; the block text and its size are unchanged. |
 | Verification | `tests/test_provider_prefetch.py::test_system_prompt_matches_native_memory_and_configured_tools` asserts the proactive clauses and the trust gradient. `python tests/test_vendored_provider.py` gates the snapshot hash. |
 | Upstream | Not sent. |
+
+### P68 — open loops are injected only when the agent can close them
+
+| | |
+| --- | --- |
+| File | `hermes_memory_provider/__init__.py` (`_prefetch_open_loops`) |
+| Date | 2026-12-02 |
+| Reason | P63 injected the open-loops block on every turn, but its closing path is `mnemosyne_task_progress`, which is not among the four default tools. A default install therefore saw unfinished work it could never clear, and a finished loop nagged every turn forever — the stale-loop failure P63 itself documents. |
+| Behaviour | The block is skipped unless `mnemosyne_task_progress` is exposed by the active configuration (`memory.mnemosyne.tools`, including `["*"]`). The store is still read the same way; only the injection is gated. No new tool, knob or store: an operator who wants open loops opts into the tool they need to close them. |
+| Verification | `tests/test_provider_prefetch.py::test_open_loops_not_injected_when_no_tool_can_close_them` asserts no block without the tool and the block with it; the existing open-loop tests now expose the tool. `python tests/test_vendored_provider.py` gates the snapshot hash. |
+| Upstream | Not sent. |

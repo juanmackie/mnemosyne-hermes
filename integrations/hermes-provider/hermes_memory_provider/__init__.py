@@ -3365,6 +3365,16 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         """
         if not _prefetch_open_loops_enabled():
             return ""
+        # LOCAL PATCH: P68 an open loop is only injected when the agent can
+        # close it. Under the four default tools nothing could ever clear a
+        # slot, so a finished loop nagged every turn forever.
+        try:
+            closable = self.has_tool("mnemosyne_task_progress")
+        except Exception as exc:
+            logger.debug("Mnemosyne open-loops tool check failed: %s", exc)
+            closable = False
+        if not closable:
+            return ""
         beam = self._beam
         if beam is None:
             return ""

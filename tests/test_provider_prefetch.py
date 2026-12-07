@@ -694,7 +694,23 @@ def _loop_row(task, state, meta=None, category="task:progress"):
 
 def _loops_provider(beam, rows):
     beam.canonical = FakeCanonical(rows)
-    return _provider(beam)
+    instance = _provider(beam)
+    # P68: open loops are injected only when the agent can close them.
+    instance._configured_tool_names = lambda: {"mnemosyne_task_progress"}
+    return instance
+
+
+def test_open_loops_not_injected_when_no_tool_can_close_them(tmp_path):
+    beam = RecallBeam(rows=[])
+    instance = _loops_provider(beam, [_loop_row("orphan-task", "Work", {"status": "open"})])
+    instance._configured_tool_names = lambda: {"mnemosyne_remember", "mnemosyne_recall"}
+    with patch.dict(os.environ, _no_cache_env()):
+        assert instance.prefetch("hi", session_id="session-a") == ""
+    # The store is still readable: only the injection is gated.
+    with patch.dict(os.environ, _no_cache_env()):
+        instance._configured_tool_names = lambda: {"mnemosyne_task_progress"}
+        assert "orphan-task" in instance.prefetch("hi", session_id="session-a")
+    beam.conn.close()
 
 
 def _no_cache_env():
