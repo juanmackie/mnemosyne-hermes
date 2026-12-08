@@ -4,8 +4,8 @@
     "core/beam.py": {
       "original_sha256": "00d79c0642a01b666473fd6e36749ed012802930ea8694eb24f3b17593a20aa0",
       "patch": "core-beam.py.patch",
-      "patch_sha256": "2d5ada2b79ac41fff55fb5913dbf0bad3b960d20dd35bb20abada37938a92554",
-      "patched_sha256": "561b8886eeb1e2c18cf61c02b0a6b82f09a467a13abc83baebf955f228c1b531",
+      "patch_sha256": "11fe8d20afdb97e34cbb0470c5d710bd07fe780a2117aaf261710f7724b51b1d",
+      "patched_sha256": "9b3d3eb0fe64658e5995922272b4429107502b8db8f3e06cb30d627c957b0287",
       "previous_patched_sha256": [
         "db3e79e0d5bf27475bf8fb19979d4385d6f06390a2074063b8ef8bdca50ba804",
         "48dc10ad4ecd5523516f15f35a5a64ade369ccebccd59c6c74c94c61edf0b30c",
@@ -36,7 +36,8 @@
         "b98ee5207c20a9bccda51048877434afd84c885def2f7d798144612beb97a574",
         "273614c8376ced6ee148b74e7553ad0ad34b2ae095ad64fcf5172953f4fe123f",
         "e8bd89e3dde27eeea4bb8b5577dceff5accd24905d9772dc1bd33c5ec8f4908d",
-        "07f428972c580bb43b35b9601fa470885c8e27325d40f46d9694a497682bbb60"
+        "07f428972c580bb43b35b9601fa470885c8e27325d40f46d9694a497682bbb60",
+        "561b8886eeb1e2c18cf61c02b0a6b82f09a467a13abc83baebf955f228c1b531"
       ]
     },
     "core/config.py": {
@@ -104,6 +105,12 @@
       "previous_patched_sha256": [
         "7459dc32455ac4737363ef4c534329b01db487a8f1bd67897bc599f266599fc0"
       ]
+    },
+    "core/embeddings.py": {
+      "original_sha256": "2587b63b0f8a74eea8061e10732af2817c0d723baa31b1111b4014ddcfbf0976",
+      "patch": "core-embeddings.py.patch",
+      "patch_sha256": "7f627bd3e6717d4a78543d8d945c13835310026a809746f336989b16a7bd3e13",
+      "patched_sha256": "a72c4d5c0f1fb8729e34c4ed9643efea16dd7f0a649e15739c8d1dc563e1b40b"
     }
   },
   "version": "3.15.1"
