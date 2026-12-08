@@ -4,8 +4,8 @@
     "core/beam.py": {
       "original_sha256": "00d79c0642a01b666473fd6e36749ed012802930ea8694eb24f3b17593a20aa0",
       "patch": "core-beam.py.patch",
-      "patch_sha256": "11fe8d20afdb97e34cbb0470c5d710bd07fe780a2117aaf261710f7724b51b1d",
-      "patched_sha256": "9b3d3eb0fe64658e5995922272b4429107502b8db8f3e06cb30d627c957b0287",
+      "patch_sha256": "2d5d66b7e1b21c7209bc8ce22dfadb205b578e2a6c6e9750f2db61816a563529",
+      "patched_sha256": "141beee872e92120103eeb34803fcfde574c1cff9f6179b96eb8cb040b4ead01",
       "previous_patched_sha256": [
         "db3e79e0d5bf27475bf8fb19979d4385d6f06390a2074063b8ef8bdca50ba804",
         "48dc10ad4ecd5523516f15f35a5a64ade369ccebccd59c6c74c94c61edf0b30c",
@@ -37,7 +37,8 @@
         "273614c8376ced6ee148b74e7553ad0ad34b2ae095ad64fcf5172953f4fe123f",
         "e8bd89e3dde27eeea4bb8b5577dceff5accd24905d9772dc1bd33c5ec8f4908d",
         "07f428972c580bb43b35b9601fa470885c8e27325d40f46d9694a497682bbb60",
-        "561b8886eeb1e2c18cf61c02b0a6b82f09a467a13abc83baebf955f228c1b531"
+        "561b8886eeb1e2c18cf61c02b0a6b82f09a467a13abc83baebf955f228c1b531",
+        "9b3d3eb0fe64658e5995922272b4429107502b8db8f3e06cb30d627c957b0287"
       ]
     },
     "core/config.py": {
