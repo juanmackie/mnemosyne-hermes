@@ -8,6 +8,8 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
+from datetime import UTC, date, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
@@ -685,11 +687,23 @@ class FakeCanonical:
         return [r for r in self.rows if category is None or r.get("category") == category]
 
 
-def _loop_row(task, state, meta=None, category="task:progress"):
+def _loop_row(task, state, meta=None, category="task:progress", **timestamps):
     body = state
     if meta:
         body += "\n" + json.dumps(meta)
-    return {"category": category, "name": task, "body": body, "created_at": "2026-12-07T00:00:00Z"}
+    row = {
+        "category": category,
+        "name": task,
+        "body": body,
+        # P69: default to today so the age filter never expires these fixtures.
+        "created_at": time.strftime("%Y-%m-%dT00:00:00Z", time.gmtime()),
+    }
+    row.update(timestamps)
+    return row
+
+
+def _days_ago(days):
+    return (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _loops_provider(beam, rows):
@@ -717,6 +731,7 @@ def _no_cache_env():
     return {
         "MNEMOSYNE_PREFETCH_CACHE_ENABLED": "0",
         "MNEMOSYNE_PREFETCH_OPEN_LOOPS": "1",
+        "MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS": "30",
     }
 
 
@@ -825,6 +840,157 @@ def test_split_task_progress_body_parsing():
     assert provider_mod._open_loop_due({"due_date": "2027-01-15"}) == "2027-01-15"
     assert provider_mod._open_loop_due({"due": "tomorrow"}) == ""
     assert provider_mod._open_loop_due({}) == ""
+
+
+def test_open_loops_stale_undated_loops_expire(tmp_path):
+    beam = RecallBeam(rows=[])
+    instance = _loops_provider(
+        beam,
+        [
+            _loop_row("stale-task", "Stale work", {"status": "open"}, created_at=_days_ago(31)),
+            _loop_row("active-task", "Active work", {"status": "open"}, created_at=_days_ago(10)),
+            _loop_row(
+                "boundary-task", "Boundary work", {"status": "open"}, created_at=_days_ago(30)
+            ),
+        ],
+    )
+    with patch.dict(os.environ, _no_cache_env()):
+        rendered = instance.prefetch("hi", session_id="session-a")
+    assert "stale-task" not in rendered
+    assert "active-task" in rendered
+    assert "boundary-task" in rendered, "the 30-day boundary is still active"
+
+    instance = _loops_provider(
+        beam, [_loop_row("only-stale", "Old work", {"status": "open"}, created_at=_days_ago(45))]
+    )
+    with patch.dict(os.environ, _no_cache_env()):
+        assert instance.prefetch("hi", session_id="session-a") == ""
+    beam.conn.close()
+
+
+def test_open_loops_dated_loops_survive_age_and_invalid_due_does_not(tmp_path):
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    beam = RecallBeam(rows=[])
+    instance = _loops_provider(
+        beam,
+        [
+            _loop_row(
+                "overdue-task",
+                "Overdue",
+                {"status": "open", "due": "2000-01-01"},
+                created_at=_days_ago(90),
+            ),
+            _loop_row(
+                "today-task", "Today", {"status": "open", "due": today}, created_at=_days_ago(90)
+            ),
+            _loop_row(
+                "future-task",
+                "Future",
+                {"status": "open", "due": "2999-12-31"},
+                created_at=_days_ago(90),
+            ),
+            _loop_row(
+                "invalid-due-task",
+                "Invalid",
+                {"status": "open", "due": "2026-99-99"},
+                created_at=_days_ago(90),
+            ),
+            _loop_row(
+                "word-due-task",
+                "Word",
+                {"status": "open", "due": "tomorrow"},
+                created_at=_days_ago(90),
+            ),
+        ],
+    )
+    with patch.dict(os.environ, _no_cache_env()):
+        rendered = instance.prefetch("hi", session_id="session-a")
+    assert "overdue-task" in rendered
+    assert "today-task" in rendered
+    assert "future-task" in rendered
+    assert "invalid-due-task" not in rendered
+    assert "word-due-task" not in rendered
+    beam.conn.close()
+
+
+def test_open_loop_updated_date_precedence_fallback_and_fail_safe():
+    fn = provider_mod._open_loop_updated_date
+    assert fn({"updated_at": "2026-05-01T10:00:00Z"}, {"last_updated": "2026-04-01"}) == date(
+        2026, 5, 1
+    )
+    # Authoritative store valid_from beats agent-supplied metadata last_updated.
+    assert fn({"valid_from": "2026-03-01"}, {"last_updated": "2026-04-01"}) == date(2026, 3, 1)
+    assert fn({"created_at": "2026-02-01"}, {"last_updated": "2026-04-01"}) == date(2026, 4, 1)
+    assert fn({"valid_from": "2026-03-01", "created_at": "2026-02-01"}, {}) == date(2026, 3, 1)
+    assert fn({"created_at": "2026-02-01 08:30:00"}, {}) == date(2026, 2, 1)
+    assert fn({"created_at": "2026-02-01T23:30:00-05:00"}, {}) == date(2026, 2, 2)
+    assert fn({"created_at": datetime(2026, 2, 1, 23, tzinfo=UTC)}, {}) == date(2026, 2, 1)
+    # Malformed or extreme out-of-range fields fall through safely instead of raising.
+    assert fn({"updated_at": "not-a-date", "created_at": "2026-02-01"}, {}) == date(2026, 2, 1)
+    assert fn({"updated_at": "   ", "created_at": "2026-02-01"}, {}) == date(2026, 2, 1)
+    assert fn({"created_at": "9999-12-31T23:59:59-14:00"}, {}) is None
+    assert fn({"created_at": "0001-01-01T00:00:00+14:00"}, {}) is None
+    assert fn({}, {}) is None
+
+
+def test_open_loops_kept_when_no_timestamp_exists(tmp_path):
+    row = _loop_row("undated-row", "No timestamp", {"status": "open"})
+    row.pop("created_at")
+    beam = RecallBeam(rows=[])
+    instance = _loops_provider(beam, [row])
+    with patch.dict(os.environ, _no_cache_env()):
+        assert "undated-row" in instance.prefetch("hi", session_id="session-a")
+    beam.conn.close()
+
+
+def test_open_loops_max_age_days_configuration(monkeypatch):
+    fn = provider_mod._prefetch_open_loops_max_age_days
+    monkeypatch.delenv("MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS", raising=False)
+    assert fn() == 30
+    for disabled in ("0", "off", "false", "disabled", "OFF", "No", "none"):
+        monkeypatch.setenv("MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS", disabled)
+        assert fn() == 0
+    monkeypatch.setenv("MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS", "7")
+    assert fn() == 7
+    monkeypatch.setenv("MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS", "-5")
+    assert fn() == 0
+    monkeypatch.setenv("MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS", "garbage")
+    assert fn() == 30
+
+
+def test_open_loops_custom_window_and_disable(tmp_path):
+    beam = RecallBeam(rows=[])
+    instance = _loops_provider(
+        beam, [_loop_row("ten-day-task", "Ten days", {"status": "open"}, created_at=_days_ago(10))]
+    )
+    with patch.dict(
+        os.environ, {**_no_cache_env(), "MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS": "7"}
+    ):
+        assert "ten-day-task" not in instance.prefetch("hi", session_id="session-a")
+    with patch.dict(
+        os.environ, {**_no_cache_env(), "MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS": "0"}
+    ):
+        assert "ten-day-task" in instance.prefetch("hi", session_id="session-a")
+    beam.conn.close()
+
+
+def test_prefetch_cache_key_observes_open_loops_max_age():
+    beam = RecallBeam(rows=[_row()])
+    instance = _provider(beam)
+    profile = provider_mod._resolve_profile("general")
+    try:
+        keys = []
+        for value in (None, "7", "0"):
+            env = {} if value is None else {"MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS": value}
+            with patch.dict(os.environ, env, clear=False):
+                if value is None:
+                    os.environ.pop("MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS", None)
+                keys.append(instance._prefetch_cache_key("query", "session-a", profile))
+        assert len(set(keys)) == len(keys), (
+            "each staleness window must produce a distinct cache key"
+        )
+    finally:
+        beam.conn.close()
 
 
 def test_open_loops_store_failure_is_silent(tmp_path):

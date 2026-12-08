@@ -821,3 +821,14 @@ doctor hash audit is unavailable. Regression coverage is in
 | Behaviour | The block is skipped unless `mnemosyne_task_progress` is exposed by the active configuration (`memory.mnemosyne.tools`, including `["*"]`). The store is still read the same way; only the injection is gated. No new tool, knob or store: an operator who wants open loops opts into the tool they need to close them. |
 | Verification | `tests/test_provider_prefetch.py::test_open_loops_not_injected_when_no_tool_can_close_them` asserts no block without the tool and the block with it; the existing open-loop tests now expose the tool. `python tests/test_vendored_provider.py` gates the snapshot hash. |
 | Upstream | Not sent. |
+
+### P69 — stale open loops expire from prefetch after a configurable window
+
+| | |
+| --- | --- |
+| File | `hermes_memory_provider/__init__.py` (`_prefetch_open_loops_max_age_days`, `_parse_open_loop_timestamp`, `_open_loop_updated_date`, `_open_loop_due`, `_prefetch_open_loops`, `_prefetch_cache_key`) |
+| Date | 2026-12-08 |
+| Reason | P63/P68 keep injecting an open loop until the agent closes it, but an undated loop nobody ever closes is indistinguishable from active work forever. After a month the block is mostly noise, and a loop with a malformed due date (`2026-99-99`) was treated as dated and so bypassed any age reasoning. |
+| Behaviour | An open loop without a due date is skipped once its last known timestamp (`updated_at`, then `valid_from`, then metadata `last_updated`, then `created_at`; converted to UTC when tz-aware) is older than `MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS` (default 30). `0`, `off`, `false`, `no`, `none` or `disabled` turns the filter off; a negative value clamps to 0; an invalid value warns and falls back to 30. Any loop with a valid due date is kept regardless of age (overdue, due today or future), and a loop with no parsable timestamp is kept fail-safe. `_open_loop_due` now requires a real calendar date. No cleanup, deletion or store mutation: the row stays, only its injection stops. The new knob is part of the prefetch cache key. |
+| Verification | `tests/test_provider_prefetch.py` covers stale vs active vs exact-boundary loops, all-stale returning `""`, dated loops surviving the window, invalid due dates not exempting a stale loop, timestamp precedence and fallback, the missing-timestamp fail-safe, the window values, and cache-key invalidation. `python tests/test_vendored_provider.py` gates the snapshot hash. |
+| Upstream | Not sent. |

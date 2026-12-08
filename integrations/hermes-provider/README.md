@@ -55,9 +55,17 @@ short task id, the current state, and metadata with `status`, `next_step` and
 a `due` date when known) and close it with status `done` or `clear`. Slots
 with a closed status are never injected; a slot with no status reads as open.
 The loop needs the tool exposed (`memory.mnemosyne.tools: ["*"]` or an
-explicit list including `mnemosyne_task_progress`) to be recorded or closed;
-the injection itself runs on prefetch regardless of tool exposure. See
-[P63](PATCHES.md).
+explicit list including `mnemosyne_task_progress`) to be recorded or closed,
+and the block is injected only when it is exposed. See [P63](PATCHES.md) and
+[P68](PATCHES.md).
+
+An undated loop untouched for more than
+`MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS` (default 30) days is skipped from
+injection. A loop with a valid due date stays regardless of age, and a loop
+with no parsable timestamp is kept. `0`, `off`, `false`, `no`, `none` or
+`disabled` turns the filter off; a negative value clamps to 0; an invalid value
+warns and uses 30. The filter only stops injection: it never deletes or changes
+a loop. See [P69](PATCHES.md).
 
 ## Install
 
