@@ -17,9 +17,9 @@
   },
   "files": {
     "hermes_memory_provider/__init__.py": {
-      "sha256": "x938HWH4nx5gPY5DyvHXOkLyLK3O4vaZXjabJhYZDew",
-      "bytes": 321439,
-      "lines": 6744
+      "sha256": "zuUAssVyZYUWKBBj-JNQzsN7-fu0bEPjBHdTbdT_Sk8",
+      "bytes": 321511,
+      "lines": 6745
     },
     "hermes_memory_provider/audit.py": {
       "sha256": "D9GLkqzg6Nd--AdouH1YIe731WhXpFwvgZEKgGRcAdg",

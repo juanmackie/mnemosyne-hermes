@@ -731,6 +731,7 @@ def _no_cache_env():
     return {
         "MNEMOSYNE_PREFETCH_CACHE_ENABLED": "0",
         "MNEMOSYNE_PREFETCH_OPEN_LOOPS": "1",
+        "MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS": "30",
     }
 
 
@@ -917,14 +918,18 @@ def test_open_loop_updated_date_precedence_fallback_and_fail_safe():
     assert fn({"updated_at": "2026-05-01T10:00:00Z"}, {"last_updated": "2026-04-01"}) == date(
         2026, 5, 1
     )
-    assert fn({"valid_from": "2026-03-01"}, {"last_updated": "2026-04-01"}) == date(2026, 4, 1)
+    # Authoritative store valid_from beats agent-supplied metadata last_updated.
+    assert fn({"valid_from": "2026-03-01"}, {"last_updated": "2026-04-01"}) == date(2026, 3, 1)
+    assert fn({"created_at": "2026-02-01"}, {"last_updated": "2026-04-01"}) == date(2026, 4, 1)
     assert fn({"valid_from": "2026-03-01", "created_at": "2026-02-01"}, {}) == date(2026, 3, 1)
     assert fn({"created_at": "2026-02-01 08:30:00"}, {}) == date(2026, 2, 1)
-    assert fn({"created_at": "2026-02-01T08:30:00+05:00"}, {}) == date(2026, 2, 1)
+    assert fn({"created_at": "2026-02-01T23:30:00-05:00"}, {}) == date(2026, 2, 2)
     assert fn({"created_at": datetime(2026, 2, 1, 23, tzinfo=UTC)}, {}) == date(2026, 2, 1)
-    # Malformed earlier fields fall through to the next candidate.
+    # Malformed or extreme out-of-range fields fall through safely instead of raising.
     assert fn({"updated_at": "not-a-date", "created_at": "2026-02-01"}, {}) == date(2026, 2, 1)
     assert fn({"updated_at": "   ", "created_at": "2026-02-01"}, {}) == date(2026, 2, 1)
+    assert fn({"created_at": "9999-12-31T23:59:59-14:00"}, {}) is None
+    assert fn({"created_at": "0001-01-01T00:00:00+14:00"}, {}) is None
     assert fn({}, {}) is None
 
 

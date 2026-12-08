@@ -699,39 +699,40 @@ def _prefetch_open_loops_max_age_days() -> int:
 
 
 def _parse_open_loop_timestamp(value: Any) -> Optional[date]:
-    """UTC date of an ISO date/datetime value, or None when it does not parse."""
-    if isinstance(value, datetime):
-        moment = value
-    elif isinstance(value, date):
-        return value
-    else:
-        raw = str(value or "").strip()
-        if not raw:
-            return None
-        if raw[-1] in {"Z", "z"}:
-            raw = raw[:-1] + "+00:00"
-        try:
+    """Calendar date (UTC when tz-aware) of an ISO value, or None if invalid."""
+    try:
+        if isinstance(value, datetime):
+            moment = value
+        elif isinstance(value, date):
+            return value
+        else:
+            raw = str(value or "").strip()
+            if not raw:
+                return None
+            if raw[-1] in {"Z", "z"}:
+                raw = raw[:-1] + "+00:00"
             moment = datetime.fromisoformat(raw)
-        except ValueError:
-            return None
-    if moment.tzinfo is not None:
-        moment = moment.astimezone(timezone.utc)
-    return moment.date()
+        if moment.tzinfo is not None:
+            moment = moment.astimezone(timezone.utc)
+        return moment.date()
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 def _open_loop_updated_date(
     row: Dict[str, Any], meta: Dict[str, Any]
 ) -> Optional[date]:
-    """Best known UTC date the loop changed, or None when no field parses.
+    """Best known date the loop changed, or None when no field parses.
 
-    The engine stamps ``valid_from``/``created_at`` on canonical rows, so a
-    loop written by an older provider still ages out; ``updated_at`` and the
-    metadata ``last_updated`` are preferred when present.
+    Prefers authoritative store timestamps (``updated_at``, then
+    ``valid_from``, which ``CanonicalStore`` stamps on every create and
+    update) before falling back to metadata ``last_updated`` and
+    ``created_at``.
     """
     for candidate in (
         row.get("updated_at"),
-        meta.get("last_updated"),
         row.get("valid_from"),
+        meta.get("last_updated"),
         row.get("created_at"),
     ):
         parsed = _parse_open_loop_timestamp(candidate)
