@@ -68,6 +68,24 @@ def test_directory_plugin_requirements_are_audited():
     assert set(requirements["project"]["dependencies"]) == expected
 
 
+def test_local_additions_are_manifested():
+    # These files never existed upstream, so the sync report must not call them
+    # removals. The list is the sync script's only source for that distinction,
+    # so a stale entry is caught here instead of in a triage decision.
+    additions = MANIFEST.get("local_additions")
+    assert isinstance(additions, list), (
+        "VENDORED_FROM.json must define local_additions as a list (use [] if none)"
+    )
+    # The sync script greps this list by file name, so a repeated entry passes
+    # silently; one path listed twice is a typo, not two files.
+    assert len(set(additions)) == len(additions), (
+        f"VENDORED_FROM.json repeats a local addition: {additions}"
+    )
+    for rel in additions:
+        assert rel in MANIFEST["files"], f"local addition {rel} is not in VENDORED_FROM.json files"
+        assert (VENDOR / rel).is_file(), f"local addition {rel} is missing from the snapshot"
+
+
 def test_local_patches_are_declared():
     patched = {
         rel
@@ -92,6 +110,7 @@ if __name__ == "__main__":
         test_vendored_files_match_manifest_hashes,
         test_directory_plugin_requirements_are_audited,
         test_local_patches_are_declared,
+        test_local_additions_are_manifested,
     ]
     for fn in tests:
         fn()

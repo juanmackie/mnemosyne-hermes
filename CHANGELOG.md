@@ -58,6 +58,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mnemosyne_sync_turn` skips now name the rule that fired in `reason`
   (`execution_context`, `speaker`, `policy_owner`, `blank_text`); `status`,
   `synced` and the captured/duplicate payloads are unchanged.
+- `scripts/vendor-provider-sync.sh` reports the four provider files that never
+  existed upstream (`configuration.py`, `evidence.py`, `review_ledger.py`,
+  `source_check.py`) as `LOCAL ADDITION` instead of `REMOVED UPSTREAM`, and
+  records no drift for them. `VENDORED_FROM.json` declares them in a new
+  `local_additions` list, a snapshot gate keeps that list in step with `files`
+  and the vendored tree, and an unreadable or `local_additions`-less manifest
+  now exits 2. The weekly drift issue no longer shows a healthy snapshot as
+  drifted.
+- The weekly `upstream-drift.yml` issue step now builds `issue-body.md` with a
+  bounded builder. It removes the repeated `[scorecard]` progress lines and
+  holds the body at or below 60,000 characters; GitHub rejects a comment body
+  above 65,536 characters, which is how run `45225090027` failed. When the body
+  is still too long, it keeps short sections intact, splits the remaining budget
+  across oversized sections, preserves the verdict lines (`Exit status:` and
+  `A/A non-zero differences:`) and triage instructions, and names the workflow
+  run that holds the full report.
 - `MNEMOSYNE_SLEEP_VERIFY` now allows genuine paraphrased LLM consolidation
   summaries while preserving every source's key tokens (entities, numbers,
   versions, identifiers), lowercase content substance, structured labels,
