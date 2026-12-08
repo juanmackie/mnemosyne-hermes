@@ -60,6 +60,14 @@ if [[ "$cmd" == "cron" && "$sub" == "run" ]]; then
   printf 'queued %s\\n' "$3"
   exit 0
 fi
+if [[ "$cmd" == "mnemosyne" && "$sub" == "doctor" ]]; then
+  if [[ "${FAKE_DOCTOR_FAIL:-0}" == "1" ]]; then
+    printf '[FAIL] engine patches applied\\n' >&2
+    exit 1
+  fi
+  printf 'doctor: all checks passed\\n'
+  exit 0
+fi
 exit 0
 """
 
@@ -116,16 +124,17 @@ def test_dry_run_creates_nothing(crons):
     result = _run(repo, env, "--dry-run")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "mnemosyne-update-check" in result.stdout
+    assert "mnemosyne-doctor-check" in result.stdout
     assert not state.exists()
     assert not list((home / "scripts").glob("*")) if (home / "scripts").exists() else True
     assert "cron create" not in log.read_text() if log.exists() else True
 
 
-def test_install_registers_six_jobs_including_update_check(crons):
+def test_install_registers_seven_jobs_including_update_and_doctor_checks(crons):
     repo, home, state, log, env = crons
     result = _run(repo, env)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "6 job(s) created; all 6 present" in result.stdout
+    assert "7 job(s) created; all 7 present" in result.stdout
     jobs = [line.split("|")[1] for line in state.read_text().splitlines()]
     assert jobs == [
         "mnemosyne-backup",
@@ -134,11 +143,13 @@ def test_install_registers_six_jobs_including_update_check(crons):
         "mnemosyne-hygiene",
         "mnemosyne-compact",
         "mnemosyne-update-check",
+        "mnemosyne-doctor-check",
     ]
     schedules = {
         line.split("|")[1]: line.split("|")[2] for line in state.read_text().splitlines()
     }
     assert schedules["mnemosyne-update-check"] == "0 9 * * *"
+    assert schedules["mnemosyne-doctor-check"] == "0 3 * * *"
 
     wrapper = home / "scripts/mnemosyne-update-check.sh"
     assert wrapper.is_file()
@@ -147,28 +158,36 @@ def test_install_registers_six_jobs_including_update_check(crons):
     assert '|| [ "$?" -eq 10 ]' in body
     assert wrapper.stat().st_mode & 0o111, "wrapper must be executable"
 
+    doctor_wrapper = home / "scripts/mnemosyne-doctor-check.sh"
+    assert doctor_wrapper.is_file()
+    doctor_body = doctor_wrapper.read_text()
+    assert "mnemosyne doctor --no-fix" in doctor_body
+    assert env["HERMES_BIN"] in doctor_body, "doctor wrapper must bake the Hermes binary"
+    assert '|| [ "$?"' not in doctor_body, "doctor wrapper must not swallow any exit code"
+    assert doctor_wrapper.stat().st_mode & 0o111, "wrapper must be executable"
+
 
 def test_list_and_rerun_are_idempotent(crons):
     repo, home, state, log, env = crons
     assert _run(repo, env).returncode == 0
     listed = _run(repo, env, "--list")
     assert listed.returncode == 0
-    assert listed.stdout.count("present") == 6
+    assert listed.stdout.count("present") == 7
     assert "MISSING" not in listed.stdout
 
     again = _run(repo, env)
     assert again.returncode == 0, again.stdout + again.stderr
-    assert "0 job(s) created; all 6 present" in again.stdout
-    assert len(state.read_text().splitlines()) == 6, "re-running must not duplicate jobs"
+    assert "0 job(s) created; all 7 present" in again.stdout
+    assert len(state.read_text().splitlines()) == 7, "re-running must not duplicate jobs"
 
 
 def test_uninstall_removes_all_jobs_and_wrappers(crons):
     repo, home, state, log, env = crons
     assert _run(repo, env).returncode == 0
-    assert len(list((home / "scripts").glob("mnemosyne-*.sh"))) == 6
+    assert len(list((home / "scripts").glob("mnemosyne-*.sh"))) == 7
     result = _run(repo, env, "--uninstall")
     assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.count("removed") == 6
+    assert result.stdout.count("removed") == 7
     assert not state.read_text().strip()
     assert list((home / "scripts").glob("mnemosyne-*.sh")) == []
 
@@ -199,3 +218,29 @@ def test_update_check_wrapper_normalizes_exit_10(crons, tmp_path):
     )
     assert failed.returncode != 0
     assert "boom" in failed.stderr
+
+
+def test_doctor_check_wrapper_fails_loudly_on_doctor_failure(crons):
+    """Unlike the update check (which normalises exit 10), the doctor
+    wrapper must pass doctor's exit code straight through: a failing
+    doctor fails the job loudly so drift is reported within a day."""
+    repo, home, state, log, env = crons
+    assert _run(repo, env).returncode == 0
+    wrapper = home / "scripts/mnemosyne-doctor-check.sh"
+
+    passing = subprocess.run(
+        ["bash", str(wrapper)], capture_output=True, text=True, timeout=30, env=env
+    )
+    assert passing.returncode == 0, passing.stdout + passing.stderr
+    assert "all checks passed" in passing.stdout
+
+    failing_env = {**env, "FAKE_DOCTOR_FAIL": "1"}
+    failed = subprocess.run(
+        ["bash", str(wrapper)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=failing_env,
+    )
+    assert failed.returncode != 0
+    assert "engine patches applied" in failed.stderr

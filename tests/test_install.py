@@ -661,7 +661,7 @@ def test_install_no_crons_skips_scheduled_jobs(installer):
     called = run()
     assert called.returncode == 0, called.stdout + called.stderr
     assert crons_log.exists(), "the default install must invoke install-crons.sh"
-    assert "jobs     : 6 jobs registered" in called.stdout
+    assert "jobs     : 7 jobs registered" in called.stdout
 
 
 def test_install_skips_wrapper_and_crons_when_shipped_files_absent(installer):
@@ -718,6 +718,6 @@ def test_dry_run_lists_wrapper_jobs_and_doctor(installer):
     assert result.returncode == 0, result.stdout + result.stderr
     assert "MCP wrapper" in result.stdout
     assert "scheduled jobs" in result.stdout
-    assert "6 jobs" in result.stdout
+    assert "7 jobs" in result.stdout
     assert "doctor" in result.stdout
     assert not (venv / "bin/mnemosyne-mcp-wrapper").exists()

@@ -302,7 +302,7 @@ install_scheduled_jobs() {
     export HERMES_BIN
   fi
   if HERMES_HOME="$HERMES_HOME" bash "$ROOT/scripts/maintenance/install-crons.sh"; then
-    CRONS_STATUS="6 jobs registered (backup, consolidate, verify, hygiene, compact, update-check)"
+    CRONS_STATUS="7 jobs registered (backup, consolidate, verify, hygiene, compact, update-check, doctor-check)"
   else
     note "WARNING: scheduled jobs could not be installed (see above)."
     note "      Run it yourself: bash $ROOT/scripts/maintenance/install-crons.sh"
@@ -726,7 +726,7 @@ fi
 if [[ "$NO_CRONS" == true ]]; then
   JOBS_PLAN="skipped (--no-crons)"
 else
-  JOBS_PLAN="6 jobs (backup, consolidate, verify, hygiene, compact, update-check)"
+  JOBS_PLAN="7 jobs (backup, consolidate, verify, hygiene, compact, update-check, doctor-check)"
 fi
 
 cat <<EOF

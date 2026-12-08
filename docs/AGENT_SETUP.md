@@ -29,7 +29,8 @@ cd mnemosyne-hermes
 One command installs the whole system: the provider, the MCP wrapper
 (`scripts/mcp-wrapper/mnemosyne-mcp-wrapper`, next to the `mnemosyne`
 console script), a `doctor` run before the install is committed, and the
-six scheduled jobs (maintenance + daily update check). Pass `--no-crons`
+seven scheduled jobs (maintenance + daily update check + daily doctor
+check). Pass `--no-crons`
 to skip the jobs; set `MNEMOSYNE_MCP_WRAPPER_DIR` when the MCP server
 runs from a separate venv than the Hermes one (for example TrueNAS,
 where the MCP venv is `/opt/data/mnemosyne-venv`).
@@ -201,7 +202,8 @@ daily. Anything that reads Atom feeds can follow
 
 Install the maintenance jobs. They are separate from updates: updates change the
 code, these keep the database itself sound. `./install.sh` registers them by
-default (six jobs, including the daily update check); this step is the
+default (seven jobs, including the daily update check and the daily doctor
+check); this step is the
 standalone installer and repair tool.
 
 ```bash
@@ -211,7 +213,7 @@ scripts/maintenance/install-crons.sh             # create what is missing
 scripts/maintenance/install-crons.sh --list      # confirm: present / MISSING
 ```
 
-Six jobs are registered, all `--no-agent` and silent unless something needs a
+Seven jobs are registered, all `--no-agent` and silent unless something needs a
 human:
 
 | Job | Schedule | Effect |
@@ -222,6 +224,7 @@ human:
 | `mnemosyne-hygiene` | Sunday 03:40 | Noise audit, deletes nothing |
 | `mnemosyne-compact` | 1st 03:30 | `VACUUM` above 20% freelist, after a checkpoint |
 | `mnemosyne-update-check` | daily 09:00 | `update.sh --check`, notify only — new commits printed when an update exists, nothing when current |
+| `mnemosyne-doctor-check` | daily 03:00 | `hermes mnemosyne doctor --no-fix` — fails loudly on any drift; repair by hand, never auto-repaired |
 
 **Verify:** run one of them by hand and check the path, not just the exit code:
 

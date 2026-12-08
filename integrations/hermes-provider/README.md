@@ -347,6 +347,16 @@ re-running the contract audit. A re-vendor or pin change must pass
 `./test-all.sh --require-engine` (the engine-backed contract lane:
 every tool against the real engine, never skips when strict).
 
+### Upstream policy: `mnemosyne-memory` 4.0.0 deferred
+
+The engine is pinned to `mnemosyne-memory` 3.15.1 deliberately.
+Upstream 4.0.0 is a major rewrite (see issue #58: 4,846 lines differ in
+`__init__.py` alone, four files removed upstream), so the port is
+deferred, not skipped. Re-triage when a 4.x feature is needed or 3.15.1
+becomes unavailable or end-of-life. Closing #58 does not silence the
+signal: the weekly upstream-drift workflow opens a new issue whenever
+drift is found and no open drift issue exists.
+
 ## Manual evidence review
 
 `hermes mnemosyne review --session-id YOUR_SESSION --limit 20` reports bounded

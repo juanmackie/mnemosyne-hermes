@@ -39,7 +39,8 @@ Set up the Mnemosyne memory system on this Hermes agent, then keep it updated.
    `hermes memory status` must show mnemosyne active. Never delete or
    re-initialize an existing memory database.
 4. Confirm the scheduled jobs: `scripts/maintenance/install-crons.sh --list`
-   must show six jobs present, including `mnemosyne-update-check`. If any is
+   must show seven jobs present, including `mnemosyne-update-check` and
+   `mnemosyne-doctor-check`. If any is
    MISSING, run `scripts/maintenance/install-crons.sh` to repair it.
 5. Do NOT auto-apply updates unless I tell you to. The daily update check
    notifies; applying is a separate, explicit step.
@@ -76,8 +77,8 @@ symlinks are unavailable), sets
 `memory.provider: mnemosyne` via `hermes config set`, and verifies that exactly
 one provider registers. It then runs `hermes mnemosyne doctor --no-fix` before
 the install is committed (a doctor failure rolls back), installs the MCP
-wrapper next to the `mnemosyne` console script, and registers the six
-scheduled jobs (maintenance + daily update check) — pass `--no-crons` to skip
+wrapper next to the `mnemosyne` console script, and registers the seven
+scheduled jobs (maintenance + daily update check + daily doctor check) — pass `--no-crons` to skip
 the jobs, and set `MNEMOSYNE_MCP_WRAPPER_DIR` when the MCP server runs from a
 separate venv than the Hermes one. Use `./install.sh --copy` to force copy mode; its
 format-v1 `PROVENANCE.json` hashes the complete package inventory (excluding
@@ -167,13 +168,13 @@ and complete tool names are maintained in the
 ### Maintenance
 
 An install left alone still needs work: snapshots, tier consolidation, integrity
-checks, noise audits, and occasional compaction. Six jobs cover it, all
+checks, noise audits, and occasional compaction. Seven jobs cover it, all
 `--no-agent` (no model tokens), all silent unless something needs you.
 `./install.sh` registers them by default; `scripts/maintenance/install-crons.sh`
 is the standalone installer and repair tool:
 
 ```bash
-scripts/maintenance/install-crons.sh --dry-run   # show the six jobs
+scripts/maintenance/install-crons.sh --dry-run   # show the seven jobs
 scripts/maintenance/install-crons.sh             # register what is missing
 scripts/maintenance/install-crons.sh --list      # present / MISSING
 ```
@@ -186,6 +187,7 @@ scripts/maintenance/install-crons.sh --list      # present / MISSING
 | `mnemosyne-hygiene` | Sunday 03:40 | noise audit, report only |
 | `mnemosyne-compact` | 1st 03:30 | `VACUUM` above 20% freelist, after a verified checkpoint |
 | `mnemosyne-update-check` | daily 09:00 | `update.sh --check`, notify only — prints the new commits when an update exists, nothing when current |
+| `mnemosyne-doctor-check` | daily 03:00 | `hermes mnemosyne doctor --no-fix` — fails the job loudly on any drift; repair by hand, never auto-repaired |
 
 The installer is idempotent and repairs stale wrappers; `--uninstall` removes the
 jobs and nothing else. Every command is also runnable by hand —
