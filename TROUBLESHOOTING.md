@@ -157,6 +157,23 @@ report a successful install when the resolved engine rejects `seed_config`.
 
 ## Lite surface
 
+### Which state is the store in?
+
+`mnemosyne-lite doctor` answers without opening the store for use, so it works
+exactly when every other command fails:
+
+```bash
+mnemosyne-lite doctor                 # state, schema, next command; exit 0 ok, 1 attention, 2 blocked
+mnemosyne-lite doctor --format json   # same report, stable keys, for a script or agent
+```
+
+The state names are the contract: `missing`, `empty`, `legacy`, `current`,
+`newer`, `unrecognised`, `foreign`, `not-sqlite`, `locked`. `attention` means
+`init` (create or upgrade); `blocked` means this release will not open the file
+and the report's `detail` says what was and was not modified. `diagnostics` adds
+live counts and PRAGMAs to the same report; it never creates a store and never
+upgrades one. See [docs/STATE_MACHINES.md](docs/STATE_MACHINES.md).
+
 ### `no Mnemosyne database at <path> (nothing was created)`
 
 Read and maintenance commands refuse to invent a store, so a mistyped path
@@ -168,8 +185,8 @@ mnemosyne-lite init
 mnemosyne-lite --db-path /path/to/mnemosyne.db list
 ```
 
-`mnemosyne-lite diagnostics` prints the resolved path even when the file is
-missing — it is the command to run when the store is suspect.
+`mnemosyne-lite doctor` reports `missing` at the resolved path; `diagnostics`
+prints that path plus live internals when the store is usable.
 
 ### `Unsupported DATABASE_URL scheme 'postgres'`
 
@@ -183,6 +200,8 @@ the URL.
 The path holds a database this project did not write — for example the provider's
 engine store, which has a different schema. Use a path you created with
 `mnemosyne-lite init`, or a backup made by `mnemosyne-lite backup`.
+`mnemosyne-lite doctor` reports `foreign`, `not-sqlite` or `locked`, which are
+different problems with different fixes.
 
 ### The MCP server exits immediately
 

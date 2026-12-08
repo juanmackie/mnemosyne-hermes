@@ -27,7 +27,7 @@ history keep it; do not restore it.
 | --- | --- |
 | `install.sh` | Provider install, `--copy`, `--uninstall`, `--purge`, `--dry-run` |
 | `integrations/hermes-provider/` | The vendored snapshot and every gate around it: `VENDORED_FROM.json` (hashes), `PATCHES.md`, `CONTRACT_AUDIT.md`, `LIVE_VERIFICATION.md`, `README.md`, `pyproject.toml` (engine pin) |
-| `src/mnemosyne_lite/` | `cli.py`, `mcp.py`, `tools.py`, `storage.py`, `db_path.py`, `cards.py` |
+| `src/mnemosyne_lite/` | `cli.py`, `mcp.py`, `tools.py`, `storage.py`, `state.py`, `schema.py`, `plan.py`, `records.py`, `redact.py`, `tooltable.py`, `cards.py`, `db_path.py` |
 | `skills/mnemosyne-lite/` | Agent runbook (`SKILL.md`): describe-first search, card reading, no-store fabrication |
 | `tests/` | Contract and regression suites (see Verification) |
 | `scripts/` | Repo gates and helpers: `checks.sh` (registry), `check_version_drift.sh`, `smoke-hermes-onboarding.sh`, `engine-parity-check.sh`, `vendor-provider-sync.sh`, `upstream-drift-check.py`, `update.sh` / `update.ps1` (check/apply updates) |
@@ -82,6 +82,16 @@ history keep it; do not restore it.
   characters, unknown `sort_by` values, and `:memory:` paths.
 - **Lite CLI text output** for `recall` and `list` is an aligned table; JSON
   output remains the machine-readable format.
+- **Lite store states are declared, not inferred.** `src/mnemosyne_lite/state.py`
+  is the only classifier: `missing`, `empty`, `legacy`, `current`, `newer`,
+  `unrecognised`, `foreign`, `not-sqlite`, `locked`, each with a severity, an
+  exit code (`0` ok, `1` attention, `2` blocked) and a next action.
+  `storage._classify_schema`, `mnemosyne-lite doctor` and `diagnostics` must read
+  that one policy; a new refusal without a declared state is a contract break.
+  `tests/test_lite_state.py` holds the agreement and the no-write guarantee.
+- **`sync_turn` skips keep `status: "skipped"`** and carry a stable `reason`
+  (`execution_context`, `speaker`, `policy_owner`, `blank_text`). Agents branch on
+  the reason to tell a policy skip (never retry) from a transient failure.
 - **Storage safety.** Classification runs before any DDL/DML/persistent pragma,
   and a refusal leaves the file byte-identical. Do not move a write ahead of the
   classification. WAL stays bounded. One connection per thread, and the recall
@@ -157,6 +167,8 @@ test there; `./test-all.sh` already runs it. Add new non-pytest gates to it.
 - `docs/AGENT_SETUP.md` — the step-by-step runbook an agent executes.
 - `integrations/hermes-provider/README.md` — the canonical provider document.
 - `docs/HERMES_INTEGRATION.md` — the longer Hermes integration guide.
+- `docs/STATE_MACHINES.md` — the inventory of state machines, and the declared
+  lite store states with their severities and exit codes.
 - `MCP_SERVER.md`, `docs/MCP_CLIENT_CONFIGS.md` — the lite MCP surface.
 - `TROUBLESHOOTING.md` — the failure modes and what they mean.
 - `CONTRIBUTING.md`, `CHANGELOG.md`, `docs/archive/RUST_ARCHIVE_REF.md`.

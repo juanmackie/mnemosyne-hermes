@@ -12,6 +12,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `mnemosyne-lite doctor` (alias `status`) reports the lite store's declared
+  lifecycle state — `missing`, `empty`, `legacy`, `current`, `newer`,
+  `unrecognised`, `foreign`, `not-sqlite`, `locked` — plus the command that moves
+  it forward, and exits `0`/`1`/`2` for ok/attention/blocked. It is read-only:
+  it never creates, migrates or rewrites a store, answers when the file cannot
+  be opened, and opens a cleanly checkpointed WAL store `immutable=1` so it
+  leaves no `-shm`/`-wal` sidecar and needs no write access to the directory. A
+  store with pending WAL frames is read through them; if that read is impossible
+  (a read-only directory), the report falls back to the last checkpoint and says
+  so instead of reporting the file as unreadable.
+
 ### Fixed
 
 - Calibrated sqlite-vec distance-to-cosine conversion across `int8`, `float32`,
@@ -36,6 +49,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `mnemosyne-lite diagnostics` now derives from the same declared state as
+  `doctor` and reports `state`, `state_severity`, `state_detail`, `schema_target`
+  and `next_actions`. It no longer crashes on a foreign, corrupt or locked store,
+  no longer initializes an empty file or migrates a legacy one as a side effect,
+  and returns the state's exit code (`1` missing or legacy, `2` blocked) instead
+  of `0` for a store it cannot report on as healthy.
+- `mnemosyne_sync_turn` skips now name the rule that fired in `reason`
+  (`execution_context`, `speaker`, `policy_owner`, `blank_text`); `status`,
+  `synced` and the captured/duplicate payloads are unchanged.
 - `MNEMOSYNE_SLEEP_VERIFY` now allows genuine paraphrased LLM consolidation
   summaries while preserving every source's key tokens (entities, numbers,
   versions, identifiers), lowercase content substance, structured labels,

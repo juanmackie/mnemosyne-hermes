@@ -121,11 +121,18 @@ Arguments: `user_text` (required), `assistant_text`, `namespace`, `session_id`,
 `execution_context`, `speaker`, `policy_owner`.
 
 Captures user-authored text from a completed turn. It returns
-`{"ok": true, "synced": false, "status": "skipped"}` instead of writing when
-`execution_context` is `cron`, `flush`, `subagent`, `background` or
-`skill_loop`, when `speaker` is not `user`, when `policy_owner` is neither `""`
-nor `mnemosyne`, or when `user_text` is blank. Otherwise it stores the text and
-returns `status: "captured"` with `source_memory_id`.
+`{"ok": true, "synced": false, "status": "skipped", "reason": ...}` instead of
+writing when `execution_context` is `cron`, `flush`, `subagent`, `background` or
+`skill_loop` (`reason: "execution_context"`), when `speaker` is not `user`
+(`reason: "speaker"`), when `policy_owner` is neither `""` nor `mnemosyne`
+(`reason: "policy_owner"`), or when `user_text` is blank
+(`reason: "blank_text"`). The rules are checked in that order, so a turn with
+two causes always reports the first. A skip is a policy decision: retrying it
+returns the same answer.
+
+Otherwise it stores the text and returns `status: "captured"` with
+`source_memory_id`. Repeating the same text in the same namespace returns
+`status: "duplicate"` with the original `source_memory_id` and writes nothing.
 
 Namespaces default to `default`. `agent:hermes` is accepted but is the Hermes
 provider's namespace, not this server's default.

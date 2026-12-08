@@ -44,17 +44,36 @@ def _remember(storage, args, namespace):
     return {"ok": True, "results": [result], "count": 1, "namespace": namespace}
 
 
+def _skip(reason, detail=None):
+    """A capture that policy declined, with the rule that declined it.
+
+    `status` stays "skipped" (the contract existing clients match on); `reason`
+    names which rule fired, so an agent can tell a deterministic policy skip
+    (never retry) from a transient failure (it would not see this shape).
+    """
+    payload = {"ok": True, "synced": False, "status": "skipped", "reason": reason}
+    if detail is not None:
+        payload["detail"] = detail
+    return payload
+
+
 def _sync_turn(storage, args, namespace):
     text = args["user_text"]
-    if (
-        args.get("execution_context") in SKIP_CONTEXTS
-        or args.get("speaker", "user") != "user"
-        # "mnemosyne-rust" was the retired Rust policy owner; accepting it
-        # would let a client that no longer exists capture turns here.
-        or args.get("policy_owner", "mnemosyne") not in ("", "mnemosyne")
-        or not text.strip()
-    ):
-        return {"ok": True, "synced": False, "status": "skipped"}
+    # Checked in this order and reported one at a time: a turn with two skip
+    # causes always reports the first, so the answer is stable across runs.
+    context = args.get("execution_context")
+    if context in SKIP_CONTEXTS:
+        return _skip("execution_context", context)
+    speaker = args.get("speaker", "user")
+    if speaker != "user":
+        return _skip("speaker", speaker)
+    # "mnemosyne-rust" was the retired Rust policy owner; accepting it would let
+    # a client that no longer exists capture turns here.
+    owner = args.get("policy_owner", "mnemosyne")
+    if owner not in ("", "mnemosyne"):
+        return _skip("policy_owner", owner)
+    if not text.strip():
+        return _skip("blank_text")
     # A retried turn must not become a second memory. The stored row holds the
     # redacted text, so the comparison runs in that form; the same turn written
     # to another namespace is a different row, as it was before.

@@ -55,7 +55,8 @@ After adding the server, verify the executable independently:
 
 ```bash
 mnemosyne-lite --version
-mnemosyne-lite diagnostics        # prints the resolved DB path
+mnemosyne-lite doctor             # state + resolved DB path; exit 0 ok, 1 attention, 2 blocked
+mnemosyne-lite diagnostics        # the same state plus live counts and PRAGMAs
 ```
 
 For the provider, the database path precedence and the setup runbook, see

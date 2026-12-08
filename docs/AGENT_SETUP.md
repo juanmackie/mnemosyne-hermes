@@ -108,8 +108,9 @@ MCP client configuration:
 {"mcpServers": {"mnemosyne-lite": {"command": "mnemosyne-lite", "args": ["mcp"]}}}
 ```
 
-**Verify:** `mnemosyne-lite diagnostics` prints the resolved DB path, then call
-`mnemosyne_memory_remember` and `mnemosyne_memory_search` through the client.
+**Verify:** `mnemosyne-lite doctor` reports `current` (exit 0) at the resolved
+path and `mnemosyne-lite diagnostics` prints that path plus live internals, then
+call `mnemosyne_memory_remember` and `mnemosyne_memory_search` through the client.
 (`mnemosyne-lite mcp` writes pure JSON-RPC to stdout; diagnostics go to stderr.)
 See `MCP_SERVER.md` and `docs/MCP_CLIENT_CONFIGS.md`.
 

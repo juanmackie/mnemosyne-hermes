@@ -56,6 +56,22 @@ a missing path instead of fabricating an empty database. A foreign file
 is refused byte-identically: a mistyped `--db-path` never becomes an
 empty store that reports "0 memories".
 
+## Which state is the store in?
+
+Before retrying or reporting a failure, ask the store:
+
+```bash
+mnemosyne-lite doctor --format json
+```
+
+`state` is one of `missing`, `empty`, `legacy`, `current`, `newer`,
+`unrecognised`, `foreign`, `not-sqlite`, `locked`; `exit_code` is `0` ok,
+`1` attention (run `init`), `2` blocked (this release will not open it,
+and the file was not modified). `next_actions` holds the command or
+instruction that moves it forward.
+`doctor` never writes, so it is safe on a store you do not own yet. Do not
+re-run `recall` to "check" a blocked store: the state will not change.
+
 ## Remembering
 
 Save information the user asks to remember or that is clearly useful in a
@@ -81,3 +97,9 @@ logs on stderr. Four tools: `mnemosyne_memory_search`,
 `prefetch` return ranked `results` plus card `text` with `shown` / `total`.
 A failed call returns `isError: true` rather than an empty result, so a
 client can tell "no match" from "store broken".
+
+`mnemosyne_sync_turn` answers with `status`: `captured` (one new memory),
+`duplicate` (same text and namespace already stored; `source_memory_id`
+points at it, nothing written), or `skipped` with `reason`
+(`execution_context`, `speaker`, `policy_owner`, `blank_text`). A skip is a
+policy decision, not an error: do not retry it.
