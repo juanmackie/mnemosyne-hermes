@@ -29,7 +29,8 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
-from datetime import datetime, timedelta
+# LOCAL PATCH: P69 stale open loops expire from prefetch.
+from datetime import date, datetime, timedelta, timezone
 
 
 # LOCAL PATCH: P22 registration/cleanup ownership spans provider instances.
@@ -674,6 +675,71 @@ def _prefetch_open_loops_limit() -> int:
         return 5
 
 
+# LOCAL PATCH: P69 an undated open loop older than this window stops being
+# injected; 0 disables the filter and keeps the pre-P69 behaviour.
+_OPEN_LOOP_DEFAULT_MAX_AGE_DAYS = 30
+
+
+def _prefetch_open_loops_max_age_days() -> int:
+    raw = os.environ.get(
+        "MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS",
+        str(_OPEN_LOOP_DEFAULT_MAX_AGE_DAYS),
+    ).strip()
+    if raw.lower() in {"0", "false", "off", "no", "none", "disabled"}:
+        return 0
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        logger.warning(
+            "Invalid MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS=%r; using default %d",
+            raw,
+            _OPEN_LOOP_DEFAULT_MAX_AGE_DAYS,
+        )
+        return _OPEN_LOOP_DEFAULT_MAX_AGE_DAYS
+
+
+def _parse_open_loop_timestamp(value: Any) -> Optional[date]:
+    """UTC date of an ISO date/datetime value, or None when it does not parse."""
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, date):
+        return value
+    else:
+        raw = str(value or "").strip()
+        if not raw:
+            return None
+        if raw[-1] in {"Z", "z"}:
+            raw = raw[:-1] + "+00:00"
+        try:
+            moment = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(timezone.utc)
+    return moment.date()
+
+
+def _open_loop_updated_date(
+    row: Dict[str, Any], meta: Dict[str, Any]
+) -> Optional[date]:
+    """Best known UTC date the loop changed, or None when no field parses.
+
+    The engine stamps ``valid_from``/``created_at`` on canonical rows, so a
+    loop written by an older provider still ages out; ``updated_at`` and the
+    metadata ``last_updated`` are preferred when present.
+    """
+    for candidate in (
+        row.get("updated_at"),
+        meta.get("last_updated"),
+        row.get("valid_from"),
+        row.get("created_at"),
+    ):
+        parsed = _parse_open_loop_timestamp(candidate)
+        if parsed is not None:
+            return parsed
+    return None
+
+
 def _split_task_progress_body(body: str) -> Tuple[str, Dict[str, Any]]:
     """Split a task:progress slot body into (state, metadata).
 
@@ -697,6 +763,12 @@ def _open_loop_due(meta: Dict[str, Any]) -> str:
     """ISO due date (YYYY-MM-DD) from task metadata, or "" when absent/invalid."""
     due = str(meta.get("due") or meta.get("due_date") or "").strip()[:10]
     if len(due) == 10 and due[4] == "-" and due[7] == "-":
+        # LOCAL PATCH: P69 a malformed calendar date must not exempt a stale
+        # loop from the age filter.
+        try:
+            date.fromisoformat(due)
+        except ValueError:
+            return ""
         return due
     return ""
 
@@ -3055,6 +3127,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 # LOCAL PATCH: P63 open-loop knobs invalidate cached prefetch.
                 "MNEMOSYNE_PREFETCH_OPEN_LOOPS",
                 "MNEMOSYNE_PREFETCH_OPEN_LOOPS_LIMIT",
+                # LOCAL PATCH: P69 the staleness window changes the block.
+                "MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS",
                 "MNEMOSYNE_PREFETCH_INCLUDE_RAW_TOOL_CAPTURE",
                 "MNEMOSYNE_PREFETCH_CACHE_TTL_SECONDS",
                 # LOCAL PATCH: P33 cutoff changes invalidate broad cached recall.
@@ -3358,7 +3432,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         bank, each line tagged with its due state (``[OVERDUE]``,
         ``[due YYYY-MM-DD]``, ``[no due date]``). Slots whose metadata status is closed
         (done/complete/cancelled/closed) are skipped; a slot with no status
-        reads as open. Rows whose content already appears in the blocks
+        reads as open. An undated slot whose last known timestamp is older
+        than ``MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS`` (default 30; 0
+        disables the filter) is skipped too, while any slot with a due date
+        is always kept. Rows whose content already appears in the blocks
         recall produced are dropped, so a query that matches a loop never
         yields a duplicate. Returns ``""`` when there is nothing to inject
         or the feature is disabled.
@@ -3396,7 +3473,12 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             logger.debug("Mnemosyne open-loops read failed (non-fatal): %s", e)
             self._record_prefetch_error("open_loops", e)
             return ""
-        today = time.strftime("%Y-%m-%d", time.gmtime())
+        # LOCAL PATCH: P69 one UTC clock read for the due tags and the age
+        # window, so a loop cannot be judged against two different days.
+        gm = time.gmtime()
+        today_date = date(gm.tm_year, gm.tm_mon, gm.tm_mday)
+        today = today_date.isoformat()
+        max_age_days = _prefetch_open_loops_max_age_days()
         loops: List[Dict[str, Any]] = []
         for row in rows or []:
             if not isinstance(row, dict):
@@ -3409,6 +3491,13 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             if status in _OPEN_LOOP_CLOSED_STATUSES:
                 continue
             due = _open_loop_due(meta)
+            if max_age_days > 0 and not due:
+                # A dated loop is always relevant (overdue, due today or
+                # future); only an undated one ages out. A missing timestamp
+                # is kept fail-safe.
+                updated = _open_loop_updated_date(row, meta)
+                if updated is not None and (today_date - updated).days > max_age_days:
+                    continue
             loops.append({
                 "task": task,
                 "state": state,

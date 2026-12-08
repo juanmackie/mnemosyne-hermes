@@ -190,9 +190,16 @@ date, at most `MNEMOSYNE_PREFETCH_OPEN_LOOPS_LIMIT` (default 5). Record a loop
 with `mnemosyne_task_progress` `set` (task id, current state, metadata
 `status` / `next_step` / `due`) and close it with status `done` or `clear`;
 closed slots are never injected. The tool must be exposed to record or close
-a loop (`memory.mnemosyne.tools: ["*"]` or an explicit list); the injection
-itself runs on prefetch regardless. `MNEMOSYNE_PREFETCH_OPEN_LOOPS=0`
-disables the block. See [P63](../integrations/hermes-provider/PATCHES.md).
+a loop (`memory.mnemosyne.tools: ["*"]` or an explicit list), and the block is
+injected only when it is exposed (P68). `MNEMOSYNE_PREFETCH_OPEN_LOOPS=0`
+disables the block. An undated loop untouched for more than
+`MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS` (default 30) days is skipped from
+injection; a loop with a valid due date stays regardless of age, and a loop
+with no parsable timestamp is kept. `0`, `off`, `false`, `no`, `none` or
+`disabled` turns the filter off; a negative value clamps to 0; an invalid
+value warns and uses 30. The filter only stops injection: it never deletes or
+changes a loop. See P63, P68 and P69 in
+[PATCHES.md](../integrations/hermes-provider/PATCHES.md).
 
 ## 5. Using the lite store from Hermes
 

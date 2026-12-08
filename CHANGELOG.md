@@ -49,6 +49,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Prefetch now skips undated open `task:progress` loops untouched for more
+  than `MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS` (default 30) days, so a
+  forgotten loop stops nagging every turn. A loop with a valid due date stays
+  regardless of age, `0` disables the filter, and no row is deleted (P69,
+  #81).
 - `mnemosyne-lite diagnostics` now derives from the same declared state as
   `doctor` and reports `state`, `state_severity`, `state_detail`, `schema_target`
   and `next_actions`. It no longer crashes on a foreign, corrupt or locked store,

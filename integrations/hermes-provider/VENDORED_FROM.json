@@ -17,9 +17,9 @@
   },
   "files": {
     "hermes_memory_provider/__init__.py": {
-      "sha256": "DKkxC1dCF6wFNKqCE50glDgfKQR_RA4O9BxdUjXOb_4",
-      "bytes": 318014,
-      "lines": 6655
+      "sha256": "x938HWH4nx5gPY5DyvHXOkLyLK3O4vaZXjabJhYZDew",
+      "bytes": 321439,
+      "lines": 6744
     },
     "hermes_memory_provider/audit.py": {
       "sha256": "D9GLkqzg6Nd--AdouH1YIe731WhXpFwvgZEKgGRcAdg",
@@ -125,7 +125,8 @@
       "P57 hydrate P50 label index on initialize() and batch recall/prefetch metadata reads (eliminates double N+1 beam.get())",
       "P58 prefetch relative adjusted-score floor (min_relative_score=0.45) drops weak trailing distractors",
       "P59 opt-in multi-signal recall confidence verdict (MNEMOSYNE_RECALL_CONFIDENCE_ENABLED) and content-free per-band diagnostics",
-      "P62 recent-session continuity: up to two newest session user rows are injected when they share a meaningful token with the query or clear the 0.45 cosine gate; global rows excluded, no second model call, every knob in the prefetch cache key"
+      "P62 recent-session continuity: up to two newest session user rows are injected when they share a meaningful token with the query or clear the 0.45 cosine gate; global rows excluded, no second model call, every knob in the prefetch cache key",
+      "P69 stale open loops expire from prefetch after MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS (default 30; 0 disables): undated loops older than the window are skipped, due-dated loops are always kept, malformed due dates no longer exempt a stale loop"
     ],
     "hermes_memory_provider/cli.py": [
       "P4 doctor names the required engine and the install command on failure",
