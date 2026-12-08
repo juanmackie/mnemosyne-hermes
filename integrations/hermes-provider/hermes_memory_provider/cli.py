@@ -548,9 +548,47 @@ def _embedding_dim_mismatch_note(db_path: str | None) -> str | None:
     )
 
 
-def _active_embedding_model() -> str:
-    """LOCAL PATCH: P61 match ``mnemosyne.core.embeddings._DEFAULT_MODEL`` (env or default)."""
-    return os.environ.get("MNEMOSYNE_EMBEDDING_MODEL", "").strip() or "BAAI/bge-small-en-v1.5"
+def _embedding_config_model(config: Path) -> str | None:
+    """Top-level ``embedding_model`` from an engine config, without a YAML loader.
+
+    LOCAL PATCH: P61 doctor must answer this in a bare venv, where no YAML
+    loader is installed (``configuration._yaml_safe_load`` would fail).
+    """
+    try:
+        lines = config.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return None
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#") or raw[:1].isspace():
+            continue
+        key, separator, tail = stripped.partition(":")
+        if not separator or key.strip() != "embedding_model":
+            continue
+        value = tail.split(" #")[0].strip()
+        if len(value) >= 2 and value[:1] in "'\"" and value[-1] == value[:1]:
+            value = value[1:-1]
+        if value:
+            return value
+    return None
+
+
+def _active_embedding_model(db: Path | None) -> str:
+    """LOCAL PATCH: P61 engine precedence: env > config.yaml > engine default."""
+    env = os.environ.get("MNEMOSYNE_EMBEDDING_MODEL", "").strip()
+    if env:
+        return env
+    candidates = []
+    if db is not None:
+        candidates.append(db.parent.parent / "config.yaml")
+    data_dir = os.environ.get("MNEMOSYNE_DATA_DIR", "").strip()
+    if data_dir:
+        candidates.append(Path(data_dir).expanduser() / "config.yaml")
+    for config in candidates:
+        value = _embedding_config_model(config)
+        if value:
+            return value
+    return "BAAI/bge-small-en-v1.5"
 
 
 def _sqlite_count(conn, sql: str) -> int | None:
@@ -590,7 +628,7 @@ def _embedding_store_health(db_path: str | None) -> tuple[str | None, list[str]]
         }
         if "memory_embeddings" not in tables:
             return None, []
-        return _embedding_model_mismatch(conn), _embedding_store_notes(conn, tables)
+        return _embedding_model_mismatch(conn, target), _embedding_store_notes(conn, tables)
     except sqlite3.Error:
         return None, []
     finally:
@@ -598,7 +636,7 @@ def _embedding_store_health(db_path: str | None) -> tuple[str | None, list[str]]
             conn.close()
 
 
-def _embedding_model_mismatch(conn) -> str | None:
+def _embedding_model_mismatch(conn, target: Path) -> str | None:
     """LOCAL PATCH: P61 name the drift when most stored vectors are foreign."""
     try:
         counted = conn.execute(
@@ -611,7 +649,7 @@ def _embedding_model_mismatch(conn) -> str | None:
     total = sum(counts.values())
     if not total:
         return None
-    active = _active_embedding_model()
+    active = _active_embedding_model(target)
     matching = counts.get(active, 0)
     mismatched = total - matching
     if mismatched <= matching:

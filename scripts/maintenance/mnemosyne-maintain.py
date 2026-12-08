@@ -353,9 +353,44 @@ def _db_file(con: sqlite3.Connection) -> Path | None:
     return None
 
 
-def active_embedding_model(_db: Path | None = None) -> str:
-    """Match ``mnemosyne.core.embeddings._DEFAULT_MODEL`` (env or default)."""
-    return os.environ.get("MNEMOSYNE_EMBEDDING_MODEL", "").strip() or DEFAULT_EMBEDDING_MODEL
+def _config_embedding_model(config: Path) -> str | None:
+    """Top-level ``embedding_model`` from the engine config, without a YAML library."""
+    try:
+        lines = config.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return None
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#") or raw[:1].isspace():
+            continue
+        key, separator, tail = stripped.partition(":")
+        if separator and key.strip() == "embedding_model":
+            value = _yaml_scalar(tail)
+            if value:
+                return value
+    return None
+
+
+def active_embedding_model(db: Path | None) -> str:
+    """Engine precedence: env > config.yaml > engine default.
+
+    Order matters for the same reason ``resolve_db_path`` documents: reading the
+    wrong file makes every comparable row look mismatched.
+    """
+    env = os.environ.get("MNEMOSYNE_EMBEDDING_MODEL", "").strip()
+    if env:
+        return env
+    candidates = []
+    if db is not None:
+        candidates.append(db.parent.parent / "config.yaml")
+    data_dir = os.environ.get("MNEMOSYNE_DATA_DIR", "").strip()
+    if data_dir:
+        candidates.append(Path(data_dir).expanduser() / "config.yaml")
+    for config in candidates:
+        value = _config_embedding_model(config)
+        if value:
+            return value
+    return DEFAULT_EMBEDDING_MODEL
 
 
 def _embedding_model_mismatch(con: sqlite3.Connection, db: Path | None) -> dict | None:
@@ -1040,7 +1075,7 @@ def cmd_compact(args) -> int:
 
 
 def orphan_counts(con: sqlite3.Connection) -> dict[str, int]:
-    """Count orphan rows whose memory row no longer exists (read-only)."""
+    """Count vector rows whose memory row no longer exists (read-only)."""
     tables = _tables(con)
     counts: dict[str, int] = {}
     if "memory_embeddings" in tables:

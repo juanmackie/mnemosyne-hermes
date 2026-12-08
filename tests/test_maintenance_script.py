@@ -747,6 +747,29 @@ def test_majority_embedding_model_mismatch_fails_verify(tmp_path):
     assert matching.stdout.strip() == "", "the active model agreeing makes the store coherent"
 
 
+def test_active_embedding_model_is_read_from_the_engine_config(tmp_path):
+    store = tmp_path / "hermes" / "mnemosyne" / "data"
+    store.mkdir(parents=True)
+    db = make_engine_db(store / "mnemosyne.db", embedded=200, consolidated=200)
+    con = sqlite3.connect(db)
+    con.execute("UPDATE memory_embeddings SET model = 'custom/local-model'")
+    con.commit()
+    con.close()
+    (store.parent / "config.yaml").write_text(
+        "# engine configuration\nembedding_model: custom/local-model\n", encoding="utf-8"
+    )
+    result = run("verify", "--db-path", str(db))
+    assert result.returncode == 0, result.stdout
+    assert result.stdout.strip() == ""
+
+    (store.parent / "config.yaml").write_text(
+        "embedding_model: BAAI/bge-small-en-v1.5  # reverted\n", encoding="utf-8"
+    )
+    reverted = run("verify", "--db-path", str(db))
+    assert reverted.returncode == 1
+    assert "custom/local-model" in reverted.stdout
+
+
 # --------------------------------------------------------------------------- #
 # Issue #67 item 4: engine-side backfill, guarded like every other engine call
 # --------------------------------------------------------------------------- #

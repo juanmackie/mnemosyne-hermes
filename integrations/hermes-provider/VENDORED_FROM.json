@@ -27,9 +27,9 @@
       "lines": 390
     },
     "hermes_memory_provider/cli.py": {
-      "sha256": "eYK4dfcIWDOmw0tKGRfkpfCp446Yw2-2jE-rwBIRXdE",
-      "bytes": 73640,
-      "lines": 1622
+      "sha256": "ejaVrQg8M0qViyvBYRUXEaU0EoTRiP6CpTadcS8JV8U",
+      "bytes": 75009,
+      "lines": 1660
     },
     "hermes_memory_provider/hermes_llm_adapter.py": {
       "sha256": "FpY393NdH7q0T1fchBSFzOwhB8Ph8DNyMOAQwQVe1Lw",
