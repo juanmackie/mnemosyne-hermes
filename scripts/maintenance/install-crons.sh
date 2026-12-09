@@ -222,7 +222,9 @@ for entry in "${JOBS[@]}"; do
       "$HERMES_BIN" "$schedule" "$name" "$name" "${DELIVER_ARGS[*]:-}"
     continue
   fi
-  "$HERMES_BIN" cron create "$schedule" --no-agent --script "$name.sh" --name "$name" "${DELIVER_ARGS[@]}" >/dev/null
+  # Bash 3.2 (macOS) treats an empty array expansion as unbound under set -u;
+  # the +"..." form expands to nothing when empty and to the same args otherwise.
+  "$HERMES_BIN" cron create "$schedule" --no-agent --script "$name.sh" --name "$name" "${DELIVER_ARGS[@]+"${DELIVER_ARGS[@]}"}" >/dev/null
   created=$((created + 1))
 done
 
