@@ -107,10 +107,6 @@ class PythonMemoryStorage:
     # access-count flush UPDATEs access_count/last_accessed on every recall
     # batch, and reindexing the row for that would be pure churn.
     FTS_DDL = _schema.FTS_DDL
-    # The schema generation that introduced the index. A store classified below
-    # this needs `rebuild` once; above it, the triggers have kept the index
-    # current, so opening stays O(1) instead of reindexing the corpus.
-    FTS_SCHEMA_VERSION = _schema.FTS_SCHEMA_VERSION
 
     # Rowid-aligned mirror of the BM25 tie-break columns. The recall ranking
     # joins this narrow table (~48 bytes/row) instead of `memories` (whose rows
@@ -383,14 +379,9 @@ class PythonMemoryStorage:
         SQLite connections are not shareable across threads, so cache one per
         thread. Use close() to release it.
         """
-        # try/except beats getattr-with-default on the every-recall path
-        # (CPython 3.11+: zero cost until the attribute is actually missing).
-        try:
-            conn = self._state().conn
-            if conn is not None:
-                return conn
-        except AttributeError:
-            pass
+        conn = self._state().conn
+        if conn is not None:
+            return conn
         conn = self._new_conn()
         self._state().conn = conn
         # A reconnect resets both numbers a version is built from, so an entry
@@ -565,7 +556,7 @@ class PythonMemoryStorage:
                 )
                 thread.start()
 
-    def _stop_drain(self, timeout: float | None = None) -> None:
+    def _stop_drain(self) -> None:
         """Stop the drain thread and wait for its last pass."""
         thread, stop = self._drain_thread, self._drain_stop
         self._drain_thread = self._drain_stop = None
@@ -579,7 +570,7 @@ class PythonMemoryStorage:
         # A join that runs out of patience only means the copy outlived its
         # grace period -- SQLite still checkpoints when the last connection to
         # the file closes.
-        thread.join(self.WAL_DRAIN_JOIN_TIMEOUT if timeout is None else timeout)
+        thread.join(self.WAL_DRAIN_JOIN_TIMEOUT)
 
     def _note_write(self) -> None:
         """Count one committed write. The drain's trigger, nothing else.
@@ -640,7 +631,6 @@ class PythonMemoryStorage:
                         # Inside the band BELOW the writer's own fold point, and
                         # stand down at it: see the header note on why.
                         if self.WAL_DRAIN_BYTES <= size < ceiling:
-                            row = None
                             conn = self._connect(busy_timeout_ms=0)
                             try:
                                 row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
@@ -651,9 +641,7 @@ class PythonMemoryStorage:
                             # the file size does not shrink between resets, so a
                             # size-gated drain re-enters this branch forever.
                             copied_at = (
-                                committed
-                                if not (row and row[0])
-                                else committed - self.WAL_DRAIN_WRITES
+                                committed - self.WAL_DRAIN_WRITES if row and row[0] else committed
                             )
                 except (OSError, sqlite3.Error):
                     # A locked, closing or unreadable file is not fatal: the next
@@ -827,6 +815,15 @@ class PythonMemoryStorage:
             state.pending = []
         return state.pending
 
+    def _record_access(self, ids: tuple[str, ...]) -> None:
+        """Buffer one recall's ids, flushing at the batch bounds."""
+        pending = self._pending()
+        pending.append(ids)
+        hits = self._state().pending_hits + len(ids)
+        self._state().pending_hits = hits
+        if len(pending) >= self.ACCESS_FLUSH_DISTINCT or hits >= self.ACCESS_FLUSH_HITS:
+            self._flush_accesses()
+
     def _flush_accesses(self) -> None:
         """Write out buffered recall access counts. Best effort by design.
 
@@ -912,9 +909,9 @@ class PythonMemoryStorage:
         the file byte-identical. Runs BEFORE the WAL switch in _init_schema,
         because changing the journal mode is itself a write.
 
-        The version is returned because the migration needs it: a store
-        classified below FTS_SCHEMA_VERSION predates the full-text index and
-        must rebuild it once, while a current one must not.
+        The version is returned because the migration needs it: a store from
+        before the full-text index must rebuild it once, while a current one
+        must not.
         """
         report = classify_connection(conn, self.db_path)
         if report.state is StoreState.LOCKED:
@@ -1041,11 +1038,6 @@ class PythonMemoryStorage:
             except Exception:
                 init_conn.rollback()
                 raise
-        except (sqlite3.Error, StorageError):
-            # Not logged here: the exception message is the report, and callers
-            # (CLI, provider) surface it. Logging it again printed the same
-            # refusal twice.
-            raise
         finally:
             init_conn.close()
 
@@ -1169,55 +1161,37 @@ class PythonMemoryStorage:
         `LIMIT` could drop a different row between two identical queries. The
         tie-break is the store's own importance/recency order.
 
-        Both plans rank a NARROW row (rowid, rank, importance, created_at, id)
-        and fetch `memories` only for the rows the LIMIT keeps. That is not a
-        micro-optimisation: a LIMIT disables SQLite's sorter-reference
-        optimisation (select.c only defers columns when the query has no
-        LIMIT), so ranking `m.*` directly makes the ORDER BY b-tree carry every
-        row's full content. Measured at a paragraph per memory, ranking full
-        rows costs 7.6ms against 5.4ms for the narrow plan; at the benchmark's
-        ~200-char rows the two are within noise, which is why the corpus size
-        alone does not show it.
+        The plan ranks a NARROW row (rowid, rank, importance, created_at, id)
+        against the `recall_keys` mirror and fetches `memories` only for the
+        rows the LIMIT keeps. That is not a micro-optimisation: a LIMIT
+        disables SQLite's sorter-reference optimisation (select.c only defers
+        columns when the query has no LIMIT), so ranking `m.*` directly makes
+        the ORDER BY b-tree carry every row's full content. Measured at a
+        paragraph per memory, ranking full rows costs 7.6ms against 5.4ms for
+        the narrow plan; at the benchmark's ~200-char rows the two are within
+        noise, which is why the corpus size alone does not show it.
+
+        A namespace/importance filter joins `memories` once more, on the rows
+        that already matched, so the ranking row stays narrow. `id` is the last
+        ORDER BY key because without a unique final key `LIMIT` can drop a
+        different row between two identical queries.
         """
-        if namespace or min_importance is not None:
-            # Narrow ranking row built from the filtered rows themselves, so a
-            # namespace/importance filter does not need a second copy of the
-            # sort key on disk (see RECALL_KEYS_SCHEMA for the unfiltered one).
-            where, params = predicate(
-                Query(match, "", namespace, min_importance, max_results), alias="k"
-            )
-            sql = (
-                "SELECT m.* FROM ("
-                "SELECT memories_fts.rowid AS rid, bm25(memories_fts) AS r, "
-                "k.importance AS imp, k.created_at AS ts, k.id AS mid "
-                "FROM memories_fts JOIN memories k ON k.rowid = memories_fts.rowid "
-                f"WHERE {where} "
-                "ORDER BY r, imp DESC, ts DESC, mid LIMIT ?) t "
-                "JOIN memories m ON m.rowid = t.rid "
-                "ORDER BY t.r, t.imp DESC, t.ts DESC, t.mid"
-            )
-            # `mid` last for the same reason as the unfiltered plan: without a
-            # unique final key `LIMIT` can drop a different row between two
-            # identical queries.
-            return conn.execute(sql, (*params, max_results)).fetchall()
-        # Unfiltered (the wide, common case): rank against the narrow
-        # recall_keys mirror instead of probing full memory rows, so sorter
-        # records shrink to (rowid, rank, importance, created_at, id) and the
-        # content bytes never ride through the 3000-row sort. The inner rank
-        # keeps the full BM25 tie-break plus the LIMIT; the outer join fetches
-        # m.* for the selected rows only and re-applies the same key, so rows
-        # and order are identical to the query above — just smaller records
-        # and fewer cache lines per probe.
+        where, params = predicate(Query(match, "", namespace, min_importance), alias="n")
+        filter_join = (
+            " JOIN memories n ON n.rowid = memories_fts.rowid"
+            if namespace or min_importance is not None
+            else ""
+        )
         sql = (
             "SELECT m.* FROM ("
             "SELECT memories_fts.rowid AS rid, bm25(memories_fts) AS r "
-            "FROM memories_fts JOIN recall_keys k ON k.rowid = memories_fts.rowid "
-            "WHERE memories_fts MATCH ? "
+            "FROM memories_fts JOIN recall_keys k ON k.rowid = memories_fts.rowid"
+            f"{filter_join} WHERE {where} "
             "ORDER BY r, k.importance DESC, k.created_at DESC, k.id LIMIT ?) t "
             "JOIN memories m ON m.rowid = t.rid "
             "ORDER BY t.r, m.importance DESC, m.created_at DESC, m.id"
         )
-        return conn.execute(sql, (match, max_results)).fetchall()
+        return conn.execute(sql, (*params, max_results)).fetchall()
 
     def _recall_substring(self, conn, query, namespace, max_results, min_importance):
         """Literal substring scan, for queries FTS5 cannot tokenize.
@@ -1284,12 +1258,7 @@ class PythonMemoryStorage:
         if entry is not None and entry[0] == memo_version:
             cached, ids = entry[1], entry[2]
             if cached:
-                pending = self._pending()
-                pending.append(ids)
-                hits = self._state().pending_hits + len(ids)
-                self._state().pending_hits = hits
-                if len(pending) >= self.ACCESS_FLUSH_DISTINCT or hits >= self.ACCESS_FLUSH_HITS:
-                    self._flush_accesses()
+                self._record_access(ids)
             # r.copy() == dict(r) (same shallow copy) but ~20% cheaper —
             # this return is the hot path of every memo hit.
             return [r.copy() for r in cached]
@@ -1318,12 +1287,7 @@ class PythonMemoryStorage:
         # commit was 60% of a median recall (p50 0.310 -> 0.119ms) and it was
         # the write that let a WAL checkpoint stall a read. See _flush_accesses().
         if results:
-            pending = self._pending()
-            pending.append(ids)
-            hits = self._state().pending_hits + len(results)
-            self._state().pending_hits = hits
-            if len(pending) >= self.ACCESS_FLUSH_DISTINCT or hits >= self.ACCESS_FLUSH_HITS:
-                self._flush_accesses()
+            self._record_access(ids)
 
         # Fresh copies: the memo must keep pristine rows. r.copy() over
         # dict(r): identical shallow copy, measurably cheaper (50-row:
@@ -1419,7 +1383,7 @@ class PythonMemoryStorage:
                 params,
             ).fetchone()[0]
             duplicates = conn.execute(
-                "SELECT id, namespace, substr(content, 1, 80), importance, created_at FROM memories WHERE "
+                "SELECT id, namespace, substr(content, 1, 80) FROM memories WHERE "
                 "(namespace, content) IN (SELECT namespace, content FROM memories"
                 + where
                 + " GROUP BY namespace, content HAVING COUNT(*) > 1)",
@@ -1490,13 +1454,10 @@ class PythonMemoryStorage:
         """
         conn = self._conn()
         try:
+            sql, params = "SELECT COUNT(*) FROM memories", ()
             if namespace:
-                row = conn.execute(
-                    "SELECT COUNT(*) FROM memories WHERE namespace = ?", (namespace,)
-                ).fetchone()
-            else:
-                row = conn.execute("SELECT COUNT(*) FROM memories").fetchone()
-            return row[0] if row else 0
+                sql, params = sql + " WHERE namespace = ?", (namespace,)
+            return conn.execute(sql, params).fetchone()[0]
         except sqlite3.Error as e:
             logger.exception("Count query failed")
             raise StorageError(f"count failed on {self.db_path}: {e}") from e
@@ -1521,7 +1482,7 @@ class PythonMemoryStorage:
             query_plan = Query(_fts_match_expression(query), query, namespace, min_importance)
             sql, params = count_sql(query_plan)
             row = conn.execute(sql, params).fetchone()
-            return row[0] if row else 0
+            return row[0]
         except sqlite3.Error as e:
             logger.exception("Count-matching query failed")
             raise StorageError(f"count failed on {self.db_path}: {e}") from e
@@ -1535,7 +1496,7 @@ class PythonMemoryStorage:
         conn = self._conn()
         try:
             total_row = conn.execute("SELECT COUNT(*) FROM memories").fetchone()
-            total = total_row[0] if total_row else 0
+            total = total_row[0]
             namespaces: dict[str, int] = {
                 row[0]: row[1]
                 for row in conn.execute(
@@ -1545,7 +1506,7 @@ class PythonMemoryStorage:
             range_row = conn.execute(
                 "SELECT MIN(created_at), MAX(created_at) FROM memories"
             ).fetchone()
-            lo, hi = (range_row[0], range_row[1]) if range_row else (None, None)
+            lo, hi = range_row[0], range_row[1]
         except sqlite3.Error as e:
             logger.exception("Describe query failed")
             raise StorageError(f"describe failed on {self.db_path}: {e}") from e

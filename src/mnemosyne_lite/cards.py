@@ -17,8 +17,7 @@ verified citation. Created dates are rendered as UTC calendar dates.
 import re
 from datetime import UTC, datetime
 
-# A character the FTS5 unicode61 tokenizer keeps: a letter or a digit.
-_TOKEN_RE = re.compile(r"[^\W_]", re.UNICODE)
+# A word of the characters the FTS5 unicode61 tokenizer keeps: letters and digits.
 _WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 DEFAULT_CARD_CHARS = 500

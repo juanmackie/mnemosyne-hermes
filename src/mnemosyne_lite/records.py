@@ -10,7 +10,6 @@ class Query:
     literal: str
     namespace: str | None = None
     min_importance: int | None = None
-    limit: int = 10
 
 
 @dataclass(slots=True)

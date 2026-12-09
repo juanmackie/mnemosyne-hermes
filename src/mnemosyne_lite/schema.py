@@ -32,7 +32,6 @@ MEMORY_COLUMNS = (
     "last_accessed",
 )
 PRE_V3_MEMORY_COLUMNS = MEMORY_COLUMNS + ("content_lower",)
-FTS_SCHEMA_VERSION = 2
 
 SCHEMA = """
     CREATE TABLE IF NOT EXISTS memories (

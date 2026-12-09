@@ -58,6 +58,19 @@ def _emit_value(args, value):
         print(value)
 
 
+def _confirmed(args, prompt):
+    """Ask on stdin. A closed/piped stdin answers no instead of tracebacking."""
+    try:
+        if getattr(args, "format", "text") == "json":
+            print(prompt, end="", file=sys.stderr)
+            answer = input()
+        else:
+            answer = input(prompt)
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    return answer.strip().lower() in ("y", "yes")
+
+
 def _emit_rows(args, rows):
     """Print a row list as one JSON array or a readable aligned text table.
 
@@ -234,10 +247,8 @@ def cmd_mcp(args):
     # Resolve first: an MCP client must not be handed a freshly fabricated empty
     # store because the configured path was wrong.
     db_path = _resolve_existing_db(args)
-    try:
-        from mnemosyne_lite.mcp import serve
-    except ImportError:  # imported as part of the installed package
-        from .mcp import serve
+    from .mcp import serve
+
     return serve(db_path)
 
 
@@ -311,24 +322,13 @@ def cmd_restore(args):
             print(f"ERROR: cannot create {dest_dir}: {e}", file=sys.stderr)
             return 1
 
-    if not getattr(args, "yes", False):
-        # A closed/piped stdin raises EOFError rather than answering "no", and
-        # must not traceback: no confirmation means no restore.
-        prompt = f"Replace {dest} with {backup_path}? [y/N]: "
-        try:
-            if getattr(args, "format", "text") == "json":
-                print(prompt, end="", file=sys.stderr)
-                answer = input()
-            else:
-                answer = input(prompt)
-        except (EOFError, KeyboardInterrupt):
-            answer = ""
-        if answer.strip().lower() not in ("y", "yes"):
-            if getattr(args, "format", "text") == "json":
-                _emit_value(args, {"ok": False, "cancelled": True, "destination": dest})
-            else:
-                print("Cancelled; nothing changed.")
-            return 1
+    prompt = f"Replace {dest} with {backup_path}? [y/N]: "
+    if not getattr(args, "yes", False) and not _confirmed(args, prompt):
+        if getattr(args, "format", "text") == "json":
+            _emit_value(args, {"ok": False, "cancelled": True, "destination": dest})
+        else:
+            print("Cancelled; nothing changed.")
+        return 1
 
     import gzip
     import sqlite3
@@ -427,25 +427,14 @@ def cmd_maintenance(args):
                 f"[{candidate['namespace']}]: {candidate['preview']}",
                 file=output,
             )
-        if not args.yes:
-            # A closed/piped stdin raises EOFError rather than answering "no",
-            # and must not traceback: no confirmation means no deletion.
-            prompt = f"Delete duplicates in {groups} exact-duplicate group(s)? [y/N]: "
-            try:
-                if getattr(args, "format", "text") == "json":
-                    print(prompt, end="", file=sys.stderr)
-                    answer = input()
-                else:
-                    answer = input(prompt)
-            except (EOFError, KeyboardInterrupt):
-                answer = ""
-            if answer.strip().lower() not in ("y", "yes"):
-                if getattr(args, "format", "text") == "json":
-                    _emit_value(args, {"ok": False, "cancelled": True, "preview": preview})
-                else:
-                    print("Cancelled; nothing deleted.")
-                s.close()
-                return 1
+        prompt = f"Delete duplicates in {groups} exact-duplicate group(s)? [y/N]: "
+        if not args.yes and not _confirmed(args, prompt):
+            if getattr(args, "format", "text") == "json":
+                _emit_value(args, {"ok": False, "cancelled": True, "preview": preview})
+            else:
+                print("Cancelled; nothing deleted.")
+            s.close()
+            return 1
         result = s.consolidate(namespace=args.namespace, auto_apply=True)
     else:
         result = s.consolidate(namespace=args.namespace)
@@ -599,6 +588,13 @@ def main(argv=None):
         default=argparse.SUPPRESS,
         help="Output: text (aligned table, default), json, or cards",
     )
+    card_args = argparse.ArgumentParser(add_help=False)
+    card_args.add_argument(
+        "--max-chars",
+        type=int,
+        default=500,
+        help="Per-card content cap for --format cards (truncation marked with …)",
+    )
     sub = parser.add_subparsers(dest="command")
 
     p_mcp = sub.add_parser(
@@ -619,29 +615,17 @@ def main(argv=None):
     p_rem.add_argument("--context", default=None)
     p_rem.set_defaults(func=cmd_remember)
 
-    p_rec = sub.add_parser("recall", parents=[common], help="Search memories")
+    p_rec = sub.add_parser("recall", parents=[common, card_args], help="Search memories")
     p_rec.add_argument("--query", required=True)
     p_rec.add_argument("--namespace", default=None)
     p_rec.add_argument("--max-results", type=int, default=10)
     p_rec.add_argument("--min-importance", type=int, default=0)
-    p_rec.add_argument(
-        "--max-chars",
-        type=int,
-        default=500,
-        help="Per-card content cap for --format cards (truncation marked with …)",
-    )
     p_rec.set_defaults(func=cmd_recall)
 
-    p_lst = sub.add_parser("list", parents=[common], help="List memories")
+    p_lst = sub.add_parser("list", parents=[common, card_args], help="List memories")
     p_lst.add_argument("--namespace", default=None)
     p_lst.add_argument("--limit", type=int, default=20)
     p_lst.add_argument("--sort-by", default="recent")
-    p_lst.add_argument(
-        "--max-chars",
-        type=int,
-        default=500,
-        help="Per-card content cap for --format cards (truncation marked with …)",
-    )
     p_lst.set_defaults(func=cmd_list)
 
     p_desc = sub.add_parser(
