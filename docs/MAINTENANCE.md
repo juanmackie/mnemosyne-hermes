@@ -114,6 +114,11 @@ or reindexes every row — that stays the deliberate `mnemosyne reindex`.
 unembedded gap reaches `MNEMOSYNE_EMBEDDING_GAP_ERROR` (optional integer), and
 fails (exit 1) when a majority of stored embeddings were built by a different
 model than `MNEMOSYNE_EMBEDDING_MODEL` (or the default `BAAI/bge-small-en-v1.5`).
+Orphan rows — embeddings, vector rows and gists whose owning memory is gone —
+are printed as warnings by default; set `MNEMOSYNE_ORPHAN_GAP_ERROR` (optional
+positive integer) and the run fails once the total orphan count reaches it, so
+a backlog can gate a cron job instead of scrolling past. `--json` reports that
+total as `orphan_total`.
 
 The database is resolved exactly as the provider resolves it: `--db-path`, then
 `memory.mnemosyne.db_path` in the Hermes config, then `MNEMOSYNE_DB_PATH`, then
