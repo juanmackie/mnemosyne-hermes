@@ -117,6 +117,11 @@ jobs:
           # The pin comes from integrations/hermes-provider/pyproject.toml
           # (single source); installing the provider pulls the pinned engine.
           uv pip install --python "$py" ./integrations/hermes-provider pytest
+          # The MCP tools-list contract starts the engine's own MCP server;
+          # its extra is not part of the provider pin, so add it at the
+          # already-resolved version instead of re-resolving the engine.
+          engine_version=$(uv pip show --python "$py" mnemosyne-memory | awk '/^Version:/{print $2}')
+          uv pip install --python "$py" "mnemosyne-memory[mcp]==$engine_version"
           # The engine wheel also ships a `hermes_memory_provider` copy, so one
           # combined install races the two sets of the same 11 files and lands a
           # mixture (the scorecard's provider attestation caught it). Rewrite the
