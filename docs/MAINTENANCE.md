@@ -51,7 +51,7 @@ HERMES_HOME=/path/to/hermes-home scripts/maintenance/install-crons.sh
 | --- | --- | --- | --- |
 | `mnemosyne-backup` | daily 02:30 | `backup --keep 14` | Consistent snapshot, full integrity check, prunes to 14 |
 | `mnemosyne-consolidate` | daily 21:20 | `consolidate` | Engine consolidation: working → episodic → BEAM tiers |
-| `mnemosyne-verify` | Sunday 03:10 | `verify --full` | Full `integrity_check` + WAL/freelist thresholds |
+| `mnemosyne-verify` | Sunday 03:10 | `verify --full --fail-on-orphans` | Full `integrity_check` + WAL/freelist thresholds; fails while orphan rows exist |
 | `mnemosyne-hygiene` | Sunday 03:40 | `hygiene` | Noise audit — reports candidates, deletes nothing |
 | `mnemosyne-compact` | 1st of month 03:30 | `compact` | `VACUUM`, only above a 20% freelist, after a verified checkpoint |
 | `mnemosyne-update-check` | daily 09:00 | `update.sh --check --quiet` | Notify-only update check — prints the new commits when an update exists, nothing when current; never applies anything |
@@ -115,10 +115,8 @@ unembedded gap reaches `MNEMOSYNE_EMBEDDING_GAP_ERROR` (optional integer), and
 fails (exit 1) when a majority of stored embeddings were built by a different
 model than `MNEMOSYNE_EMBEDDING_MODEL` (or the default `BAAI/bge-small-en-v1.5`).
 Orphan rows — embeddings, vector rows and gists whose owning memory is gone —
-are printed as warnings by default; set `MNEMOSYNE_ORPHAN_GAP_ERROR` (optional
-positive integer) and the run fails once the total orphan count reaches it, so
-a backlog can gate a cron job instead of scrolling past. `--json` reports that
-total as `orphan_total`.
+are printed as warnings; `verify --fail-on-orphans` (what the weekly job runs)
+exits 1 while any remain, and `sweep-orphans` removes them.
 
 The database is resolved exactly as the provider resolves it: `--db-path`, then
 `memory.mnemosyne.db_path` in the Hermes config, then `MNEMOSYNE_DB_PATH`, then

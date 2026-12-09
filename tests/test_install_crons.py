@@ -166,6 +166,11 @@ def test_install_registers_seven_jobs_including_update_and_doctor_checks(crons):
     assert '|| [ "$?"' not in doctor_body, "doctor wrapper must not swallow any exit code"
     assert doctor_wrapper.stat().st_mode & 0o111, "wrapper must be executable"
 
+    verify_wrapper = home / "scripts/mnemosyne-verify.sh"
+    assert "--fail-on-orphans" in verify_wrapper.read_text(), (
+        "the weekly verify job must gate on orphan rows, not just print them"
+    )
+
 
 def test_list_and_rerun_are_idempotent(crons):
     repo, home, state, log, env = crons

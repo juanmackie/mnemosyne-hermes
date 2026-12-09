@@ -14,11 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `verify` can fail on an orphan backlog: `MNEMOSYNE_ORPHAN_GAP_ERROR` (optional
-  positive integer) turns the total orphan-row count — embeddings, `vec_working`,
-  `vec_episodes` and gists — into exit 1 once it is reached, instead of the
-  warn-only line the weekly job prints today. Unset keeps the current behaviour,
-  and `--json` now reports `orphan_total`.
+- `verify --fail-on-orphans` exits 1 while orphan rows exist (embeddings,
+  `vec_working`, `vec_episodes` and gists), so a backlog gates a cron job; the
+  weekly verify job now passes it. Without the flag the counts stay warnings.
 - `mnemosyne-lite doctor` (alias `status`) reports the lite store's declared
   lifecycle state — `missing`, `empty`, `legacy`, `current`, `newer`,
   `unrecognised`, `foreign`, `not-sqlite`, `locked` — plus the command that moves

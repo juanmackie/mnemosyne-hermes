@@ -93,7 +93,7 @@ fi
 JOBS=(
   "mnemosyne-backup|30 2 * * *|backup --keep 14|daily snapshot, verified, 14 retained"
   "mnemosyne-consolidate|20 21 * * *|consolidate|working -> episodic -> BEAM tiers"
-  "mnemosyne-verify|10 3 * * 0|verify --full|weekly full integrity check"
+  "mnemosyne-verify|10 3 * * 0|verify --full --fail-on-orphans|weekly full integrity check"
   "mnemosyne-hygiene|40 3 * * 0|hygiene|weekly noise audit, report only"
   "mnemosyne-compact|30 3 1 * *|compact|monthly VACUUM above freelist threshold"
   "mnemosyne-update-check|0 9 * * *|update-check|daily update check, notify only"

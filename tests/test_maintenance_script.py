@@ -671,13 +671,12 @@ def test_orphan_gists_are_reported_and_swept_idempotently(tmp_path):
     assert again.returncode == 0 and again.stdout.strip() == "", "second sweep is a quiet no-op"
 
 
-def test_orphan_gap_threshold_turns_the_backlog_into_a_failure(tmp_path):
-    """An orphan backlog is a warning until MNEMOSYNE_ORPHAN_GAP_ERROR says otherwise.
+def test_fail_on_orphans_turns_the_backlog_into_a_failure(tmp_path):
+    """An orphan backlog is a warning until --fail-on-orphans says otherwise.
 
     Out of the box the weekly job prints orphan counts and exits 0, so a store
     whose gists point at hundreds of deleted memories looks healthy to any cron
-    gate. The threshold makes that backlog failable without changing the
-    default, exactly as MNEMOSYNE_EMBEDDING_GAP_ERROR does for coverage.
+    gate. The flag makes that backlog failable without changing the default.
     """
     db = make_engine_db(tmp_path / "mnemosyne.db", embedded=200, consolidated=200)
     con = sqlite3.connect(db)
@@ -693,32 +692,12 @@ def test_orphan_gap_threshold_turns_the_backlog_into_a_failure(tmp_path):
     assert warned.returncode == 0, warned.stderr
     assert "3 orphan gists row(s)" in warned.stdout
 
-    at_threshold = run("verify", "--db-path", str(db), env={"MNEMOSYNE_ORPHAN_GAP_ERROR": "3"})
-    assert at_threshold.returncode == 1
-    assert "3 orphan row(s) total (>= MNEMOSYNE_ORPHAN_GAP_ERROR=3)" in at_threshold.stdout
+    gated = run("verify", "--db-path", str(db), "--fail-on-orphans")
+    assert gated.returncode == 1
+    assert "3 orphan row(s) total" in gated.stdout
 
-    above = run("verify", "--db-path", str(db), env={"MNEMOSYNE_ORPHAN_GAP_ERROR": "4"})
-    assert above.returncode == 0, above.stdout
-
-    as_json = run("verify", "--db-path", str(db), "--json", env={"MNEMOSYNE_ORPHAN_GAP_ERROR": "3"})
-    payload = json.loads(as_json.stdout)
-    assert payload["orphan_total"] == 3
-    assert as_json.returncode == 1
-
-
-def test_invalid_orphan_gap_threshold_is_ignored_not_obeyed(tmp_path):
-    """A malformed threshold stays a warning; it must never fail a run by accident."""
-    db = make_engine_db(tmp_path / "mnemosyne.db", embedded=200, consolidated=200)
-    con = sqlite3.connect(db)
-    con.execute("CREATE TABLE gists (id TEXT PRIMARY KEY, text TEXT, memory_id TEXT)")
-    con.execute("INSERT INTO gists (id, text, memory_id) VALUES ('gist-1', 't', 'gone-1')")
-    con.commit()
-    con.close()
-
-    for raw in ("not-a-number", "0", "-4"):
-        result = run("verify", "--db-path", str(db), env={"MNEMOSYNE_ORPHAN_GAP_ERROR": raw})
-        assert result.returncode == 0, (raw, result.stdout)
-        assert "ignoring MNEMOSYNE_ORPHAN_GAP_ERROR" in result.stderr
+    clean = make_engine_db(tmp_path / "clean.db", embedded=200, consolidated=200)
+    assert run("verify", "--db-path", str(clean), "--fail-on-orphans").returncode == 0
 
 
 def test_sweep_orphans_refuses_a_missing_database(tmp_path):

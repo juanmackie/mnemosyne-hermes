@@ -299,29 +299,6 @@ def embedding_gap_error() -> int | None:
     return value
 
 
-def orphan_gap_error() -> int | None:
-    """Total orphan-row count that must fail ``verify``, or None.
-
-    Orphans are rows whose owning memory is gone: embeddings, vector rows and
-    gists. They are pure waste, and an orphaned gist can still surface a memory
-    the user already deleted. Unset means "warn only": the weekly job prints the
-    count and the sweep command. Set it (e.g. ``50``) and an orphan backlog
-    fails the run instead of scrolling past in a log nobody reads.
-    """
-    raw = os.environ.get("MNEMOSYNE_ORPHAN_GAP_ERROR", "").strip()
-    if not raw:
-        return None
-    try:
-        value = int(raw)
-    except ValueError:
-        warn(f"ignoring MNEMOSYNE_ORPHAN_GAP_ERROR={raw!r}: not an integer")
-        return None
-    if value <= 0:
-        warn(f"ignoring MNEMOSYNE_ORPHAN_GAP_ERROR={raw!r}: must be positive")
-        return None
-    return value
-
-
 def _tables(con: sqlite3.Connection) -> set[str]:
     try:
         return {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -710,11 +687,6 @@ def telemetry_problems(telemetry: dict) -> list[str]:
     return problems
 
 
-def orphan_total(telemetry: dict) -> int:
-    """Sum every orphan count ``verify`` reports, across ``ORPHAN_LABELS``."""
-    return sum(int(telemetry.get(key) or 0) for key, _ in ORPHAN_LABELS)
-
-
 def engine_cmd(home: Path) -> list[str] | None:
     """Locate the engine CLI without importing it into this process.
 
@@ -913,13 +885,10 @@ def cmd_verify(args) -> int:
     if stats["wal_bytes"] > WAL_WARN_BYTES:
         problems.append(f"WAL is {stats['wal_bytes'] / 1024**2:.0f} MiB — checkpoint it")
     problems.extend(telemetry_problems(telemetry))
-    orphan_count = orphan_total(telemetry)
-    orphan_error = orphan_gap_error()
-    if orphan_error is not None and orphan_count >= orphan_error:
+    orphan_count = sum(int(telemetry.get(key) or 0) for key, _ in ORPHAN_LABELS)
+    if args.fail_on_orphans and orphan_count:
         problems.append(
-            f"{orphan_count} orphan row(s) total "
-            f"(>= MNEMOSYNE_ORPHAN_GAP_ERROR={orphan_error}) — run "
-            "`mnemosyne-maintain.py sweep-orphans`"
+            f"{orphan_count} orphan row(s) total — run `mnemosyne-maintain.py sweep-orphans`"
         )
         fatal = True
     if telemetry.get("embedding_model_mismatch"):
@@ -942,7 +911,6 @@ def cmd_verify(args) -> int:
                 {
                     **stats,
                     "integrity": result,
-                    "orphan_total": orphan_count,
                     "problems": problems,
                 },
                 indent=2,
@@ -1472,6 +1440,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--full", action="store_true", help="full integrity_check instead of quick_check"
     )
     verify.add_argument("--json", action="store_true")
+    verify.add_argument(
+        "--fail-on-orphans",
+        action="store_true",
+        help="exit 1 while orphan rows exist (default: warn only)",
+    )
 
     sub.add_parser(
         "consolidate", parents=[common], help="engine consolidation (tiers, dedup indexes)"
