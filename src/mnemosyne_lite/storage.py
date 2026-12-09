@@ -710,8 +710,9 @@ class PythonMemoryStorage:
             # the value just written, so with wal_autocheckpoint=0 nothing was
             # ever checkpointed until close() and the WAL grew unbounded
             # (281MB WAL next to a 36KB database, measured).
-            counter = getattr(self._local, "_checkpoint_counter", 0) + 1
-            self._state().checkpoint_counter = counter
+            state = self._state()
+            counter = state.checkpoint_counter + 1
+            state.checkpoint_counter = counter
             if counter % self.WAL_CHECKPOINT_INTERVAL != 0:
                 return
             wal = self.db_path + "-wal"
