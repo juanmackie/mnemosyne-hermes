@@ -167,6 +167,10 @@ def test_engine_commands_refuse_to_create_a_missing_database(tmp_path):
     assert not db.exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the engine stub is a POSIX shell script; Windows cannot exec it",
+)
 def test_consolidate_passes_all_sessions_to_the_engine_cli(tmp_path):
     """Fix 1: the daily job consolidates database-wide, not one session.
 

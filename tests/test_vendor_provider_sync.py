@@ -13,9 +13,17 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="vendor-provider-sync.sh is a POSIX shell script; Windows cannot exec it",
+)
 VENDOR = ROOT / "integrations" / "hermes-provider"
 PACKAGE = VENDOR / "hermes_memory_provider"
 MANIFEST = json.loads((VENDOR / "VENDORED_FROM.json").read_text(encoding="utf-8"))

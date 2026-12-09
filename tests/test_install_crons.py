@@ -17,6 +17,11 @@ import sys
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="install-crons.sh and its fake hermes are POSIX shell scripts",
+)
 SCRIPT = ROOT / "scripts" / "maintenance" / "install-crons.sh"
 
 FAKE_HERMES = """#!/usr/bin/env bash

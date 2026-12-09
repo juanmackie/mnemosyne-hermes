@@ -13,10 +13,16 @@ import hashlib
 import importlib.util
 import json
 import pathlib
+import sys
 
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the stub interpreter is a POSIX shell script; Windows cannot exec it",
+)
 GATE = ROOT / "scripts" / "check_mcp_engine.py"
 
 

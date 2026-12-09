@@ -108,8 +108,10 @@ jobs:
           uv venv --python ${{ matrix.python }} .venv
           if [[ -x .venv/bin/python ]]; then
             py="$PWD/.venv/bin/python"
+            echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
           else
             py="$PWD/.venv/Scripts/python.exe"
+            echo "$PWD/.venv/Scripts" >> "$GITHUB_PATH"
           fi
           echo "PYTHON_BIN=$py" >> "$GITHUB_ENV"
           # The pin comes from integrations/hermes-provider/pyproject.toml

@@ -111,13 +111,24 @@ _PATH_FREE_ACTIONS: dict[StoreState, tuple[str, ...]] = {
 }
 
 
+def _quote_path(path: str) -> str:
+    """Quote a path for the shell the suggested command will run in.
+
+    shlex quotes for a POSIX shell: on Windows it wraps a backslash path in
+    single quotes, which cmd.exe neither strips nor understands.
+    """
+    if os.name == "nt":
+        return f'"{path}"' if any(c.isspace() or c == '"' for c in path) else path
+    return shlex.quote(path)
+
+
 def next_actions_for(state: StoreState, path: str) -> tuple[str, ...]:
-    """Runnable next steps for this store; POSIX-shell quoting.
+    """Runnable next steps for this store, quoted for the local shell.
 
     The path is always spelled out: a hint that omitted `--db-path` would act on
     the default store while the report described a different one.
     """
-    base = f"mnemosyne-lite --db-path {shlex.quote(path)}"
+    base = f"mnemosyne-lite --db-path {_quote_path(path)}"
     store_actions: dict[StoreState, tuple[str, ...]] = {
         StoreState.MISSING: (f"{base} init",),
         StoreState.EMPTY: (f"{base} init",),

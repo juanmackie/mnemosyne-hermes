@@ -582,8 +582,12 @@ def scenario_fts_query_terms():
     """A corpus-wide filler term must not reach the FTS query."""
     from mnemosyne.core import beam as engine_beam
 
-    terms = {t.strip('"').casefold() for t in engine_beam._fts_query_terms(
-        "only the user asked about orion gateway")}
+    # The engine emits FTS5 tokens as `<term>"*` (prefix phrase syntax); strip
+    # the quoting and the prefix marker before comparing words.
+    terms = {
+        t.strip('"').removesuffix("*").strip('"').casefold()
+        for t in engine_beam._fts_query_terms("only the user asked about orion gateway")
+    }
     assert "only" not in terms, terms
     assert "user" not in terms, terms
     # Real content terms must survive the filter.
