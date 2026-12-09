@@ -150,9 +150,7 @@ def test_install_registers_seven_jobs_including_update_and_doctor_checks(crons):
         "mnemosyne-update-check",
         "mnemosyne-doctor-check",
     ]
-    schedules = {
-        line.split("|")[1]: line.split("|")[2] for line in state.read_text().splitlines()
-    }
+    schedules = {line.split("|")[1]: line.split("|")[2] for line in state.read_text().splitlines()}
     assert schedules["mnemosyne-update-check"] == "0 9 * * *"
     assert schedules["mnemosyne-doctor-check"] == "0 3 * * *"
 
@@ -216,16 +214,12 @@ def test_update_check_wrapper_normalizes_exit_10(crons, tmp_path):
     )
     update.chmod(0o755)
     wrapper = home / "scripts/mnemosyne-update-check.sh"
-    result = subprocess.run(
-        ["bash", str(wrapper)], capture_output=True, text=True, timeout=30
-    )
+    result = subprocess.run(["bash", str(wrapper)], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Update available" in result.stdout
 
     update.write_text("#!/usr/bin/env bash\necho 'boom' >&2\nexit 1\n", encoding="utf-8")
-    failed = subprocess.run(
-        ["bash", str(wrapper)], capture_output=True, text=True, timeout=30
-    )
+    failed = subprocess.run(["bash", str(wrapper)], capture_output=True, text=True, timeout=30)
     assert failed.returncode != 0
     assert "boom" in failed.stderr
 

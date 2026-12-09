@@ -1455,7 +1455,8 @@ class PythonMemoryStorage:
         """
         conn = self._conn()
         try:
-            sql, params = "SELECT COUNT(*) FROM memories", ()
+            sql: str = "SELECT COUNT(*) FROM memories"
+            params: tuple[str, ...] = ()
             if namespace:
                 sql, params = sql + " WHERE namespace = ?", (namespace,)
             return conn.execute(sql, params).fetchone()[0]

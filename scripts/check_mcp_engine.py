@@ -123,9 +123,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         actual = _sha256(target)
         if actual != expected:
-            failures.append(
-                f"{relative}: {actual[:8]} != manifest patched {expected[:8]}"
-            )
+            failures.append(f"{relative}: {actual[:8]} != manifest patched {expected[:8]}")
 
     if args.wrapper.is_file():
         failures.extend(_wrapper_adds_overlay(args.wrapper))
