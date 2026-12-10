@@ -556,7 +556,7 @@ def cmd_diagnostics(args):
     return report.exit_code
 
 
-def main(argv=None):
+def _build_parser():
     parser = argparse.ArgumentParser(
         prog="mnemosyne-lite",
         description="Mnemosyne lite CLI (standalone store; not a Hermes provider)",
@@ -564,10 +564,13 @@ def main(argv=None):
     parser.add_argument("--version", action="version", version=f"mnemosyne-lite {__version__}")
     parser.add_argument(
         "--db-path",
-        # None so resolve_db_path can consult and VALIDATE DATABASE_URL
-        # (passing the URL through as a path skipped the scheme check and
-        # produced a file literally named 'postgres://...').
-        default=(os.getenv("MNEMOSYNE_DB_PATH") or None),
+        # Always None here: resolve_db_path can then consult and VALIDATE
+        # DATABASE_URL (passing the URL through as a path skipped the scheme
+        # check and produced a file literally named 'postgres://...'), and
+        # main() applies MNEMOSYNE_DB_PATH after parsing, at call time. The
+        # parser is built once and cached (see _parser), so no default may
+        # capture the environment at build time.
+        default=None,
         help=f"SQLite database path (default: {DEFAULT_DB})",
     )
     parser.add_argument(
@@ -675,8 +678,31 @@ def main(argv=None):
         help="Report the store's state and next command (exit 0 ok, 1 attention, 2 blocked)",
     )
     p_doctor.set_defaults(func=cmd_doctor)
+    return parser
 
+
+# Building the parser costs ~45 ArgumentParser constructions (every
+# subparser), each probing gettext files and the terminal size, so repeated
+# in-process main() calls paid several milliseconds of stat calls per call.
+# The parser itself is stateless across parse_args calls (each call gets a
+# fresh namespace; every default below is immutable), so build it once.
+_PARSER: argparse.ArgumentParser | None = None
+
+
+def _parser() -> argparse.ArgumentParser:
+    global _PARSER
+    if _PARSER is None:
+        _PARSER = _build_parser()
+    return _PARSER
+
+
+def main(argv=None):
+    parser = _parser()
     args = parser.parse_args(argv)
+    if args.db_path is None:
+        # After parsing, at call time: MNEMOSYNE_DB_PATH ranks below an
+        # explicit --db-path and above DATABASE_URL (resolve_db_path).
+        args.db_path = os.getenv("MNEMOSYNE_DB_PATH") or None
     if not args.command:
         parser.print_help()
         return 1
