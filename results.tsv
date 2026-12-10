@@ -1,0 +1,5 @@
+experiment	commit	metric	status	description
+0	06026de	48.838	baseline	unmodified code; TMPDIR=/dev/shm (exec) PYTHON_BIN=root venv
+1	b59ce66	36.228	keep	dedup provider contract gates in test-all (pytest already collects same 89)
+2	321bd8e	32.919	keep	gate redact scans on substrings; bench 3x; 2nd run 40.133 load noise
+3	15d7f63	32.067	keep	cache CLI parser once + env db_path per call; min of 2 runs (35.907, 32.067), bench 7.0->3.7ms

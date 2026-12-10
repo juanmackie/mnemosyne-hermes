@@ -51,8 +51,9 @@ bash scripts/checks.sh           # repo gates (version drift)
 pre-commit run --all-files       # ruff, ruff format, mypy, shellcheck
 ```
 
-`./test-all.sh` runs the three provider gates first (they need no engine, no
-Hermes and no network), then pytest:
+`./test-all.sh` runs pytest once over `tests/`, which includes the provider
+gates (they need no engine, no Hermes and no network). The gate files also
+run standalone in a bare venv without pytest:
 
 ```bash
 python tests/test_vendored_provider.py   # snapshot hashes + declared patches

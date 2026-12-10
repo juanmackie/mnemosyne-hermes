@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Python test runner: the vendored-provider contract gates, then the unit suite.
+# Python test runner: one pytest run over tests/, which includes the
+# vendored-provider contract gates. Those gate files also run standalone
+# (python tests/test_vendored_provider.py) in a bare venv without pytest;
+# invoking them here as well executed the same 89 tests twice.
 # The retired adapter's API-key-dependent LLM tests are gone; current tests are
 # local/keyless. Any future LLM-marked lane must use the Hermes proxy first.
 #
@@ -50,16 +53,6 @@ if [[ ! -f pyproject.toml ]]; then
   exit 1
 fi
 
-run_contract_tests() {
-  printf '\n== Provider contract gates (vendored drift, loader, db path, engine contract) ==\n'
-  "$PYTHON_BIN" tests/test_vendored_provider.py
-  "$PYTHON_BIN" tests/test_engine_patches.py
-  "$PYTHON_BIN" tests/test_provider_loader.py
-  "$PYTHON_BIN" tests/test_provider_db_path.py
-  "$PYTHON_BIN" tests/test_provider_engine_contract.py
-  "$PYTHON_BIN" tests/test_engine_backup_roundtrip.py
-}
-
 run_non_llm_tests() {
   printf '\n== Python unit tests ==\n'
   # Coverage when pytest-cov is present (CI installs it); the suite is the
@@ -76,7 +69,6 @@ run_non_llm_tests() {
   fi
 }
 
-run_contract_tests
 run_non_llm_tests
 
 if [[ "$SKIP_LLM" == true ]]; then
