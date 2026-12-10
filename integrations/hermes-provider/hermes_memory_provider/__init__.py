@@ -3142,13 +3142,28 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 "MNEMOSYNE_RECALL_CORRECTION_PRIORITY",
                 "MNEMOSYNE_LABEL_STRICT_ABSTAIN",
                 "MNEMOSYNE_RECALL_CONFIDENCE_ENABLED",
+                # LOCAL PATCH: P70 engine weight envs and the author fallback
+                # resolve inside the bank recall when the profile leaves the
+                # weights unset, so they are render inputs. The temporal
+                # halflife env is unreachable here: the profile always passes
+                # a concrete halflife.
+                "MNEMOSYNE_VEC_WEIGHT",
+                "MNEMOSYNE_FTS_WEIGHT",
+                "MNEMOSYNE_IMPORTANCE_WEIGHT",
+                "MNEMOSYNE_AUTHOR_ID",
             )
         )
         query_digest = hashlib.sha256(query.encode("utf-8", errors="replace")).hexdigest()
+        # LOCAL PATCH: P70 the closable open-loops gate (P68) decides whether
+        # the open-loops block is rendered, so tool exposure is a render input.
+        try:
+            open_loops_closable = bool(self.has_tool("mnemosyne_task_progress"))
+        except Exception:
+            open_loops_closable = False
         return (
             query_digest, str(session_id), repr(profile), db_path, runtime_visibility,
             tuple(source_revisions), render_knobs,
-            str(owner_id or ""), data_version, local_changes,
+            str(owner_id or ""), data_version, local_changes, open_loops_closable,
         )
 
     # LOCAL PATCH: P23 diagnostics expose aggregate counts and timings only.

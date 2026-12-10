@@ -904,3 +904,14 @@ doctor hash audit is unavailable. Regression coverage is in
 | Behaviour | An open loop without a due date is skipped once its last known timestamp (`updated_at`, then `valid_from`, then metadata `last_updated`, then `created_at`; converted to UTC when tz-aware) is older than `MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS` (default 30). `0`, `off`, `false`, `no`, `none` or `disabled` turns the filter off; a negative value clamps to 0; an invalid value warns and falls back to 30. Any loop with a valid due date is kept regardless of age (overdue, due today or future), and a loop with no parsable timestamp is kept fail-safe. `_open_loop_due` now requires a real calendar date. No cleanup, deletion or store mutation: the row stays, only its injection stops. The new knob is part of the prefetch cache key. |
 | Verification | `tests/test_provider_prefetch.py` covers stale vs active vs exact-boundary loops, all-stale returning `""`, dated loops surviving the window, invalid due dates not exempting a stale loop, timestamp precedence and fallback, the missing-timestamp fail-safe, the window values, and cache-key invalidation. `python tests/test_vendored_provider.py` gates the snapshot hash. |
 | Upstream | Not sent. |
+
+### P70 — prefetch cache key observes engine weight/author envs and the open-loops tool gate
+
+| | |
+| --- | --- |
+| File | `hermes_memory_provider/__init__.py` (`_prefetch_cache_key`) |
+| Date | 2026-12-10 |
+| Reason | P33/P54/P63/P69 each added cache-key knobs after a stale-cache defect. Enumeration of the render path found live inputs still absent: `MNEMOSYNE_VEC_WEIGHT`, `MNEMOSYNE_FTS_WEIGHT` and `MNEMOSYNE_IMPORTANCE_WEIGHT` (the engine resolves them when the profile leaves weights unset, which `_prefetch_bank` does by default), `MNEMOSYNE_AUTHOR_ID` (the author fallback in `_prefetch_bank`), and the P68 `has_tool("mnemosyne_task_progress")` closable gate. Toggling any of them served a stale cached prefetch. `MNEMOSYNE_TEMPORAL_HALFLIFE_HOURS` was checked and is unreachable here: the profile always passes a concrete halflife. |
+| Behaviour | `render_knobs` gains the four env vars; the key gains an `open_loops_closable` bool (a failing tool check keys as `False`, matching the gate's fail-safe). No rendered block changes when the env vars are unset: only cache partitioning widens, so no previously-correct hit can become a wrong hit. |
+| Verification | `tests/test_provider_prefetch.py::test_prefetch_cache_key_observes_engine_guard_and_confidence_flags` now toggles the four env vars (red before: 10 keys collapsed to 6 distinct; removing `MNEMOSYNE_VEC_WEIGHT` from the key turns it red again) and `test_prefetch_cache_key_observes_open_loops_tool_gate` toggles and raises `has_tool`. `python tests/test_vendored_provider.py` gates the snapshot hash. |
+| Upstream | Not sent. |

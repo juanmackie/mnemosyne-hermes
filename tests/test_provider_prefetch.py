@@ -484,6 +484,12 @@ def test_prefetch_cache_key_observes_engine_guard_and_confidence_flags():
             {"MNEMOSYNE_RECALL_CORRECTION_PRIORITY": "1"},
             {"MNEMOSYNE_LABEL_STRICT_ABSTAIN": "0"},
             {"MNEMOSYNE_RECALL_CONFIDENCE_ENABLED": "1"},
+            # LOCAL PATCH: P70 engine weight envs and author fallback are
+            # render inputs when the profile leaves weights unset.
+            {"MNEMOSYNE_VEC_WEIGHT": "0.9"},
+            {"MNEMOSYNE_FTS_WEIGHT": "0.1"},
+            {"MNEMOSYNE_IMPORTANCE_WEIGHT": "0.7"},
+            {"MNEMOSYNE_AUTHOR_ID": "other-author"},
         ):
             with patch.dict(os.environ, env, clear=False):
                 keys.append(instance._prefetch_cache_key("query", "session-a", profile))
@@ -1000,6 +1006,30 @@ def test_prefetch_cache_key_observes_open_loops_max_age():
         assert len(set(keys)) == len(keys), (
             "each staleness window must produce a distinct cache key"
         )
+    finally:
+        beam.conn.close()
+
+
+def test_prefetch_cache_key_observes_open_loops_tool_gate():
+    beam = RecallBeam(rows=[_row()])
+    instance = _provider(beam)
+    profile = provider_mod._resolve_profile("general")
+    try:
+        instance.has_tool = lambda _name: False
+        without_tool = instance._prefetch_cache_key("query", "session-a", profile)
+        instance.has_tool = lambda _name: True
+        with_tool = instance._prefetch_cache_key("query", "session-a", profile)
+        assert with_tool is not None and without_tool is not None
+        assert with_tool != without_tool, (
+            "closable open-loops gate must produce a distinct cache key"
+        )
+
+        def _raising_has_tool(_name):
+            raise RuntimeError("tool config unavailable")
+
+        instance.has_tool = _raising_has_tool
+        gated = instance._prefetch_cache_key("query", "session-a", profile)
+        assert gated == without_tool, "a failing tool check must key as not closable"
     finally:
         beam.conn.close()
 

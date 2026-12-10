@@ -17,9 +17,9 @@
   },
   "files": {
     "hermes_memory_provider/__init__.py": {
-      "sha256": "_ZP4B4EpFIzcYWVZnLH_3KKd9LDD9bjrU2jUuVah1Ho",
-      "bytes": 321536,
-      "lines": 6746
+      "sha256": "argcFLeV_tLPFuKVN63tmUxNj_l3NiuRzowLdV0Zjw8",
+      "bytes": 322386,
+      "lines": 6761
     },
     "hermes_memory_provider/audit.py": {
       "sha256": "D9GLkqzg6Nd--AdouH1YIe731WhXpFwvgZEKgGRcAdg",
@@ -126,7 +126,8 @@
       "P58 prefetch relative adjusted-score floor (min_relative_score=0.45) drops weak trailing distractors",
       "P59 opt-in multi-signal recall confidence verdict (MNEMOSYNE_RECALL_CONFIDENCE_ENABLED) and content-free per-band diagnostics",
       "P62 recent-session continuity: up to two newest session user rows are injected when they share a meaningful token with the query or clear the 0.45 cosine gate; global rows excluded, no second model call, every knob in the prefetch cache key",
-      "P69 stale open loops expire from prefetch after MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS (default 30; 0 disables): undated loops older than the window are skipped, due-dated loops are always kept, malformed due dates no longer exempt a stale loop"
+      "P69 stale open loops expire from prefetch after MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS (default 30; 0 disables): undated loops older than the window are skipped, due-dated loops are always kept, malformed due dates no longer exempt a stale loop",
+      "P70 prefetch cache key observes MNEMOSYNE_VEC_WEIGHT/FTS_WEIGHT/IMPORTANCE_WEIGHT and MNEMOSYNE_AUTHOR_ID env fallbacks (profile-unset weights resolve in the engine) plus the P68 closable open-loops tool gate; temporal-halflife env checked unreachable (profile always passes a concrete halflife)"
     ],
     "hermes_memory_provider/cli.py": [
       "P4 doctor names the required engine and the install command on failure",
