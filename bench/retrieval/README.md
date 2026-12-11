@@ -168,6 +168,43 @@ mandatory there (see [docs/levelup/C_embeddings.md](../../docs/levelup/C_embeddi
 Read MRR and `empty` per arm. Latency and RSS are recorded, but the fixture is
 177 rows, so they are smoke numbers, not a capacity claim.
 
+## Metric hierarchy (quality-primary)
+
+Keep decisions use this order; a lower tier never buys back a higher one.
+
+1. **Vetoes.** A candidate returned for an absent fact
+   (`unanswerable_false_assertion_rate` — a downstream false assertion starts
+   here, though the bench cannot see the downstream reader), a cross-tenant
+   leak, or any change to a sealed heldout split. Any veto fails the run
+   regardless of MRR.
+2. **Primary quality**, on dev and paraphrase only while iterating: recall
+   (Hit@5) and ranking (MRR), precision among returned rows
+   (`precision_proxy_returned`, hits / returned on single-target fixtures),
+   paraphrase robustness (the lexical-to-paraphrase gap), and abstention on
+   unanswerable queries.
+3. **Constraint only.** Latency and peak RSS are recorded smoke numbers on a
+   177-row corpus. They gate gross regressions; they never justify a quality
+   trade.
+
+Heldout splits stay sealed during iteration. At 27 queries each they are
+underpowered (<64): treat any future heldout read as one paired check, not
+a tuning signal, and retire any case that was seen during iteration.
+
+## Growing the fixtures with synthetic data (spec, not yet executed)
+
+Only after the positive/abstention controls pass on the current fixtures:
+generate new episodic memories with templated entities, values and phrasings
+disjoint from every existing split, each labelled `synthetic: true` with its
+generating template id. Pair each memory with an exact and a paraphrase
+query with a known target, plus absent-fact queries whose near-miss
+neighbours are in the corpus deliberately. Dedupe by hash of normalised
+query text, target substring and corpus content against all existing splits
+including the heldouts — hash comparison only, so sealed queries are never
+read or tuned on. Seal a new split only at >=64 cases, reported with paired
+repeats. Grow dev/paraphrase first for iteration; never generate training or
+tuning data from heldout rows, and do not fine-tune embeddings on synthetic
+data without a separate owner decision.
+
 ## Limits
 
 - The corpus is synthetic and small: 177 rows, 4-10 queries per category. One

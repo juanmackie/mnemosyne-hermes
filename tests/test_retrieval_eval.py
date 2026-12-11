@@ -263,7 +263,14 @@ def test_summary_scores_answerable_queries_and_abstention_separately():
     assert report["empty"] == 1
     assert report["unanswerable_queries"] == 2
     assert report["unanswerable_abstained"] == 1
-    assert "abstention: 1/2" in run_eval.format_report("paraphrase", report)
+    # One absent fact abstained, one returned a candidate: the veto proxy.
+    assert report["unanswerable_false_assertion"] == 1
+    assert report["unanswerable_false_assertion_rate"] == 0.5
+    # Both answerable queries hit in the returned rows: 2 hits / 6 returned.
+    assert report["precision_proxy_returned"] == 2 / 6
+    formatted = run_eval.format_report("paraphrase", report)
+    assert "abstention: 1/2" in formatted
+    assert "false-assertion candidates: 1/2" in formatted
 
 
 def test_summary_of_an_all_answerable_split_is_unchanged():

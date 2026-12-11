@@ -124,3 +124,23 @@ floor dominates and dense recall adds nothing, consistent with the
 embedding models; the reindex decision stays on the BEIR scifact bake-off
 (bge-base winner) pending a staging A/B on a real memory corpus. Raw artifact:
 `bench/retrieval/retrieval_embeddings_ab_results.json`.
+
+## Quality-primary audit (2026-12-11, local, branch `loop/mnemosyne-quality-retrieval`)
+
+Heldout_a/b stayed sealed (27 queries each, underpowered); only dev and
+paraphrase were replayed, lexical path, engine 3.15.1.
+
+| Split | Queries | Hit@1 | Hit@5 | MRR | Precision (hits/returned) | Abstention |
+| --- | --- | --- | --- | --- | --- | --- |
+| dev | 27 | 0.6296 | 0.9630 | 0.7654 | 0.2364 | n/a (no unanswerable rows) |
+| paraphrase | 37 (32 answerable) | 0.3438 | 0.9688 | 0.5646 | 0.2246 | 1/5 |
+
+Controls: known-fact paraphrase/exact queries retrieved at rank 1 (3/3);
+absent-fact queries returned an unrelated candidate in 2/3 probes and 4/5
+paraphrase unanswerable rows (`unanswerable_false_assertion_rate` 0.80).
+That is the one hierarchy gap found: the harness reported abstention but
+no false-assertion headline and no precision. `summarize()` now reports
+both; no threshold was tuned on the 5-row unanswerable set. Dev MRR here
+(0.7654) differs from the candidate table above (0.7438) because this run
+used the installed 3.15.1 engine in `.auto/verify-venv`, not a rebuilt
+patched wheel — ranking claims still need the rebuild procedure above.
