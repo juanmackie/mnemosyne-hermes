@@ -1941,3 +1941,33 @@ def test_sleep_coverage_rejects_fabricated_numbers_and_dropped_negations():
         "我住在东京",
         allow_paraphrase=True,
     )
+
+
+def _assert_consolidation_encodings_agree(provider):
+    """The worker state is stored three ways; they must never diverge.
+
+    `_consolidation_running`, `_consolidation_status["running"]` and
+    `_consolidation_status["state"]` are updated at several sites under the
+    lifecycle lock. This pins the invariant at quiescent points so a future
+    edit that updates one encoding but not the others fails here first.
+    """
+    status = provider._consolidation_status_snapshot()
+    assert provider._consolidation_running == status["running"]
+    assert provider._consolidation_running == (status["state"] == "running")
+    assert provider._consolidation_stopping == status["stopping"]
+
+
+def test_consolidation_status_encodings_agree_at_rest_and_while_running(monkeypatch):
+    provider = _provider(_Beam(session_id="session-encodings"))
+    _assert_consolidation_encodings_agree(provider)
+    started, release, _workers = _install_gated_sleep(monkeypatch, provider)
+    try:
+        provider._maybe_auto_sleep()
+        assert started.wait(2), "auto-sleep worker did not start"
+        _assert_consolidation_encodings_agree(provider)
+        assert provider._consolidation_running is True
+    finally:
+        release.set()
+        _join_consolidation(provider)
+    _assert_consolidation_encodings_agree(provider)
+    assert provider._consolidation_status["state"] == "succeeded"
