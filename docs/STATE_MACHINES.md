@@ -16,6 +16,7 @@ observability map below says how to see each one without reading the source.
 | --- | --- |
 | Lite store state | `mnemosyne-lite doctor --format json` |
 | Lite store internals | `mnemosyne-lite diagnostics --format json` |
+| Lite WAL drain | the same diagnostics (`wal` flag); the drain itself has no report — see below |
 | Lite turn capture | the `mnemosyne_sync_turn` result: `status` + `reason` |
 | Lite MCP server | the JSON-RPC reply; `isError` separates "no match" from "store broken" |
 | Provider install / deployment | `./install.sh --dry-run`, then `hermes mnemosyne doctor --no-fix` |
@@ -84,6 +85,30 @@ connections' commits invalidate cached search results through SQLite's
 `data_version`; local changes use `total_changes`. Access counts are explicitly
 best effort. A remember retry is not an idempotency mechanism: repeating a
 successful call creates another memory.
+
+## Lite WAL drain and writer fold
+
+The checkpoint is split across two actors that must not compete. The drain
+thread copies WAL frames back into the database file (PASSIVE only, never a
+reset) while writes continue. The writing connection performs the reset. The
+writer's fold is the hard bound; the drain only moves work off the write path.
+
+| State | Event | Next state / effect |
+| --- | --- | --- |
+| No drain thread | First committed write (`_note_write`) | Drain starts lazily; a read-only store never spawns it |
+| Drain running | ≥16 writes since last pass and 4 MiB ≤ WAL < 20 MiB | One PASSIVE copy pass on a short-lived connection (busy timeout 0) |
+| Drain running | PASSIVE pass reports busy | Back off by one write slice; do not spin |
+| Drain running | Writer sets `_fold_now` | Drain stands down before its next pass |
+| Folding (writer) | Writer folds | PASSIVE residual on own connection, then TRUNCATE re-issued while busy, up to a 10 s deadline |
+| Folding | Deadline expires | Log stays where it was; next write re-tests the size |
+| Drain running | `close()` | Signal stop, wake, join up to 30 s; daemon thread cannot wedge exit |
+
+Guards: `_drain_guard` double-checks thread creation. `_stop_drain` clears the
+thread fields before joining, so a write racing `close()` can start a fresh
+drain on a closing store; no test establishes that interleaving safe. The
+signal is cleared before the write counter is read, so a write landing during
+a pass is not slept through. See `_drain_wal`, `_fold`, `_maybe_checkpoint`
+in `src/mnemosyne_lite/storage.py`.
 
 ## Lite sync turn
 
