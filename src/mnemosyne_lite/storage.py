@@ -191,7 +191,7 @@ class PythonMemoryStorage:
         self._init_schema_resilient()
 
     @classmethod
-    def validate_existing_file(cls, db_path: str) -> tuple[str, int]:
+    def validate_existing_file(cls, db_path: str) -> tuple[StoreState, int]:
         """Classify an existing database without changing its bytes.
 
         Restore uses this before replacing a destination. Constructing a normal
@@ -899,8 +899,8 @@ class PythonMemoryStorage:
             self._recall_cache.clear()
         self._maybe_checkpoint()
 
-    def _classify_schema(self, conn: sqlite3.Connection) -> tuple[str, int]:
-        """Return ('fresh' | 'ours', user_version) for this file, or raise.
+    def _classify_schema(self, conn: sqlite3.Connection) -> tuple[StoreState, int]:
+        """Return (state, user_version) for this file, or raise.
 
         All policy lives in `state.classify_connection`; this method only turns
         a blocked report into the exception the caller expects, so the open path
@@ -923,8 +923,7 @@ class PythonMemoryStorage:
             raise sqlite3.OperationalError(report.sqlite_error or report.detail)
         if report.severity is Severity.BLOCKED:
             raise StorageSchemaError(report.detail)
-        kind = "fresh" if report.state is StoreState.EMPTY else "ours"
-        return kind, int(report.schema_version or 0)
+        return report.state, int(report.schema_version or 0)
 
     def _remove_content_lower(self, conn: sqlite3.Connection) -> None:
         """Rebuild the table without relying on SQLite's DROP COLUMN parser.
@@ -959,9 +958,9 @@ class PythonMemoryStorage:
         """
         init_conn = self._connect(self.CLASSIFY_BUSY_TIMEOUT_MS)
         try:
-            kind, classified_version = self._classify_schema(init_conn)
+            state, classified_version = self._classify_schema(init_conn)
             migration_actions = actions_from(classified_version)
-            if kind == "ours" and classified_version < self.SCHEMA_VERSION:
+            if state is StoreState.LEGACY:
                 backup_path = f"{self._migration_backup_base}.pre-v3.{time.time_ns()}.bak"
                 backup_conn = sqlite3.connect(backup_path)
                 try:
