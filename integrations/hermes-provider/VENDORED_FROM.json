@@ -62,9 +62,9 @@
       "lines": 153
     },
     "hermes_memory_provider/source_check.py": {
-      "sha256": "zwaHeRhBYTd_BK83E18eD0hV_7LQoH18id262Xk3lq8",
-      "bytes": 9050,
-      "lines": 164
+      "sha256": "uFDXpMFQwDe-V_tOaIw17-4l1QcIFHnADoIbdBuuKQ4",
+      "bytes": 9205,
+      "lines": 168
     },
     "hermes_memory_provider/review_ledger.py": {
       "sha256": "QoxBOffq7GaSfvQEQ7NRKaFy5FTmOPIba6dmyHf-zyY",
@@ -169,7 +169,8 @@
     ],
     "hermes_memory_provider/source_check.py": [
       "P41 one-memory source checking with exact-quote citations and proposal-only output",
-      "P43 validate provenance-backed references from snapshots"
+      "P43 validate provenance-backed references from snapshots",
+      "P71 verdict validated against review_ledger.VERDICTS (single table) instead of a duplicated literal tuple in source_check.py"
     ],
     "hermes_memory_provider/review_ledger.py": [
       "P42 content-free local review ledger with verified outcomes, pending lists and exact-replacement supersession; no memory text, transcript text, quotes or replacements"

@@ -915,3 +915,14 @@ doctor hash audit is unavailable. Regression coverage is in
 | Behaviour | `render_knobs` gains the four env vars; the key gains an `open_loops_closable` bool (a failing tool check keys as `False`, matching the gate's fail-safe). No rendered block changes when the env vars are unset: only cache partitioning widens, so no previously-correct hit can become a wrong hit. |
 | Verification | `tests/test_provider_prefetch.py::test_prefetch_cache_key_observes_engine_guard_and_confidence_flags` now toggles the four env vars (red before: 10 keys collapsed to 6 distinct; removing `MNEMOSYNE_VEC_WEIGHT` from the key turns it red again) and `test_prefetch_cache_key_observes_open_loops_tool_gate` toggles and raises `has_tool`. `python tests/test_vendored_provider.py` gates the snapshot hash. |
 | Upstream | Not sent. |
+
+### P71 — verdict set single-sourced from the review ledger
+
+| | |
+|---|---|
+| File | `hermes_memory_provider/source_check.py` (`_validate_judgment`, import) |
+| Date | 2026-12-11 |
+| Reason | The judgment verdicts (`supported`/`contradicted`/`insufficient`) were written twice: as `VERDICTS` in `review_ledger.py` and as a literal tuple in `source_check.py`. Nothing connected the two, so adding or renaming a verdict in one place would silently desynchronise what the checker accepts from what the ledger records. |
+| Behaviour | `_validate_judgment` now validates against `review_ledger.VERDICTS`, imported at module top. The accepted set is unchanged; no verdict, reason, replacement or citation rule changes. |
+| Verification | `tests/test_provider_source_check.py` and `tests/test_provider_review_ledger.py` pass; `python tests/test_vendored_provider.py` gates the snapshot hash. |
+| Upstream | Not sent. |

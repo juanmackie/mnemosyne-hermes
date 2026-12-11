@@ -9,6 +9,10 @@ from typing import Any, Callable
 
 from .evidence import EvidenceError, _identifier, source_reference
 
+# LOCAL PATCH: P71 validate verdicts against review_ledger.VERDICTS, the one
+# table both modules share, instead of a second literal tuple that can drift.
+from .review_ledger import VERDICTS
+
 # LOCAL PATCH: P41 no store, transcript discovery, model registry changes, or
 # mutation path. Evidence is explicit, bounded, and never authenticated here.
 MAX_FILE_BYTES = 100_000
@@ -84,7 +88,7 @@ def _validate_judgment(text: Any, bundle: dict[str, Any], original: str) -> dict
     if set(result) != {"verdict", "reason", "replacement", "citations"}:
         raise EvidenceError("Source checker returned an invalid judgment schema")
     verdict = result["verdict"]
-    if verdict not in ("supported", "contradicted", "insufficient") or not _nonempty(result["reason"], 2000):
+    if verdict not in VERDICTS or not _nonempty(result["reason"], 2000):
         raise EvidenceError("Source checker returned an invalid verdict or reason")
     replacement = result["replacement"]
     if verdict == "contradicted":
