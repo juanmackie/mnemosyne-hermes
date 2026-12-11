@@ -134,6 +134,27 @@ Add tests where the behaviour lives:
 | Provider loader / registration | `tests/test_provider_loader.py` |
 | Provider DB path and doctor checks | `tests/test_provider_db_path.py` |
 | The vendored snapshot | `tests/test_vendored_provider.py` |
+| Lite store lifecycle states (`state.py`) | `tests/test_lite_state.py` |
+| Access-count flush / transaction safety | `tests/test_access_transaction.py` |
+| Lite restore into a live store | `tests/test_restore_live.py` |
+| Lite describe / recall cards | `tests/test_lite_describe_cards.py` |
+| Provider consolidation worker | `tests/test_provider_consolidation.py` |
+| Provider prefetch + cache | `tests/test_provider_prefetch.py` |
+| Pending approval writes | `tests/test_provider_pending.py` |
+| Provider lifecycle (init/shutdown) | `tests/test_provider_lifecycle.py` |
+| Audit log | `tests/test_provider_audit.py` |
+| Review ledger | `tests/test_provider_review_ledger.py` |
+| Evidence snapshots / source checking | `tests/test_provider_evidence.py`, `tests/test_provider_source_check.py` |
+| Engine-backed tool contract | `tests/test_provider_engine_contract.py` (skips without the engine; strict with `--require-engine`) |
+| Engine patches / engine backup roundtrip | `tests/test_engine_patches.py`, `tests/test_engine_backup_roundtrip.py` |
+| Doctor patch repair / freshness | `tests/test_doctor_patch_repair.py`, `tests/test_provider_doctor_freshness.py` |
+| Provider profiles | `tests/test_provider_profiles.py` |
+| Installer (bash / PowerShell parity) | `tests/test_install.py`, `tests/test_install_powershell.py` |
+| Updater (`scripts/update.sh`) | `tests/test_update.py` |
+| Maintenance script / cron registration | `tests/test_maintenance_script.py`, `tests/test_install_crons.py` |
+| SIM ledger (`scripts/sim.py`) | `tests/test_sim_ledger.py` |
+| Scorecard gate | `tests/test_scorecard.py` |
+| Engine recall/vector lanes, bench evals, upstream-drift workflows, vendor sync | `tests/test_engine_*.py`, `tests/test_*eval*.py`, `tests/test_upstream_drift*.py`, `tests/test_vendor_provider_sync.py`, `tests/test_rehearsal.py`, `tests/test_mnemobench_phase0.py`, `tests/test_test_runner.py` |
 
 Prefer a test that drives the real path (the CLI through `cli.main(argv)`, the
 server through `serve()` with real streams) over one that re-implements it.
