@@ -247,19 +247,33 @@ def summarize(rows: list[dict]) -> dict:
     ranks = [row["rank"] for row in answerable]
     latencies = [row["latency_ms"] for row in rows]
     scored = len(answerable)
+    hits_at_5 = sum(rank is not None and rank <= 5 for rank in ranks)
+    returned = sum(row["count"] for row in answerable)
     out = {
         "queries": len(rows),
         "hit1": sum(rank == 1 for rank in ranks) / scored if scored else 0.0,
-        "hit5": sum(rank is not None and rank <= 5 for rank in ranks) / scored if scored else 0.0,
+        "hit5": hits_at_5 / scored if scored else 0.0,
         "mrr": sum((1.0 / rank) if rank else 0.0 for rank in ranks) / scored if scored else 0.0,
+        # Single-target fixtures make precision@5 a constant multiple of
+        # hit@5. The discriminating proxy is hits among rows actually
+        # returned: it counts the noise a downstream reader must filter.
+        "precision_proxy_returned": hits_at_5 / returned if returned else 0.0,
         "latency_p50_ms": statistics.median(latencies) if latencies else 0.0,
         "latency_p95_ms": percentile(latencies, 0.95),
         "empty": sum(row["count"] == 0 for row in rows),
         "by_category": {},
     }
     if unanswerable:
+        abstained = sum(row["count"] == 0 for row in unanswerable)
         out["unanswerable_queries"] = len(unanswerable)
-        out["unanswerable_abstained"] = sum(row["count"] == 0 for row in unanswerable)
+        out["unanswerable_abstained"] = abstained
+        # Veto proxy, not a measured assertion: a candidate returned for an
+        # absent fact is where a downstream false assertion starts. The
+        # bench cannot see the downstream reader, so this is an upper bound.
+        out["unanswerable_false_assertion"] = len(unanswerable) - abstained
+        out["unanswerable_false_assertion_rate"] = out["unanswerable_false_assertion"] / len(
+            unanswerable
+        )
     for category in sorted({row["category"] for row in rows}):
         subset = [row for row in rows if row["category"] == category]
         cranks = [row["rank"] for row in subset]
@@ -286,6 +300,11 @@ def format_report(name: str, report: dict) -> str:
         lines.append(
             f"  abstention: {report['unanswerable_abstained']}"
             f"/{report['unanswerable_queries']} unanswerable queries returned nothing"
+        )
+        lines.append(
+            f"  false-assertion candidates: {report['unanswerable_false_assertion']}"
+            f"/{report['unanswerable_queries']} unanswerable queries returned a candidate"
+            f" (rate={report['unanswerable_false_assertion_rate']:.4f})"
         )
     return "\n".join(lines)
 
