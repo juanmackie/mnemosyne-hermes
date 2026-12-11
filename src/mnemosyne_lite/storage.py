@@ -1,13 +1,25 @@
-"""
-Python-native memory storage backend.
+"""Python-native memory storage backend for the lite store.
 
-Replaces the Rust CLI subprocess approach with direct SQLite access.
-Provides async-compatible storage for Mnemosyne memories.
+Direct SQLite access (stdlib sqlite3, no external dependencies). This
+replaced a Rust CLI subprocess approach. There is no async code: calls block
+on SQLite. One connection is cached per thread in `records.ThreadState`;
+concurrent access relies on WAL mode and a busy timeout, not on opening a
+connection per operation.
 
-Uses sqlite3 from stdlib — no external dependencies needed.
+Sections, by symbol — load only the section you change:
 
-Thread-safe: each operation opens its own connection (SQLite constraint).
-For concurrent access, use WAL mode and external locking.
+- Connection/thread state: `_connect`, `_configure`, `_conn`, `_state`, `close`
+- Classification adapter: `_classify_schema` (policy in `state.py`),
+  `validate_existing_file`
+- Schema init/migration: `_init_schema`, `_init_schema_resilient`,
+  `_remove_content_lower`
+- WAL drain/fold: `_ensure_drain`, `_drain_wal`, `_fold`, `_maybe_checkpoint`
+- Access accounting: `_record_access`, `_flush_accesses`, `_pending`
+- Recall/search: `recall`, `_recall_fulltext`, `_recall_substring`,
+  `list_memories`, `count`, `count_matching`
+- Writes: `remember`, `find_sync_turn`
+- Dedup maintenance: `consolidate`
+- Diagnostics data: `describe`
 """
 
 import contextlib
