@@ -26,11 +26,15 @@ Run with:
     MNEMOSYNE_REQUIRE_ENGINE=1 python tests/test_engine_mcp_tools_list.py
 """
 
+import contextlib
 import json
 import os
+import queue
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 
 REQUIRE_ENGINE = os.environ.get("MNEMOSYNE_REQUIRE_ENGINE", "0") == "1"
 
@@ -101,6 +105,86 @@ def _require_engine_server():
     return None
 
 
+def _run_session(server_path, tmp, requests, expected_ids):
+    """Drive one stdio session like a real MCP client: send, then read.
+
+    The previous harness used ``subprocess.run(input=payload)``, which
+    writes every request and immediately closes stdin. The SDK server
+    can then finish its read loop and cancel in-flight handlers before
+    they answer, so responses went missing at random points (tools/list
+    itself, then remember/recall canonical probes) on CI and locally.
+    A real client waits for each response before closing the stream.
+    Here reader threads queue stdout/stderr lines while the caller waits
+    for every expected id, and only then is stdin closed.
+    """
+    env = {
+        **os.environ,
+        "MNEMOSYNE_DATA_DIR": os.path.join(tmp, "_engine_data"),
+        "MNEMOSYNE_EMBEDDINGS_OFF": "1",
+        "HERMES_HOME": tmp,
+    }
+    proc = subprocess.Popen(
+        [server_path, "mcp"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        text=True,
+    )
+    lines: queue.Queue = queue.Queue()
+    stderr_lines: list[str] = []
+
+    def drain_stdout() -> None:
+        for line in proc.stdout:
+            lines.put(line)
+        lines.put(None)
+
+    def drain_stderr() -> None:
+        for line in proc.stderr:
+            stderr_lines.append(line)
+
+    threading.Thread(target=drain_stdout, daemon=True).start()
+    threading.Thread(target=drain_stderr, daemon=True).start()
+    try:
+        proc.stdin.write("".join(json.dumps(r) + "\n" for r in requests))
+        proc.stdin.flush()
+        responses = {}
+        deadline = time.monotonic() + 120
+        while sum(i in responses for i in expected_ids) < len(expected_ids):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                line = lines.get(timeout=remaining)
+            except queue.Empty:
+                break
+            if line is None:
+                break
+            if not line.strip():
+                continue
+            message = json.loads(line)
+            if "id" in message:
+                responses[message["id"]] = message
+        missing = [i for i in expected_ids if i not in responses]
+        if missing:
+            raise AssertionError(
+                f"no response for ids {missing} before server exit/timeout; "
+                f"stderr tail: {''.join(stderr_lines)[-2000:]}"
+            )
+    finally:
+        with contextlib.suppress(Exception):
+            proc.stdin.close()
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+    assert proc.returncode == 0, (
+        f"mnemosyne mcp exited {proc.returncode}: {''.join(stderr_lines)[-2000:]}"
+    )
+    return responses, "".join(stderr_lines)
+
+
 def _run_mcp_session(server_path, tmp):
     """Start ``mnemosyne mcp`` (stdio) on a temp store and return responses.
 
@@ -110,12 +194,6 @@ def _run_mcp_session(server_path, tmp):
     (stats, scratchpad reads) read nothing, and sleep is probed with
     dry_run=true so it reports without consolidating.
     """
-    env = {
-        **os.environ,
-        "MNEMOSYNE_DATA_DIR": os.path.join(tmp, "_engine_data"),
-        "MNEMOSYNE_EMBEDDINGS_OFF": "1",
-        "HERMES_HOME": tmp,
-    }
     requests = [
         {
             "jsonrpc": "2.0",
@@ -135,34 +213,11 @@ def _run_mcp_session(server_path, tmp):
     # request stream in one process, this helper only sends initialize
     # and tools/list; probing is a second session in the same test.
     # (See test_mcp_tools_list_matches_dispatch for the probe session.)
-    payload = "".join(json.dumps(r) + "\n" for r in requests)
-    proc = subprocess.run(
-        [server_path, "mcp"],
-        input=payload,
-        env=env,
-        text=True,
-        capture_output=True,
-        timeout=120,
-    )
-    assert proc.returncode == 0, f"mnemosyne mcp exited {proc.returncode}: {proc.stderr[-2000:]}"
-    responses = {}
-    for line in proc.stdout.splitlines():
-        if not line.strip():
-            continue
-        message = json.loads(line)
-        if "id" in message:
-            responses[message["id"]] = message
-    return responses, proc.stderr
+    return _run_session(server_path, tmp, requests, expected_ids=[1, 2])
 
 
 def _probe_listed_tools(server_path, tmp, names):
     """One stdio session: call every listed tool and return its responses."""
-    env = {
-        **os.environ,
-        "MNEMOSYNE_DATA_DIR": os.path.join(tmp, "_engine_data"),
-        "MNEMOSYNE_EMBEDDINGS_OFF": "1",
-        "HERMES_HOME": tmp,
-    }
     requests = [
         {
             "jsonrpc": "2.0",
@@ -191,24 +246,8 @@ def _probe_listed_tools(server_path, tmp, names):
         )
         probe_ids[next_id] = name
         next_id += 1
-    payload = "".join(json.dumps(r) + "\n" for r in requests)
-    proc = subprocess.run(
-        [server_path, "mcp"],
-        input=payload,
-        env=env,
-        text=True,
-        capture_output=True,
-        timeout=120,
-    )
-    assert proc.returncode == 0, f"mnemosyne mcp exited {proc.returncode}: {proc.stderr[-2000:]}"
-    responses = {}
-    for line in proc.stdout.splitlines():
-        if not line.strip():
-            continue
-        message = json.loads(line)
-        if "id" in message:
-            responses[message["id"]] = message
-    return probe_ids, responses, proc.stderr
+    responses, stderr = _run_session(server_path, tmp, requests, expected_ids=[1, *probe_ids])
+    return probe_ids, responses, stderr
 
 
 def test_tool_sets_are_disjoint_and_complete():
