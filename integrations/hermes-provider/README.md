@@ -19,6 +19,37 @@ previous slim `lib.storage`-backed provider in `integrations/hermes/` is retired
 | Contract audit | `CONTRACT_AUDIT.md` |
 | Plugins dir | `$HERMES_HOME/plugins/mnemosyne` → this package (symlink or verified copy) |
 
+## Finding your way in the code
+
+The snapshot is one package. Load only the module your change touches;
+`__init__.py` is the large one, so enter it by symbol, not by reading top to
+bottom. Line numbers drift — grep the symbol.
+
+| Slice | File | Entry symbols |
+| --- | --- | --- |
+| Provider lifecycle | `hermes_memory_provider/__init__.py` | `MnemosyneMemoryProvider`, `initialize`, `_initialize_session`, `shutdown`, `is_available`, `register_memory_provider` |
+| Turn capture (atomic, P38) | `hermes_memory_provider/__init__.py` | `sync_turn`, `_atomic_sync_turn_writes` |
+| Prefetch + cache (P37) | `hermes_memory_provider/__init__.py` | `prefetch`, `_prefetch_cache_key`, `_prefetch_recent_session_users` |
+| Background consolidation | `hermes_memory_provider/__init__.py` | `_start_consolidation`, `_finish_consolidation` |
+| Tool dispatch | `hermes_memory_provider/__init__.py` | `handle_tool_call` |
+| Pending approvals (P36) | `hermes_memory_provider/__init__.py` | `_stage_pending_write`, `_handle_apply_pending` |
+| System prompt | `hermes_memory_provider/__init__.py` | `system_prompt_block` |
+| Audit log | `hermes_memory_provider/audit.py` | `AuditLog` |
+| Review ledger | `hermes_memory_provider/review_ledger.py` | `record_review`, `record_outcome`, `pending_proposals` |
+| Evidence snapshots | `hermes_memory_provider/evidence.py` | `read_snapshot`, `review_snapshot` |
+| Source checking | `hermes_memory_provider/source_check.py` | `check_memory`, `read_transcript` |
+| Profile/DB-path config | `hermes_memory_provider/configuration.py` | `resolve_db_path`, `read_profile_key` |
+| Sync push/pull | `hermes_memory_provider/sync_adapter.py` | `SyncAdapter` |
+| Persona tiers | `hermes_memory_provider/persona_adapter.py`, `persona_tools.py` | `PersonaAdapter` |
+| Host LLM bridge | `hermes_memory_provider/hermes_llm_adapter.py` | `register_hermes_host_llm` |
+| CLI (`doctor`, review) | `hermes_memory_provider/cli.py` | `mnemosyne_command`, `register_cli` |
+
+Any edit inside `hermes_memory_provider/` needs the vendored discipline:
+`# LOCAL PATCH:` marker, `PATCHES.md` entry, and updated `VENDORED_FROM.json`
+hash in the same change (`tests/test_vendored_provider.py` gates it). State
+machines for lifecycle, consolidation, cache, pending writes and audit are
+inventoried in [`docs/STATE_MACHINES.md`](../../docs/STATE_MACHINES.md).
+
 ## Background consolidation
 
 Auto-sleep starts at most one background consolidation worker per provider,
