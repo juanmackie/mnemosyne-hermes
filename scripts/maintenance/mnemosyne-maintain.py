@@ -32,6 +32,29 @@ Commands
 ``sweep-orphans`` Delete embeddings whose memory row is gone. Idempotent.
 ``backfill``    Ask the engine to embed rows that have no vector yet.
 
+Exit codes (cron branches on these, never on message wording)
+------------------------------------------------------------
+A deliberate skip is success, not failure — except where noted:
+
+===========  ================================================================
+command      0 (done or skipped)                       non-zero
+===========  ================================================================
+backup       done; no database yet (no-op)            1 snapshot integrity/write failure
+verify       no fatal threshold crossed               1 fatal threshold or unreadable DB
+consolidate  done; skipped (wrong DB name, engine     1 engine run failed
+             tooling absent, engine reported skip)
+hygiene      done; skipped (engine tooling absent)    1 audit run failed
+compact      done; skipped (below threshold,           1 checkpoint/VACUUM/integrity failure,
+             insufficient space, database busy)       missing DB
+sweep-orphans done; skipped (database busy)            1 vec0 tables present but sqlite-vec
+                                                       cannot load in this interpreter (those
+                                                       tables were not inspected or cleaned),
+                                                       missing DB, or a non-lock error
+backfill     done                                     1 usage error; 127 engine CLI absent;
+                                                       otherwise the engine's own exit code
+report       healthy                                  1 any health check failed
+===========  ================================================================
+
 ``verify`` and ``report`` also read content-level health counters (embedding
 coverage, orphan vectors, embedding-model drift, consolidation backlog,
 unverified sleep summaries) from a read-only connection. Each counter is
