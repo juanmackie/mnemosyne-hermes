@@ -30,6 +30,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Tracked shell scripts (`scripts/*.sh`, `bench/measure.sh`) now carry the
+  executable bit in git (mode `100755`). A fresh checkout can run
+  `./scripts/update.sh` and the cron wrappers that
+  `scripts/maintenance/install-crons.sh` generates by path; before, they
+  failed with Permission denied while `bash <script>` masked the defect.
+  `scripts/checks.sh` fails when any tracked `*.sh` is not `100755` in the
+  index (#87).
 - Calibrated sqlite-vec distance-to-cosine conversion across `int8`, `float32`,
   and `bit` stores in `core/beam.py` and `core/polyphonic_recall.py`, removed
   per-query episodic `max_distance` min-max normalization so episodic

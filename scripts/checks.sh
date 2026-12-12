@@ -23,6 +23,28 @@ run() {
 
 run bash scripts/check_version_drift.sh
 run bash scripts/check_no_secrets.sh
+# Every tracked shell script must be executable in the index (#87). Callers
+# run these by path (cron wrappers, ./scripts/update.sh), so a 100644 mode
+# fails with Permission denied on a fresh checkout while `bash script.sh`
+# masks it locally. The index mode is what ships; a local chmod +x is not
+# evidence. No exceptions: every tracked *.sh carries a shebang and none is
+# sourced.
+check_exec_bits() {
+    local mode _sha _stage path count=0 bad=0
+    while read -r mode _sha _stage path; do
+        count=$((count + 1))
+        if [[ "$mode" != "100755" ]]; then
+            echo "NOT EXECUTABLE: $mode $path" >&2
+            bad=1
+        fi
+    done < <(git ls-files -s -- '*.sh')
+    if [[ "$count" -eq 0 ]]; then
+        echo "EXEC-BIT GATE SAW NO .sh FILES: git pathspec broken or empty index" >&2
+        return 1
+    fi
+    return "$bad"
+}
+run check_exec_bits
 # The Self-Improvement Memory ledger (research/sim.json): schema shape, unique
 # ids, aliases that point at real problems, predictions written before their
 # evaluation, and fixed/missed as subsets of the prediction. A ledger the gate
