@@ -44,7 +44,9 @@ import hermes_memory_provider.cli as cli  # noqa: E402
 
 _ORIGINAL_SOURCES = {
     "core/beam.py": (
-        "class BeamMemory:\n    def __init__(self, db_path=None):\n        self.db_path = db_path\n"
+        "WORKING_MEMORY_TTL_HOURS = 24\n"
+        "class BeamMemory:\n    def __init__(self, db_path=None, **kwargs):\n"
+        "        self.db_path = db_path\n"
     ),
     "core/memory.py": (
         "class Mnemosyne:\n    def __init__(self, db_path=None):\n        self.db_path = db_path\n"
@@ -54,25 +56,31 @@ _ORIGINAL_SOURCES = {
 
 def _patched(source: str) -> str:
     return source.replace(
-        "(self, db_path=None)",
-        "(self, db_path=None, seed_config=True)",
+        "(self, db_path=None",
+        "(self, db_path=None, seed_config=True",
     ).replace(
         "        self.db_path = db_path\n",
         "        self.seed_config = seed_config\n        self.db_path = db_path\n",
     )
 
 
-_DOCTOR_RUNNER = r"""
+_LOAD_PROVIDER = r"""
 import importlib, importlib.util, pathlib, sys
 
 provider_dir = pathlib.Path(sys.argv[1]).resolve()
 mode = sys.argv[2]
+sys.argv = ["hermes", *mode.split()]
 spec = importlib.util.spec_from_file_location(
     "hermes_memory_provider", provider_dir / "__init__.py",
     submodule_search_locations=[str(provider_dir)])
 package = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = package
 spec.loader.exec_module(package)
+"""
+
+_DOCTOR_RUNNER = (
+    _LOAD_PROVIDER
+    + r"""
 cli = importlib.import_module("hermes_memory_provider.cli")
 
 
@@ -92,6 +100,7 @@ else:
         code = result
 sys.exit(code)
 """
+)
 
 
 @pytest.fixture
@@ -128,6 +137,17 @@ def _build_pm_generation(tmp_path):
     (engine / "core").mkdir(parents=True)
     (engine / "__init__.py").write_text('__version__ = "3.15.1"\n', encoding="utf-8")
     (engine / "core" / "__init__.py").touch()
+    # Exercise the eager beam import at plugin discovery, before initialize().
+    (engine / "core/episodic_graph.py").write_text("class GraphEdge: pass\n")
+    (engine / "batch_tool.py").write_text(
+        "BatchValidationError = ValueError\n"
+        "apply_beam_batch = batch_validation_error_payload = None\n"
+        "dry_run_batch = validate_batch_operations = None\n"
+    )
+    (engine / "integrations").mkdir()
+    (engine / "integrations/hermes_persona_prompt.py").write_text(
+        "class HermesPersonaPromptMixin: pass\n"
+    )
     for name, source in _ORIGINAL_SOURCES.items():
         # Force LF: Path.write_text translates "\n" to os.linesep on Windows, and
         # both the byte comparison and the manifest hashes below are LF-exact.
@@ -185,15 +205,15 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _doctor(gen, mode="fix"):
+def _run_provider(gen, runner, mode):
     return subprocess.run(
-        [sys.executable, "-c", _DOCTOR_RUNNER, str(gen.provider_dir), mode],
+        [sys.executable, "-c", runner, str(gen.provider_dir), mode],
         env={
             **os.environ,
             "HERMES_HOME": str(gen.home),
             "PYTHONPATH": str(gen.modules),
-            "MNEMOSYNE_DB_PATH": os.environ.get("MNEMOSYNE_DB_PATH", ""),
-            "MNEMOSYNE_DATA_DIR": os.environ.get("MNEMOSYNE_DATA_DIR", ""),
+            "MNEMOSYNE_DB_PATH": str(gen.home / "memory.db"),
+            "MNEMOSYNE_DATA_DIR": str(gen.home / "mnemosyne"),
         },
         text=True,
         capture_output=True,
@@ -201,8 +221,110 @@ def _doctor(gen, mode="fix"):
     )
 
 
+def _doctor(gen, mode="fix"):
+    return _run_provider(gen, _DOCTOR_RUNNER, mode)
+
+
 def _engine_bytes(gen):
     return {name: (gen.engine / name).read_bytes() for name in gen.originals}
+
+
+_GATEWAY_RUNNER = (
+    _LOAD_PROVIDER
+    + r"""
+provider = package.MnemosyneMemoryProvider()
+available = provider.is_available()
+provider.initialize("gateway")
+if provider._beam is None:
+    print(provider.handle_tool_call("mnemosyne_recall", {"query": "test"}))
+    assert not available
+    sys.exit(1)
+assert available, provider.unavailable_reason()
+assert provider._beam.seed_config is False
+"""
+)
+
+
+@pytest.mark.parametrize(
+    "command", ["--accept-hooks gateway status", "gateway run --help", "mnemosyne doctor --no-fix"]
+)
+def test_discovery_does_not_repair_outside_gateway_startup(pm_generation, command, monkeypatch):
+    gen = pm_generation
+    monkeypatch.setenv("_HERMES_GATEWAY", "1")  # Subprocesses inherit the flag.
+    before = _engine_bytes(gen)
+    result = _run_provider(gen, _LOAD_PROVIDER, command)
+    assert result.returncode == 0, result.stderr
+    assert _engine_bytes(gen) == before
+
+
+@pytest.mark.parametrize("selected", [True, False])
+def test_gateway_follows_hermes_effective_provider_selection(pm_generation, selected):
+    gen = pm_generation
+    # Hermes expands environment variables and can override raw YAML with managed settings.
+    if selected:
+        (gen.home / "config.yaml").write_text("memory:\n  provider: ${MEM_PROVIDER}\n")
+    host = gen.modules / "hermes_cli"
+    host.mkdir()
+    (host / "__init__.py").touch()
+    name = "mnemosyne" if selected else "other"
+    (host / "config.py").write_text(
+        f"def load_config(): return {{'memory': {{'provider': {name!r}}}}}\n"
+    )
+    before = _engine_bytes(gen)
+    boot = _run_provider(
+        gen, _GATEWAY_RUNNER if selected else _LOAD_PROVIDER, "gateway --accept-hooks run"
+    )
+    assert boot.returncode == 0, boot.stdout + boot.stderr
+    assert (_engine_bytes(gen) != before) == selected
+
+
+def test_gateway_repairs_fresh_generation_before_first_engine_import(pm_generation):
+    gen = pm_generation
+    boot = _run_provider(gen, _GATEWAY_RUNNER, "gateway run --replace")
+    assert boot.returncode == 0, boot.stdout + boot.stderr
+    assert _engine_bytes(gen) == {
+        name: _patched(src).encode() for name, src in gen.originals.items()
+    }
+    assert _doctor(gen, "--no-fix").returncode == 0
+    times = [(gen.engine / name).stat().st_mtime_ns for name in gen.originals]
+    again = _run_provider(gen, _GATEWAY_RUNNER, "gateway run")
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert times == [(gen.engine / name).stat().st_mtime_ns for name in gen.originals]
+
+
+def test_gateway_never_patches_a_shadowing_package(pm_generation):
+    gen = pm_generation
+    shadow = gen.home / "shadow"
+    shutil.copytree(gen.engine, shadow / "mnemosyne")
+    runner = f"import sys; sys.path.insert(0, {str(shadow)!r})\n" + _GATEWAY_RUNNER
+    before = _engine_bytes(gen)
+    boot = _run_provider(gen, runner, "gateway run")
+    assert boot.returncode == 1, boot.stdout + boot.stderr
+    assert "shadowing engine" in boot.stderr
+    assert _engine_bytes(gen) == before
+    assert {name: (shadow / "mnemosyne" / name).read_bytes() for name in before} == before
+
+
+def test_gateway_refuses_preloaded_stale_engine(pm_generation):
+    gen = pm_generation
+    before = _engine_bytes(gen)
+    boot = _run_provider(gen, "import mnemosyne.core.beam\n" + _GATEWAY_RUNNER, "gateway run")
+    assert boot.returncode == 1, boot.stdout + boot.stderr
+    assert "already imported" in boot.stderr
+    assert _engine_bytes(gen) == before
+
+
+def test_gateway_refuses_unknown_drift_even_with_seed_config(pm_generation):
+    gen = pm_generation
+    assert _doctor(gen).returncode == 0
+    with (gen.engine / "core/memory.py").open("a") as source:
+        source.write("# local edit\n")
+    before = _engine_bytes(gen)
+    boot = _run_provider(gen, _GATEWAY_RUNNER, "gateway run")
+    assert boot.returncode == 1, boot.stdout + boot.stderr
+    assert "memory_unavailable" in boot.stdout
+    assert "differs from audited" in boot.stderr
+    assert _engine_bytes(gen) == before
 
 
 def test_fresh_generation_doctor_fails_then_fix_path_repairs_and_doctor_passes(pm_generation):

@@ -188,6 +188,69 @@ _pkg = sys.modules.get(__name__)
 if getattr(_pkg, "__path__", None) is not None:
     sys.modules.setdefault("hermes_memory_provider", _pkg)
 
+
+# LOCAL PATCH: P72 discovery imports beam before initialize(). Repair only on
+# gateway startup, never on CLI discovery (including doctor --no-fix).
+def _gateway_starting():
+    # Subprocesses inherit _HERMES_GATEWAY. Check the actual launch command.
+    if not sys.argv or {"-h", "--help", "--dry-run"}.intersection(sys.argv):
+        return False
+    launcher = Path(sys.argv[0])
+    if launcher.stem == "hermes-gateway" or launcher.parts[-2:] == ("gateway", "run.py"):
+        return True
+    if launcher.stem != "hermes" and launcher.parts[-2:] != ("hermes_cli", "main.py"):
+        return False
+    # Hermes removes profile selectors before plugin discovery. --accept-hooks
+    # is valid both before and after the gateway command.
+    command = [arg for arg in sys.argv[1:] if arg != "--accept-hooks"][:2]
+    return command in (["gateway"], ["gateway", "run"]) or (
+        command == ["gateway", "restart"] and "gateway.run" in sys.modules
+    )
+
+
+def _gateway_engine_preflight():
+    import importlib.util
+    from .cli import _engine_distribution_matches, _engine_patch_audit, _repair_engine_patches
+    try:
+        from hermes_cli.config import load_config
+    except ImportError:
+        from .configuration import active_home, _mapping
+        config = _mapping(active_home() / "config.yaml")
+    else:
+        # Honor environment expansion and managed overrides just as Hermes does.
+        config = load_config()
+    memory = config.get("memory") or {}
+    if memory.get("provider") != "mnemosyne":
+        return
+    spec = importlib.util.find_spec("mnemosyne")
+    if not spec or not spec.origin:
+        raise RuntimeError("cannot locate the installed mnemosyne engine")
+    matches, detail = _engine_distribution_matches(spec.origin)
+    if not matches:
+        raise RuntimeError(f"refusing to patch a shadowing engine: {detail}")
+    root = Path(spec.origin).resolve().parent
+    ok, detail = _engine_patch_audit(pkg_root=root)
+    if ok is False:
+        if any(name.startswith("mnemosyne.") for name in tuple(sys.modules)):
+            raise RuntimeError("engine already imported before repair; run hermes mnemosyne doctor and restart")
+        repaired, report = _repair_engine_patches(engine_root=root)
+        if not repaired:
+            raise RuntimeError(report)
+        ok, detail = _engine_patch_audit(pkg_root=root)
+        if ok:
+            logging.getLogger(__name__).warning("Mnemosyne gateway restored audited patches in %s", root)
+    if not ok:
+        raise RuntimeError(detail)
+
+
+_gateway_error = None
+if _mnemosyne_root.parts[-2:] == ("integrations", "hermes-provider") and _gateway_starting():
+    try:
+        _gateway_engine_preflight()
+    except Exception as exc:
+        _gateway_error = ImportError(f"gateway engine preflight failed: {exc}")
+        logging.getLogger(__name__).error("%s. Run hermes mnemosyne doctor and restart.", _gateway_error)
+
 # LOCAL PATCH: the engine is imported TOLERANTLY. Upstream imported it
 # unconditionally, so in a venv without mnemosyne-memory this module raised
 # ImportError, the Hermes loader returned None, and the provider could not even
@@ -198,6 +261,8 @@ if getattr(_pkg, "__path__", None) is not None:
 # unavailable provider.
 _ENGINE_IMPORT_ERROR: Optional[BaseException] = None
 try:
+    if _gateway_error is not None:  # LOCAL PATCH: P72 do not load a refused engine.
+        raise _gateway_error
     from mnemosyne.core.episodic_graph import GraphEdge
     from mnemosyne.core.beam import WORKING_MEMORY_TTL_HOURS
     from mnemosyne.batch_tool import (
@@ -273,6 +338,8 @@ def _get_beam_class():
 
 # LOCAL PATCH: P46 identify the engine actually seen by a failed gateway.
 def _engine_failure_context():
+    if _gateway_error is not None:  # LOCAL PATCH: P72 avoid importing a refused engine.
+        return f"interpreter={sys.executable}"
     try:
         import mnemosyne
         location = getattr(mnemosyne, "__file__", None)
@@ -2878,6 +2945,11 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             raise
 
         # LOCAL PATCH: P30 no Hermes version check at init; `doctor` reports the version.
+        # LOCAL PATCH: P72 callers can initialize without checking is_available().
+        if _gateway_error is not None:
+            self._init_error = _gateway_error
+            self._deactivate_in_module()
+            return
         # C25: Register the Hermes auxiliary LLM backend BEFORE the skip-context
         # early return. The backend is process-global and needed by sleep even in
         # skip-context sessions (subagent/cron/flush can still run memory tools).

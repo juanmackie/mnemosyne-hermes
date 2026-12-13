@@ -328,6 +328,20 @@ On failure, the gateway diagnostic names its interpreter and package path (or
 namespace paths). Re-run `./install.sh --python /path/to/gateway/python` and
 restart the gateway after correcting any import shadowing.
 
+## Gateway startup after a PM rebuild
+
+When `memory.provider` is `mnemosyne`, the symlinked provider checks the
+gateway interpreter's engine during `hermes gateway run`, before it imports
+BEAM. If Hermes PM selected a fresh wheel, the provider uses the same audited
+patches and verified backups as doctor. It checks the resulting hashes before
+loading the engine. A healthy engine needs no writes.
+
+If repair fails, the provider reports why it is unavailable. Hermes can
+continue running its other services. Check the gateway log, run
+`hermes mnemosyne doctor` in the selected environment, then restart the
+gateway. A copied plugin has no adjacent patch set. Re-run the installer
+for that environment to repair it. The daily check stays read-only.
+
 ## Gateway restart rule
 
 Hermes caches a loaded provider module in `sys.modules` by name for the life of

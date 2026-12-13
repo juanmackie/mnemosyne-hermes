@@ -926,3 +926,14 @@ doctor hash audit is unavailable. Regression coverage is in
 | Behaviour | `_validate_judgment` now validates against `review_ledger.VERDICTS`, imported at module top. The accepted set is unchanged; no verdict, reason, replacement or citation rule changes. |
 | Verification | `tests/test_provider_source_check.py` and `tests/test_provider_review_ledger.py` pass; `python tests/test_vendored_provider.py` gates the snapshot hash. |
 | Upstream | Not sent. |
+
+### P72 — repair a rebuilt engine before the gateway imports it
+
+| | |
+| --- | --- |
+| File | `hermes_memory_provider/__init__.py` (gateway preflight and initialization) |
+| Date | 2026-12-14 |
+| Reason | Issue #71 recurred when Hermes PM replaced the engine after the daily doctor check. Plugin discovery imports BEAM before the first session. A repair at session initialization would leave the old classes in memory. |
+| Behaviour | On gateway startup with Mnemosyne selected, the repository-backed provider resolves the engine without importing it. It checks distribution identity, audits the files, runs P47 on drift and verifies the result before the first engine import. A failed check or a stale engine already loaded in the process blocks provider use and logs a recovery command. Copied installs and diagnostic commands keep their existing behavior. |
+| Verification | `tests/test_doctor_patch_repair.py` covers first-boot availability, repeat startup, read-only discovery, shadowing, preloaded code and unknown source changes with compatible constructors. |
+| Upstream | Not sent. Uses this repository's audited patch set. |

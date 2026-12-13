@@ -114,8 +114,13 @@ generation), patched by `./install.sh` / `./install.ps1`. An engine in a
 separate venv is not a supported binding for the plugin; cron jobs using that
 venv can keep it, but the plugin cannot.
 
-**In-band repair** — after a PM rebuild (or any engine reinstall) in the
-supported binding, `doctor` itself can re-apply the audited patches:
+At [gateway startup](integrations/hermes-provider/README.md#gateway-startup-after-a-pm-rebuild),
+the symlinked plugin repairs a fresh audited wheel before importing it.
+If the log shows `gateway engine preflight failed`, check the engine path
+in the gateway environment. A successful recall from a separate MCP venv
+does not verify the gateway. For a copied plugin, use the installer below.
+
+**In-band repair** — to repair the selected generation manually, run
 
 ```bash
 hermes mnemosyne doctor
