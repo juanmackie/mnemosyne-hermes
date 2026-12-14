@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-14
+
 ### Added
 
 - `verify --fail-on-orphans` exits 1 while orphan rows exist (embeddings,

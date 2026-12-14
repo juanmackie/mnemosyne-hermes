@@ -1,5 +1,9 @@
 # mnemosyne-hermes
 
+[![Release](https://img.shields.io/github/v/release/juanmackie/mnemosyne-hermes)](https://github.com/juanmackie/mnemosyne-hermes/releases)
+[![Python CI](https://github.com/juanmackie/mnemosyne-hermes/actions/workflows/python-ci.yml/badge.svg)](https://github.com/juanmackie/mnemosyne-hermes/actions/workflows/python-ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 **Current Version**: 3.1.0
 
 A Hermes memory-provider distribution: the Hermes provider this repo owns, plus
