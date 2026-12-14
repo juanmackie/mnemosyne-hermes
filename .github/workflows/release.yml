@@ -1,0 +1,68 @@
+name: Release
+
+# Cuts a GitHub release whenever the declared version on main has no tag yet.
+# The version in src/mnemosyne_lite/__init__.py is the single source of truth:
+# bump it, move the CHANGELOG's Unreleased entries under the matching
+# `## [<version>] - <date>` heading, and push to main. Nothing happens on a
+# push that does not change the version.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Tags must be present to decide whether this version already shipped.
+          fetch-depth: 0
+
+      - name: Resolve the declared version
+        id: version
+        run: |
+          python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          import re
+          src = open("src/mnemosyne_lite/__init__.py", encoding="utf-8").read()
+          print("version=" + re.search(r'__version__ = "([^"]+)"', src).group(1))
+          PY
+
+      - name: Skip when the tag already exists
+        id: tag
+        run: |
+          if git rev-parse --verify --quiet "refs/tags/v${{ steps.version.outputs.version }}"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Extract the release notes
+        if: steps.tag.outputs.exists == 'false'
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          ver = "${{ steps.version.outputs.version }}"
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          match = re.search(rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+          notes = match.group(1).strip() if match else ""
+          pathlib.Path("notes.md").write_text(notes or f"Release v{ver}.", encoding="utf-8")
+          PY
+
+      - name: Create the GitHub release
+        if: steps.tag.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${{ steps.version.outputs.version }}" \
+            --title "v${{ steps.version.outputs.version }}" \
+            --notes-file notes.md \
+            --target "${{ github.sha }}"
