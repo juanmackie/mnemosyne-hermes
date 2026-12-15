@@ -195,6 +195,13 @@ def main(argv: list[str] | None = None) -> int:
         summary = summarize_surface(probes, arm_a, surface)
         # The line is present on every lesson the surface returned, and no row
         # reports a model other than the one its lesson was written under.
+        # A provenance check over zero lessons passes vacuously, so require
+        # that the surface returned something before trusting it.
+        _check(
+            summary["lesson_hits"] > 0,
+            f"{surface} returned at least one lesson ({summary['lesson_hits']})",
+            failures,
+        )
         _check(
             summary["lesson_provenance_present"] == summary["lesson_hits"],
             f"{surface} lesson provenance is present on every returned lesson "
