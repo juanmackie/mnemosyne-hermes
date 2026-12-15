@@ -75,7 +75,7 @@ investigation.
 | State | Event | Next state / effect |
 | --- | --- | --- |
 | Absent | Valid remember | Insert and commit, return ID |
-| Insert collision | Integrity error | Generate another ID and retry once |
+| Insert collision | Integrity error | Raises; a 64-bit random id makes a collision negligible |
 | Present | Recall | Return matching rows and buffer access IDs per thread |
 | Buffered | Flush succeeds | Commit counts, clear buffer and patch local cache |
 | Buffered | Flush fails | Drop batch, roll back its partial updates, invalidate cache |

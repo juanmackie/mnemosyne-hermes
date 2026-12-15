@@ -300,6 +300,22 @@ def test_directory_and_missing_file_are_reported_not_raised():
         assert report.exists is True
 
 
+def test_directory_open_for_use_is_a_storage_error():
+    """Opening a directory must be the declared StorageError, not sqlite's own.
+
+    inspect() already reports a directory as a state; the open-for-use path is
+    the one the CLI takes, and a raw sqlite3.OperationalError there reached the
+    user as a traceback.
+    """
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            PythonMemoryStorage(d)
+        except StorageError as exc:
+            assert "cannot open" in str(exc), exc
+        else:
+            raise AssertionError("a directory must be refused as StorageError")
+
+
 def test_locked_store_is_a_transient_state():
     with tempfile.TemporaryDirectory() as d:
         db = _sqldb(str(pathlib.Path(d) / "plain.db"), "CREATE TABLE t (x);")

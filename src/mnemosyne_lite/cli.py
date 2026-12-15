@@ -541,9 +541,9 @@ def cmd_diagnostics(args):
             _emit_value(args, diag)
             return fresh.exit_code
         try:
-            diag["memory_count"] = s.count()
-            for ns in {m.get("namespace") for m in s.list_memories(limit=1000)}:
-                diag["namespace_counts"][ns] = s.count(namespace=ns)
+            summary = s.describe()
+            diag["memory_count"] = summary["memory_count"]
+            diag["namespace_counts"] = summary["namespaces"]
             conn = s._conn()
             sync_value = conn.execute("PRAGMA synchronous").fetchone()[0]
             diag["synchronous"] = SYNCHRONOUS_NAMES.get(sync_value, sync_value)
@@ -622,7 +622,7 @@ def _build_parser():
     p_rec.add_argument("--query", required=True)
     p_rec.add_argument("--namespace", default=None)
     p_rec.add_argument("--max-results", type=int, default=10)
-    p_rec.add_argument("--min-importance", type=int, default=0)
+    p_rec.add_argument("--min-importance", type=int, default=None)
     p_rec.set_defaults(func=cmd_recall)
 
     p_lst = sub.add_parser("list", parents=[common, card_args], help="List memories")

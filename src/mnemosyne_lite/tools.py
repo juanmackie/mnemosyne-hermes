@@ -90,10 +90,11 @@ def _sync_turn(storage, args, namespace):
 
 
 def _search(storage, args, namespace, *, prefetch):
+    limit = args.get("max_results", 10)
     results = storage.recall(
         args["query"],
         namespace=namespace,
-        max_results=args.get("max_results", 10),
+        max_results=limit,
         min_importance=args.get("min_importance"),
     )
     # ponytail: bounded keyword fallback for conversational prefetch; use ranked
@@ -105,22 +106,24 @@ def _search(storage, args, namespace, *, prefetch):
             for row in storage.recall(
                 word,
                 namespace=namespace,
-                max_results=args.get("max_results", 10),
+                max_results=limit,
                 min_importance=args.get("min_importance"),
             ):
                 if row["id"] not in seen:
                     seen.add(row["id"])
                     results.append(row)
         results = sorted(results, key=lambda r: (r["importance"], r["created_at"]), reverse=True)[
-            : args.get("max_results", 10)
+            :limit
         ]
         used_fallback = True
     from .cards import DEFAULT_CARD_CHARS, render_recall_cards
 
     max_chars = args.get("max_chars", DEFAULT_CARD_CHARS)
+    # count_matching repeats the whole match, so skip it when the LIMIT was not
+    # reached: every match is already in `results` and the count is exact.
     total = (
         len(results)
-        if used_fallback
+        if used_fallback or len(results) < limit
         else storage.count_matching(
             args["query"],
             namespace=namespace,
