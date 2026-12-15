@@ -79,12 +79,11 @@ default. The provider warns, and `doctor` reports it, when the store sits outsid
 surface's store (`~/.mnemosyne-lite/mnemosyne.db`) is a different file — seeing
 one and not the other is expected.
 
-### Version warning on startup
+### Hermes version
 
-The provider warns — it does not refuse to start — when the installed
-`hermes-agent` is outside the range it was tested against. `doctor` prints the
-detected version beside the range. Update Hermes or the provider to move back
-inside it.
+There is no supported `hermes-agent` range and no startup warning: `doctor`
+prints the detected Hermes version for information only. An upgrade problem
+shows up as a provider or engine error, not as a version warning.
 
 ### A tool returns `memory_unavailable`
 
@@ -258,7 +257,7 @@ environment. The name collision that used to break the engine is described in
 
 ```bash
 ./test-all.sh --skip-llm     # provider contract gates + local pytest suite
-bash scripts/checks.sh       # notes and version-drift gates
+bash scripts/checks.sh       # repo gates: version drift, secrets, exec bits, SIM ledger, engine contract, MCP engine, scorecard
 pre-commit run --all-files   # ruff, mypy, shellcheck
 ```
 

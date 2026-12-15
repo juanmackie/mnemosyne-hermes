@@ -26,7 +26,7 @@ examples/
 ## `basic-usage/`
 
 Each script takes optional arguments and prints what it is doing. They all read
-`MNEMOSYNE_DB_PATH` and accept `--db-path` where it makes sense.
+`MNEMOSYNE_DB_PATH`; set it to point them at another store.
 
 ```bash
 ./examples/basic-usage/store-memory.sh

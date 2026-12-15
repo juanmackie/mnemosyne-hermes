@@ -62,7 +62,9 @@ history keep it; do not restore it.
   `doctor` fails. The agent prompt in `README.md` and `docs/AGENT_SETUP.md` §6
   must stay in step with it.
 - **Engine pin** `mnemosyne-memory[embeddings]>=3.15.1,<3.16` in `install.sh`,
-  `integrations/hermes-provider/pyproject.toml` and `VENDORED_FROM.json`. The
+  `install.ps1`, `integrations/hermes-provider/pyproject.toml`,
+  `integrations/hermes-provider/hermes_memory_provider/pyproject.toml` and
+  `VENDORED_FROM.json`. The
   upper bound is a real contract; widening it requires re-running
   `CONTRACT_AUDIT.md`.
 - **Provider DB precedence**: `memory.mnemosyne.db_path` > `MNEMOSYNE_DB_PATH` >

@@ -42,7 +42,7 @@ checks that classification changes no bytes and creates no files.
 | `legacy` | attention | ours at v0-v2; the next open backs it up and upgrades it | `mnemosyne-lite init` |
 | `current` | ok | ours at v3, the shipped schema | `describe`, `recall` |
 | `newer` | blocked | stamped by a newer release; never downgraded | update the checkout: `scripts/update.sh --apply` |
-| `unrecognised` | blocked | a sentinel outside `0..3` | point `--db-path` at a lite store |
+| `unrecognised` | blocked | a sentinel this release neither writes nor migrates (for example a negative value) | point `--db-path` at a lite store |
 | `foreign` | blocked | valid SQLite, not this store's schema (an engine bank or another tool) | point `--db-path` at a lite store |
 | `not-sqlite` | blocked | cannot be read as SQLite: wrong file, damaged file, or a directory | point `--db-path` at a SQLite file, or restore a backup into a new path |
 | `locked` | blocked, transient | another connection holds the file | retry; do not diagnose |

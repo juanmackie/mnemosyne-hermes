@@ -6,10 +6,10 @@ description: Search or write the local mnemosyne-lite SQLite store. Use when the
 # mnemosyne-lite: search local memory without reading tables
 
 The `mnemosyne-lite` CLI answers questions from a local SQLite store.
-One `recall` returns a handful of ranked cards, each capped per card
-(default 500 chars, marked with `…`), however many memories exist.
-Prefer it to `list` without a query or dumping tables: those cost tokens
-in proportion to the store.
+One `recall` returns a handful of ranked rows, however many memories
+exist. Text output is an aligned table; `--format cards` renders capped
+cards (default 500 chars, marked with `…`). Prefer it to `list` without
+a query or dumping tables: those cost tokens in proportion to the store.
 
 ## First: learn the store
 
@@ -37,8 +37,8 @@ renders the same capped cards without a `match:` line.
 
 ## Reading the output
 
-- The cards header states `shown N of M`. Zero means *none found*,
-  not *none exist*: retry with fewer or different words.
+- With `--format cards`, the header states `shown N of M`. Zero means
+  *none found*, not *none exist*: retry with fewer or different words.
 - Each card has an id, its namespace, importance, the capped content,
   and a `match:` snippet from the text that matched.
 - `…` marks truncation. A card never drops text silently.

@@ -259,9 +259,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scripts/maintenance/`: the scheduled maintenance suite that keeps a live
   database healthy — `mnemosyne-maintain.py` (`backup`, `verify`,
   `consolidate`, `hygiene`, `compact`, `report`) and an idempotent
-  `install-crons.sh` that registers five `--no-agent` Hermes cron jobs (daily
-  snapshot and consolidation, weekly verified integrity check and noise audit,
-  monthly threshold-gated `VACUUM`). Clean runs print nothing; failures exit
+  `install-crons.sh` that registers seven `--no-agent` Hermes cron jobs (five
+  maintenance: daily snapshot and consolidation, weekly verified integrity
+  check and noise audit, monthly threshold-gated `VACUUM`; plus the update and
+  doctor checks). Clean runs print nothing; failures exit
   non-zero. Safety rules encoded from production: read-only commands never
   create a database, the engine CLI is pinned to one explicit data directory
   (it ignores `MNEMOSYNE_DB_PATH` and will otherwise invent an empty database),
