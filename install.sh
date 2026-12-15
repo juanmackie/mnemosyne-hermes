@@ -15,7 +15,7 @@
 #      a doctor failure rolls back to the previous provider and config
 #   7. install the MCP wrapper next to the `mnemosyne` console script, so MCP
 #      clients get the patched engine and the measured recall flags
-#   8. register the scheduled jobs (maintenance + daily update check), unless
+#   8. register the scheduled jobs (maintenance, update check and doctor check), unless
 #      --no-crons; a missing Hermes cron warns loudly instead of failing
 #      the install, because memory must work even where no scheduler exists
 #
@@ -59,7 +59,7 @@ Install, in order:
   5. verify: engine importable, provider importable, exactly one registration
   6. run `hermes mnemosyne doctor --no-fix` before the install is committed
   7. install the MCP wrapper next to the `mnemosyne` console script
-  8. register the scheduled jobs (maintenance + daily update check)
+  8. register the scheduled jobs (maintenance, update check and doctor check)
 
 Nothing here creates or opens the memory database. The resolved DB path is
 printed up front so you can check it before anything is written.

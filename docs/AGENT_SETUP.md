@@ -33,7 +33,7 @@ seven scheduled jobs (maintenance + daily update check + daily doctor
 check). Pass `--no-crons`
 to skip the jobs; set `MNEMOSYNE_MCP_WRAPPER_DIR` when the MCP server
 runs from a separate venv than the Hermes one (for example TrueNAS,
-where the MCP venv is `/opt/data/mnemosyne-venv`).
+where the wrapper goes in `/opt/data/mnemosyne-venv/bin`).
 There is **no curl one-liner** — the installer needs a checkout — and there is
 no native release binary to download. `./install.sh --dry-run` prints the
 resolved venv, DB path and symlink target without writing anything.
