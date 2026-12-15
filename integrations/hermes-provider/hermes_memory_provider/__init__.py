@@ -153,7 +153,9 @@ def _stage_pending_write(payload: Dict[str, Any]) -> str:
     from hermes_constants import get_hermes_home
     pid = uuid.uuid4().hex[:8]
     pending_dir = get_hermes_home() / "pending" / "memory"
-    pending_dir.mkdir(parents=True, exist_ok=True)
+    # LOCAL PATCH: P74 memory content is staged owner-only, like the P17
+    # checkpoint; the default umask made these records world-readable.
+    pending_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     record = {
         "id": pid,
         "subsystem": "memory",
@@ -163,7 +165,10 @@ def _stage_pending_write(payload: Dict[str, Any]) -> str:
         "summary": payload.get("content", "")[:200],
         "created_at": time.time(),
     }
-    (pending_dir / f"{pid}.json").write_text(json.dumps(record, indent=2))
+    record_path = pending_dir / f"{pid}.json"
+    fd = os.open(record_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, indent=2))
     return pid
 # LOCAL PATCH (T7): only expose the repo sibling directory on sys.path when it
 # actually holds the sibling package. When this provider is COPIED (not
@@ -2814,20 +2819,35 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
     def save_config(self, values: Dict[str, Any], hermes_home: str) -> None:
         """Persist provider-specific config values."""
+        # LOCAL PATCH: P73 read and write YAML through the loader/dumper this
+        # Hermes ships (0.22+ is ruamel-only, P34) and stage the write, so a
+        # failed save neither vanishes at debug level nor truncates config.yaml.
+        config_path = os.path.join(hermes_home, "config.yaml") if hermes_home else ""
+        if not config_path or not os.path.exists(config_path):
+            return
         try:
-            import yaml, os
-            config_path = os.path.join(hermes_home, "config.yaml") if hermes_home else ""
-            if not config_path or not os.path.exists(config_path):
-                return
-            with open(config_path, "r") as f:
-                config = yaml.safe_load(f) or {}
+            from .configuration import _yaml_safe_dump, _yaml_safe_load
+
+            with open(config_path, "r", encoding="utf-8") as f:
+                config = _yaml_safe_load(f.read()) or {}
             memory_cfg = config.setdefault("memory", {}).setdefault("mnemosyne", {})
             memory_cfg.setdefault("auto_sleep", _parse_env_bool("MNEMOSYNE_AUTO_SLEEP_ENABLED", True))
             memory_cfg.update(values)
-            with open(config_path, "w") as f:
-                yaml.safe_dump(config, f, default_flow_style=False, allow_unicode=True)
+            fd, staged = tempfile.mkstemp(
+                dir=os.path.dirname(config_path) or ".", prefix=".config.yaml.", suffix=".tmp"
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    _yaml_safe_dump(config, f)
+                os.replace(staged, config_path)
+            except BaseException:
+                try:
+                    os.unlink(staged)
+                except OSError:
+                    pass
+                raise
         except Exception:
-            logger.debug("Mnemosyne: could not persist config values", exc_info=True)
+            logger.warning("Mnemosyne: could not persist config values", exc_info=True)
 
     import re
     _BANK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")

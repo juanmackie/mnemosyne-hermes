@@ -1127,6 +1127,16 @@ def _readonly_history(args: Any) -> int:
 
 
 def mnemosyne_command(args):
+    # LOCAL PATCH: P75 the Hermes CLI ignores a handler's return value, so
+    # every failure path in the dispatcher (export/import included) used to
+    # exit 0. Convert a non-zero return into the exit the CLI honours.
+    code = _mnemosyne_dispatch(args)
+    if code:
+        raise SystemExit(code)
+    return code
+
+
+def _mnemosyne_dispatch(args):
     """Dispatch ``hermes mnemosyne <subcommand>``."""
     cmd = getattr(args, "mnemosyne_cmd", None)
     if not cmd:
