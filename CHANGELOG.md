@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `.github/workflows/release.yml` runs after the CI workflow succeeds, checks
+  out the commit CI verified, and pins its checkout action; the docs no longer
+  claim there are no releases.
+
 ## [3.1.0] - 2026-12-14
 
 ### Added

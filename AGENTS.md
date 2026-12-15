@@ -54,8 +54,9 @@ history keep it; do not restore it.
 - **No Hermes version requirement.** Do not add a supported range, a minimum or
   an upper bound for `hermes-agent`; `doctor` only prints the detected version
   (patch P30). CI installs the newest Hermes.
-- **No GitHub releases.** Updates ship as commits on `main`; there is no release
-  workflow. `scripts/update.sh` (`update.ps1` on Windows) is the update contract:
+- **Releases and updates.** A version bump on `main` is tagged and released by
+  `.github/workflows/release.yml` after CI succeeds. Updates ship as commits on
+  `main`; `scripts/update.sh` (`update.ps1` on Windows) is the update contract:
   `--check` exits 10 when an update exists and changes nothing; `--apply` is
   fast-forward only, refuses a dirty tree, and rolls back when the install or
   `doctor` fails. The agent prompt in `README.md` and `docs/AGENT_SETUP.md` §6

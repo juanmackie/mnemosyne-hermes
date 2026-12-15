@@ -116,17 +116,18 @@ See `MCP_SERVER.md` and `docs/MCP_CLIENT_CONFIGS.md`.
 
 ## 6. Keep it updated
 
-Updates are commits on `main` of the checkout from step 1 — there are no GitHub
-releases. `scripts/update.sh` (native Windows: `scripts\update.ps1`) is the one
+Updates are commits on `main` of the checkout from step 1; a version bump is
+released automatically once CI passes. `scripts/update.sh` (native Windows: `scripts\update.ps1`) is the one
 tool for both noticing and applying them:
 
 | Command | Effect | Exit |
 | --- | --- | --- |
-| `scripts/update.sh --check` | Fetch, print new commits. Changes nothing. | `0` current, `10` update available |
+| `scripts/update.sh --check` | Fetch, print new commits. Changes no tracked files. | `0` current, `10` update available |
 | `scripts/update.sh --apply [-- INSTALL_ARGS]` | Fast-forward, `./install.sh --yes INSTALL_ARGS`, `hermes mnemosyne doctor --no-fix`. Restores the old commit and install if either fails. | `0` ok, `1` failed |
 
-`--quiet` prints nothing when already current. `--apply` refuses a dirty tree,
-a diverged history or another branch, and never touches the memory database.
+`--quiet` prints nothing when already current. `--apply` refuses tracked
+changes (untracked files are allowed), a diverged history or another branch,
+and never touches the memory database.
 Pass the same `--venv` / `--hermes-home` you gave the installer after `--`.
 
 **Following a branch instead of `main`.** `--branch` accepts a branch name.
