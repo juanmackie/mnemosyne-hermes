@@ -2,6 +2,7 @@
 param(
     [switch]$DryRun,
     [switch]$Yes,
+    # Accepted for parity with install.sh; Windows always deploys a copy.
     [switch]$Copy,
     [switch]$Uninstall,
     [switch]$Purge,
@@ -157,18 +158,67 @@ function Write-Provenance([string]$Directory) {
 
 function Read-ConfigProvider {
     if (-not (Test-Path -LiteralPath $Config -PathType Leaf)) { return '' }
+    # Stdlib only: PyYAML is not part of the Hermes venv (Hermes 0.22 dropped
+    # it), and importing it here made every read fail, which could clear a
+    # provider selection the user already had. Same reader as install.sh.
     $reader = @'
-import pathlib, sys, yaml
-try:
-    data = yaml.safe_load(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}
-except Exception:
-    raise SystemExit(2)
-memory = data.get("memory") if isinstance(data, dict) else None
-provider = memory.get("provider", "") if isinstance(memory, dict) else ""
-print(provider if isinstance(provider, str) else "")
+import pathlib
+import sys
+
+
+def _strip_yaml_comment(value):
+    quote = ""
+    for index, char in enumerate(value):
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char == "#" and (index == 0 or value[index - 1] in " \t"):
+            return value[:index].strip()
+    return value.strip()
+
+
+def _yaml_scalar(raw):
+    value = _strip_yaml_comment(raw)
+    if len(value) >= 2 and value[0] in "'\"" and value[-1] == value[0]:
+        return value[1:-1]
+    return value
+
+
+def _memory_provider(path):
+    """Read memory.provider without a YAML dependency (stdlib only)."""
+    try:
+        lines = pathlib.Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        raise SystemExit(1)
+    stack = []
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        key, separator, tail = stripped.partition(":")
+        if not separator:
+            continue
+        key = key.strip()
+        value = _yaml_scalar(tail)
+        if value[:1] in ("'", '"'):
+            raise SystemExit(1)  # unterminated quote: refuse to guess
+        while stack and indent <= stack[-1][0]:
+            stack.pop()
+        if not value:
+            stack.append((indent, key))
+            continue
+        if key == "provider" and [name for _, name in stack] == ["memory"]:
+            return value
+    return ""
+
+
+print(_memory_provider(sys.argv[1]))
 '@
     $value = Invoke-PythonCode $reader @($Config)
-    if ($script:PythonExitCode -ne 0) { return '' }
+    if ($script:PythonExitCode -ne 0) { Fail "could not read the current memory.provider from $Config" }
     return [string]($value | Select-Object -Last 1)
 }
 
@@ -409,9 +459,9 @@ if ($Uninstall) {
     if ((Test-Path -LiteralPath $Plugin) -and -not (Test-ReparsePoint $Plugin) -and -not (Test-InstallerCopy $Plugin)) {
         Fail "refusing to remove ${Plugin}: it changed after preflight"
     }
-    if ($HermesCommand -and (Read-ConfigProvider) -eq 'mnemosyne') {
-        Invoke-Hermes @('config', 'set', 'memory.provider', '')
-        if ($HermesPM) { Invoke-Hermes @('pm', 'install') }
+    if ((Read-ConfigProvider) -eq 'mnemosyne') {
+        Write-Host "NOTE: $Config still selects memory.provider=mnemosyne."
+        Write-Host "      Point it elsewhere (or clear it) before restarting Hermes."
     }
     if (Test-Path -LiteralPath $Plugin) {
         if (Test-ReparsePoint $Plugin) { Remove-Item -LiteralPath $Plugin -Force }
@@ -432,7 +482,7 @@ if ($Uninstall) {
 
 if (-not (Test-Path -LiteralPath $Provider -PathType Container)) { Fail "vendored provider missing: $Provider" }
 Assert-SafeChildTarget $Plugin (Join-Path $HermesHome 'plugins') | Out-Null
-if (-not $HermesCommand -and (Test-Path -LiteralPath $Config)) { Fail 'cannot select memory.provider: no Hermes CLI was found; pass the correct -Venv/-Python' }
+if (-not $DryRun -and -not $HermesCommand -and (Test-Path -LiteralPath $Config)) { Fail 'cannot select memory.provider: no Hermes CLI was found; pass the correct -Venv/-Python' }
 
 Write-Host 'Hermes provider install plan'
 Write-Host "  provider source  : $Provider"
@@ -505,6 +555,12 @@ try {
     if (-not (Test-ProviderRegistration)) { Fail 'installed plugin does not expose exactly one available provider and CLI command' }
     if (-not (Test-EngineImport)) { Fail "mnemosyne-memory engine cannot be imported from $VenvPython" }
     if (-not (Test-HermesLoaderSelection)) { Fail 'Hermes memory-provider loader does not resolve mnemosyne to the deployed provider class' }
+    if ($HermesCommand) {
+        Write-Host '== Running doctor'
+        Invoke-Hermes @('mnemosyne', 'doctor', '--no-fix')
+    } else {
+        Write-Warning "no Hermes CLI was found; run 'hermes mnemosyne doctor --no-fix' yourself after install (it must exit 0)."
+    }
 
     $deployCommitted = $true
     Write-Host "`nInstalled. Restart Hermes so it loads the provider."

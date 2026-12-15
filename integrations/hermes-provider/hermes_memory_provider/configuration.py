@@ -51,6 +51,35 @@ def _yaml_safe_load(text: str) -> Any:
     return parser.load(text)
 
 
+def _yaml_safe_dump(data: Any, stream: Any) -> None:
+    """Write YAML with whichever dumper this Hermes install ships.
+
+    Mirrors _yaml_safe_load: PyYAML on <= 0.21, hermes_yaml or ruamel on 0.22+.
+    """
+    # LOCAL PATCH: P73 the writer side of P34; a hard `import yaml` here lost
+    # every saved config value on a ruamel-only Hermes.
+    try:
+        import yaml
+    except ImportError:
+        pass
+    else:
+        yaml.safe_dump(data, stream, default_flow_style=False, allow_unicode=True)
+        return
+    try:
+        from hermes_yaml import safe_dump
+    except ImportError:
+        pass
+    else:
+        safe_dump(data, stream)
+        return
+    from ruamel.yaml import YAML
+
+    dumper = YAML()
+    dumper.default_flow_style = False
+    dumper.allow_unicode = True
+    dumper.dump(data, stream)
+
+
 def _mapping(path: Path) -> dict[str, Any]:
     try:
         text = path.read_text(encoding="utf-8")

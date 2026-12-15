@@ -88,6 +88,16 @@ Options:
 EOF
 }
 
+need_value() {
+  # An option that takes a value: refuse a bare flag instead of tripping
+  # over `set -u` with an unbound $2 and an unclear message.
+  [[ $# -ge 2 ]] || {
+    printf 'Missing value for %s\n' "$1" >&2
+    usage >&2
+    exit 2
+  }
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
   --dry-run)
@@ -115,18 +125,22 @@ while [[ $# -gt 0 ]]; do
     shift
     ;;
   --venv)
+    need_value "$@"
     VENV="$2"
     shift 2
     ;;
   --python)
+    need_value "$@"
     PY_OVERRIDE="$2"
     shift 2
     ;;
   --hermes-home)
+    need_value "$@"
     HERMES_HOME="$2"
     shift 2
     ;;
   --db-path)
+    need_value "$@"
     DB_PATH="$2"
     shift 2
     ;;

@@ -544,8 +544,8 @@ The threshold was 783 lines. Four of the seven upstream files are untouched
 
 The consequence is concrete and already visible: the hash ledger mostly records
 our own edits, a patch-regeneration commit silently dropped a hunk and left
-`main` red for two weeks (see `../engine-patches/README.md`), and none of the
-43 patches has been offered upstream.
+`main` red for two weeks (see `../engine-patches/README.md`), and no patch in
+this ledger has been offered upstream.
 
 ### Decision (2026-11-10): promote to a formal fork
 
@@ -937,3 +937,36 @@ doctor hash audit is unavailable. Regression coverage is in
 | Behaviour | On gateway startup with Mnemosyne selected, the repository-backed provider resolves the engine without importing it. It checks distribution identity, audits the files, runs P47 on drift and verifies the result before the first engine import. A failed check or a stale engine already loaded in the process blocks provider use and logs a recovery command. Copied installs and diagnostic commands keep their existing behavior. |
 | Verification | `tests/test_doctor_patch_repair.py` covers first-boot availability, repeat startup, read-only discovery, shadowing, preloaded code and unknown source changes with compatible constructors. |
 | Upstream | Not sent. Uses this repository's audited patch set. |
+
+### P73 — save_config uses the shipped YAML loader/dumper and stages its write
+
+| | |
+| --- | --- |
+| File | `hermes_memory_provider/__init__.py` (`save_config`), `hermes_memory_provider/configuration.py` (`_yaml_safe_dump`) |
+| Date | 2026-12-15 |
+| Reason | The writer still did a hard `import yaml`. Hermes 0.22+ ships ruamel only (P34), so every save raised ImportError inside a broad `except` and was logged at debug: config changes silently vanished. The write also truncated `config.yaml` in place, so a failure mid-write could corrupt it. |
+| Behaviour | The read goes through `configuration._yaml_safe_load`; the write goes through the new `_yaml_safe_dump` (PyYAML, then `hermes_yaml.safe_dump`, then ruamel). New content is staged in a sibling temp file and `os.replace`d; a failed save removes the stage and logs a warning instead of disappearing at debug. |
+| Verification | `tests/test_provider_config_write.py` covers a round trip through the shipped loader, the staged replace, and a failed dump leaving the original file byte-identical. `python tests/test_vendored_provider.py` gates the snapshot hash. |
+| Upstream | Not sent. |
+
+### P74 — pending-approval records are staged owner-only
+
+| | |
+| --- | --- |
+| File | `hermes_memory_provider/__init__.py` (`_stage_pending_write`) |
+| Date | 2026-12-15 |
+| Reason | With `memory.write_approval` on, full memory content is staged under `$HERMES_HOME/pending/memory`, and the default umask made those files world-readable. The P17 checkpoint path was already hardened to owner-only, so two content-bearing side stores had different security postures. |
+| Behaviour | The directory is created with mode 0700 (an existing directory is left as it is) and each record file is opened `O_CREAT|O_EXCL` with mode 0600. The record format is unchanged. |
+| Verification | `tests/test_provider_config_write.py` asserts the file mode; `python tests/test_vendored_provider.py` gates the snapshot hash. |
+| Upstream | Not sent. |
+
+### P75 — a non-zero CLI handler return becomes an exit code
+
+| | |
+| --- | --- |
+| File | `hermes_memory_provider/cli.py` (`mnemosyne_command` wrapper, `_mnemosyne_dispatch`) |
+| Date | 2026-12-15 |
+| Reason | The Hermes CLI ignores a handler's return value (the doctor branch already documents this). Every `return 1` in `mnemosyne_command` -- export/import failures, usage errors, a partial import -- therefore exited 0, so scripts and agents believed the work succeeded. |
+| Behaviour | The dispatcher is renamed `_mnemosyne_dispatch`, and `mnemosyne_command` (the handler Hermes registers) calls it and raises `SystemExit(code)` for a non-zero return. Successful returns and handlers that already raise are unchanged. |
+| Verification | `tests/test_provider_config_write.py` drives the parser with an export that fails and asserts SystemExit(1); `python tests/test_vendored_provider.py` gates the snapshot hash. |
+| Upstream | Not sent. |

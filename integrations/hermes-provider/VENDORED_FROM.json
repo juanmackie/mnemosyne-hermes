@@ -17,9 +17,9 @@
   },
   "files": {
     "hermes_memory_provider/__init__.py": {
-      "sha256": "9LmHnhBTxz34fzupOjM6Qof717ttI5xZwlkCWI785FI",
-      "bytes": 325764,
-      "lines": 6833
+      "sha256": "a_4RHhfhr4APZ2TmJqDuJZdXAKUW1ImCc6Qux-br36Y",
+      "bytes": 326737,
+      "lines": 6853
     },
     "hermes_memory_provider/audit.py": {
       "sha256": "D9GLkqzg6Nd--AdouH1YIe731WhXpFwvgZEKgGRcAdg",
@@ -27,9 +27,9 @@
       "lines": 390
     },
     "hermes_memory_provider/cli.py": {
-      "sha256": "ejaVrQg8M0qViyvBYRUXEaU0EoTRiP6CpTadcS8JV8U",
-      "bytes": 75009,
-      "lines": 1660
+      "sha256": "4JxyEGSxqUgfGI_D9e-_NxsQPRnhVYztWaphCjUw_Ds",
+      "bytes": 75361,
+      "lines": 1670
     },
     "hermes_memory_provider/hermes_llm_adapter.py": {
       "sha256": "FpY393NdH7q0T1fchBSFzOwhB8Ph8DNyMOAQwQVe1Lw",
@@ -57,9 +57,9 @@
       "lines": 404
     },
     "hermes_memory_provider/configuration.py": {
-      "sha256": "Mli5dG0X7O_TaGDAXlcFU_vCuSq79NaYR6tcB3ZrTno",
-      "bytes": 5679,
-      "lines": 153
+      "sha256": "0yy8opXysu8rWg4ACekKQEpPP1tEMpuOAfAtqV1wcQU",
+      "bytes": 6497,
+      "lines": 182
     },
     "hermes_memory_provider/source_check.py": {
       "sha256": "uFDXpMFQwDe-V_tOaIw17-4l1QcIFHnADoIbdBuuKQ4",
@@ -128,7 +128,9 @@
       "P62 recent-session continuity: up to two newest session user rows are injected when they share a meaningful token with the query or clear the 0.45 cosine gate; global rows excluded, no second model call, every knob in the prefetch cache key",
       "P69 stale open loops expire from prefetch after MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS (default 30; 0 disables): undated loops older than the window are skipped, due-dated loops are always kept, malformed due dates no longer exempt a stale loop",
       "P70 prefetch cache key observes MNEMOSYNE_VEC_WEIGHT/FTS_WEIGHT/IMPORTANCE_WEIGHT and MNEMOSYNE_AUTHOR_ID env fallbacks (profile-unset weights resolve in the engine) plus the P68 closable open-loops tool gate; temporal-halflife env checked unreachable (profile always passes a concrete halflife)",
-      "P72 gateway preflight audits and repairs the selected engine before importing BEAM after a Hermes PM rebuild"
+      "P72 gateway preflight audits and repairs the selected engine before importing BEAM after a Hermes PM rebuild",
+      "P73 save_config reads/writes through the shipped YAML loader/dumper and stages the write atomically",
+      "P74 pending-approval records are staged owner-only (0700 dir, 0600 file)"
     ],
     "hermes_memory_provider/cli.py": [
       "P4 doctor names the required engine and the install command on failure",
@@ -151,7 +153,8 @@
       "P47 doctor's fix path re-applies the audited engine patches to the generation it runs under (post-PM-rebuild repair); --no-fix and scripts/update.sh never write",
       "P56 doctor notes a running gateway that predates the engine on disk (informational, never gates exit)",
       "P60 doctor read-only embedding-dimension mismatch note (informational, never gates exit)",
-      "P61 doctor read-only embedding-store health: majority embedding-model mismatch is a critical failure, coverage gap and orphan vector rows are notes (Issues #65/#67)"
+      "P61 doctor read-only embedding-store health: majority embedding-model mismatch is a critical failure, coverage gap and orphan vector rows are notes (Issues #65/#67)",
+      "P75 mnemosyne_command converts a non-zero dispatcher return into SystemExit, since Hermes ignores handler return values"
     ],
     "hermes_memory_provider/pyproject.toml": [
       "P25 local directory-plugin dependency declaration for Hermes PM, using the unchanged audited engine pin"
@@ -166,7 +169,8 @@
       "P43 use engine provenance when legacy metadata lacks refs and filter review queue candidates by verifiability"
     ],
     "hermes_memory_provider/configuration.py": [
-      "P31 new local read-only selected-profile configuration and shared database/bank resolution; reject unreadable config and ambiguous bank identity"
+      "P31 new local read-only selected-profile configuration and shared database/bank resolution; reject unreadable config and ambiguous bank identity",
+      "P73 the writer half of P34: _yaml_safe_dump uses PyYAML, hermes_yaml or ruamel so a save no longer disappears on a ruamel-only Hermes"
     ],
     "hermes_memory_provider/source_check.py": [
       "P41 one-memory source checking with exact-quote citations and proposal-only output",
@@ -185,6 +189,11 @@
       "sha256": "Cign9joHHQmb6-XpqyhDHyvSgyzK8d6Yd06fnQknLnc",
       "bytes": 676,
       "lines": 13
+    },
+    "hermes_memory_provider/plugin.yaml": {
+      "sha256": "Fl3eA5DIrKIRvXreJIbMBXgDmLg25duCdzzZaMOKm20",
+      "bytes": 224,
+      "lines": 9
     }
   }
 }
