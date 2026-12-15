@@ -35,6 +35,7 @@ import tempfile
 from collections.abc import Iterator
 
 import pytest
+import support
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 MAINTAIN = ROOT / "scripts" / "maintenance" / "mnemosyne-maintain.py"
@@ -503,8 +504,7 @@ def test_maintenance_backfill_dry_run_uses_the_patched_engine(
 
     bin_dir = pathlib.Path(sys.executable).parent
     engine = bin_dir / "mnemosyne"
-    if not engine.is_file():
-        pytest.skip(f"the engine CLI is not installed beside {sys.executable}")
+    support.require(engine.is_file(), f"the engine CLI is not installed beside {sys.executable}")
 
     result = subprocess.run(
         [

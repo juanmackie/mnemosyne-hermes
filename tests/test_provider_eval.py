@@ -106,4 +106,4 @@ def test_public_prefetch_engine_outcomes(tmp_path):
     assert len(evidence["provider_source_tree_sha256"]) == 64
     assert evidence["held_out_metrics"]["case_count"] == len(FIXTURES["held_out_cases"])
     assert evidence["held_out_metrics"]["execution_errors"] == 0
-    assert evidence["held_out_metrics"]["task_recall"] is not None
+    assert 0 < evidence["held_out_metrics"]["task_recall"] <= 1

@@ -58,6 +58,16 @@ def _env(**pairs):
                 os.environ[key] = value
 
 
+def _assert_aligned_table(lines):
+    """Every column the separator marks starts a non-empty cell in the row."""
+    starts = [
+        i for i, char in enumerate(lines[1]) if char == "-" and (i == 0 or lines[1][i - 1] != "-")
+    ]
+    assert len(starts) >= 3, lines
+    for start in starts:
+        assert lines[2][start : start + 1].strip(), (start, lines)
+
+
 def _run(argv, stdin_text=""):
     """Call the CLI; return (exit code, stdout, stderr).
 
@@ -485,7 +495,7 @@ def test_format_json_emits_one_parseable_document():
         lines = out.splitlines()
         assert len(lines) == 3, out  # header, separator, one result
         assert "CONTENT" in lines[0], out
-        assert set(lines[1]) == {"-", " "}, out
+        _assert_aligned_table(lines)
         assert "json please" in lines[2], out
 
         code, out, err = _run(["--db-path", db, "list"])
@@ -494,7 +504,7 @@ def test_format_json_emits_one_parseable_document():
         assert len(lines) == 3, out
         assert lines[0].startswith("ID") and "CONTENT" in lines[0], out
         assert "NAMESPACE" in lines[0] and "IMPORTANCE" in lines[0], out
-        assert set(lines[1]) == {"-", " "}, out
+        _assert_aligned_table(lines)
         assert "json please" in lines[2], out
 
 

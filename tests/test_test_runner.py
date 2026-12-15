@@ -83,6 +83,17 @@ def test_runner_preserves_native_pythonpath_and_python_path_with_spaces(
         encoding="utf-8",
         newline="\n",
     )
+    with wrapper.open("a", encoding="utf-8") as handle:
+        handle.write(
+            os.linesep.join(
+                (
+                    'if [[ -n "${TEST_ENGINE_CAPTURE:-}" ]]; then',
+                    '  printf "%s" "${MNEMOSYNE_REQUIRE_ENGINE-<unset>}" > "$TEST_ENGINE_CAPTURE"',
+                    "fi",
+                    "",
+                )
+            )
+        )
     wrapper.chmod(0o755)
 
     env = os.environ.copy()
@@ -131,3 +142,32 @@ def test_runner_preserves_native_pythonpath_and_python_path_with_spaces(
         timeout=60,
     )
     assert capture.read_text(encoding="utf-8").split(os.pathsep) == [expected_src]
+
+    engine_capture = tmp_path / "captured require-engine.txt"
+    env["TEST_ENGINE_CAPTURE"] = _bash_path(engine_capture)
+    subprocess.run(
+        [bash, _bash_path(ROOT / "test-all.sh"), "--require-engine"],
+        cwd=ROOT,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert engine_capture.read_text(encoding="utf-8") == "1"
+
+
+def test_runner_rejects_an_unknown_option() -> None:
+    bash = _find_bash()
+    if not bash:
+        pytest.skip("bash is unavailable")
+    assert bash
+    result = subprocess.run(
+        [bash, _bash_path(ROOT / "test-all.sh"), "--bogus-option"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 2, result
+    assert "Unknown option" in result.stderr, result.stderr

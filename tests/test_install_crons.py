@@ -131,8 +131,8 @@ def test_dry_run_creates_nothing(crons):
     assert "mnemosyne-update-check" in result.stdout
     assert "mnemosyne-doctor-check" in result.stdout
     assert not state.exists()
-    assert not list((home / "scripts").glob("*")) if (home / "scripts").exists() else True
-    assert "cron create" not in log.read_text() if log.exists() else True
+    assert not (home / "scripts").exists() or not list((home / "scripts").glob("*"))
+    assert not log.exists() or "cron create" not in log.read_text()
 
 
 def test_install_registers_seven_jobs_including_update_and_doctor_checks(crons):
