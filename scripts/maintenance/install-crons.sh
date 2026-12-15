@@ -198,7 +198,7 @@ printf 'Hermes home: %s\n' "$HERMES_HOME"
 printf 'Interpreter: %s\n' "$PYTHON_BIN"
 # Show the database the jobs will actually touch. A wrong home is otherwise
 # invisible until a backup contains somebody else's memories.
-db_line="$("$PYTHON_BIN" "$MAINTAIN" report --hermes-home "$HERMES_HOME" 2>&1 | head -n 1)"
+db_line="$("$PYTHON_BIN" "$MAINTAIN" report --hermes-home "$HERMES_HOME" 2>&1 | head -n 1 || true)"
 printf 'Database:    %s\n\n' "${db_line:-unresolved}"
 
 created=0

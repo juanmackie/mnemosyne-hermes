@@ -206,7 +206,8 @@ the rest of the safety arguments, are in
 
 ### Updates
 
-Updates ship as commits on `main`; there are no GitHub releases to watch.
+Updates ship as commits on `main`, and a version bump is released automatically
+once CI passes.
 `scripts/update.sh` (native Windows: `scripts\update.ps1`) checks and applies
 them:
 

@@ -1,13 +1,16 @@
 name: Release
 
-# Cuts a GitHub release whenever the declared version on main has no tag yet.
-# The version in src/mnemosyne_lite/__init__.py is the single source of truth:
-# bump it, move the CHANGELOG's Unreleased entries under the matching
-# `## [<version>] - <date>` heading, and push to main. Nothing happens on a
-# push that does not change the version.
+# Cuts a GitHub release whenever the declared version on main has no tag yet,
+# after the CI workflow for that commit has succeeded. The version in
+# src/mnemosyne_lite/__init__.py is the single source of truth: bump it, move
+# the CHANGELOG's Unreleased entries under the matching `## [<version>]`
+# heading, and push to main. Nothing happens on a push that does not change
+# the version.
 
 on:
-  push:
+  workflow_run:
+    workflows: ["Python CI (Hermes-first)"]
+    types: [completed]
     branches: [main]
 
 permissions:
@@ -19,10 +22,19 @@ concurrency:
 
 jobs:
   release:
+    # A red CI must never publish, and only a push to main may release; a
+    # pull-request run whose head branch happens to be named main must not.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          # The release is for the commit CI just verified, not for whatever
+          # main points at when this job starts.
+          ref: ${{ github.event.workflow_run.head_sha }}
           # Tags must be present to decide whether this version already shipped.
           fetch-depth: 0
 
@@ -52,7 +64,9 @@ jobs:
           import re
           ver = "${{ steps.version.outputs.version }}"
           text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
-          match = re.search(rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+          match = re.search(
+              rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S
+          )
           notes = match.group(1).strip() if match else ""
           pathlib.Path("notes.md").write_text(notes or f"Release v{ver}.", encoding="utf-8")
           PY
@@ -65,4 +79,4 @@ jobs:
           gh release create "v${{ steps.version.outputs.version }}" \
             --title "v${{ steps.version.outputs.version }}" \
             --notes-file notes.md \
-            --target "${{ github.sha }}"
+            --target "${{ github.event.workflow_run.head_sha }}"

@@ -24,7 +24,7 @@ PYCHECK
 then
     if [ "${MNEMOSYNE_REQUIRE_ENGINE:-0}" = "1" ]; then
         echo "FAIL: the pinned engine is not importable (MNEMOSYNE_REQUIRE_ENGINE=1)"
-        echo "      install it: uv pip install mnemosyne-memory==3.15.1 && $PY scripts/apply_engine_patches.py"
+        echo "      install the pinned engine (integrations/hermes-provider/pyproject.toml) and run: $PY scripts/apply_engine_patches.py"
         exit 1
     fi
     echo "SKIP: the pinned engine is not importable; scorecard gate needs it."

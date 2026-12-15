@@ -969,7 +969,7 @@ def validate(ledger: Any) -> list[str]:
 
 def cmd_validate(args: argparse.Namespace) -> int:
     """Check the ledger on disk. Takes no in-memory ledger: it reads the file."""
-    path = Path(args.file) if args.file else DEFAULT_LEDGER
+    path = Path(args.file) if args.file else Path(args.ledger)
     ledger = load(path)
     errors = validate(ledger)
     if errors:
