@@ -361,6 +361,61 @@ def test_resolve_db_path_rejects_non_sqlite():
             os.environ["DATABASE_URL"] = old
 
 
+def test_resolve_db_path_boundaries():
+    old = os.environ.get("DATABASE_URL")
+    try:
+        os.environ.pop("DATABASE_URL", None)
+        assert resolve_db_path() == os.path.expanduser("~/.mnemosyne-lite/mnemosyne.db")
+        os.environ["DATABASE_URL"] = "file:///tmp/x.db"
+        assert resolve_db_path() == "/tmp/x.db"
+        for value in (":memory:", "sqlite://", "sqlite:///:memory:"):
+            os.environ["DATABASE_URL"] = value
+            try:
+                resolve_db_path()
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"{value} must be rejected")
+        try:
+            resolve_db_path(":memory:")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("an explicit :memory: path must be rejected")
+    finally:
+        if old is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = old
+
+
+def test_lite_declared_refusals():
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            PythonMemoryStorage(":memory:")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(":memory: must be rejected")
+        store = PythonMemoryStorage(str(Path(d) / "refusals.db"))
+        try:
+            try:
+                store.remember("x" * 100_001, "ns", 5)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("content over 100000 characters must be rejected")
+            assert store.remember("x" * 100_000, "ns", 5)["success"]
+            try:
+                store.list_memories(sort_by="bogus")
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("an unknown sort_by must be rejected")
+        finally:
+            store.close()
+
+
 def test_foreign_schemas_are_refused_without_writing():
     """A database that is not a lite store is refused byte-identically.
 

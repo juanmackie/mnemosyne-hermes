@@ -58,6 +58,11 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["B011"]  # assert False is how a plain-assert suite reports a failure
 
+[tool.pytest.ini_options]
+# The runner's --skip-llm filter is `-m "not llm"`; an unregistered marker would
+# make that filter silently wrong for the next LLM test.
+markers = ["llm: calls a language model; skipped by test-all.sh --skip-llm"]
+
 [tool.mypy]
 # Type-check the code this repo owns, in the same scope as pyright.
 files = ["src/mnemosyne_lite", "tests"]

@@ -16,6 +16,7 @@ import subprocess
 import sys
 
 import pytest
+import support
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "maintenance" / "mnemosyne-maintain.py"
@@ -823,12 +824,16 @@ def test_backfill_refuses_missing_db_and_accepts_custom_name(tmp_path):
 
 def test_backfill_reports_a_missing_engine_function(tmp_path):
     """The probe runs under the engine interpreter and its refusal is surfaced."""
-    beam = pytest.importorskip("mnemosyne.core.beam")
+    beam_modules = support.import_engine("mnemosyne.core.beam")
+    if beam_modules is None:
+        return  # direct run without pytest: skip printed above
+    (beam,) = beam_modules
     if hasattr(beam, "backfill_missing_embeddings"):
         pytest.skip("this engine build provides backfill_missing_embeddings")
     engine = shutil.which("mnemosyne")
     if not engine or not pathlib.Path(engine).with_name("python").exists():
-        pytest.skip("engine CLI with a sibling interpreter is not installed")
+        support.require(False, "engine CLI with a sibling interpreter is not installed")
+        return
 
     db = make_engine_db(tmp_path / "mnemosyne.db", embedded=10)
     result = run("backfill", "--db-path", str(db), "--dry-run", env={"MNEMOSYNE_CLI": engine})

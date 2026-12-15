@@ -62,7 +62,7 @@ def resolve_db_path(db_path: str | None = None) -> str:
         path = parsed.path or parsed.netloc
         if parsed.netloc and parsed.netloc != "localhost":
             path = parsed.netloc + parsed.path
-        if path in ("", "/"):
+        if path in ("", "/") or path.endswith("/:memory:") or path == ":memory:":
             return _filesystem_path(":memory:")
         return _filesystem_path(path)
 

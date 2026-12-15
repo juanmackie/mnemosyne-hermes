@@ -21,6 +21,7 @@ import types
 from unittest.mock import patch
 
 import pytest
+import support
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PROVIDER_ROOT = ROOT / "integrations" / "hermes-provider"
@@ -1274,7 +1275,7 @@ def test_session_end_retries_locally_when_the_summariser_raises_typeerror(monkey
         return beam
 
     monkeypatch.setattr(provider_mod, "_get_beam_class", lambda: make_worker)
-    local_llm = pytest.importorskip("mnemosyne.core.local_llm")
+    (local_llm,) = support.import_engine("mnemosyne.core.local_llm")
     monkeypatch.setattr(local_llm, "HOST_LLM_ENABLED", True, raising=False)
 
     provider._start_consolidation("session_end")
