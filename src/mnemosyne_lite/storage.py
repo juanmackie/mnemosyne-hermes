@@ -85,7 +85,7 @@ class PythonMemoryStorage:
     Provides the same interface as MnemosyneClient but with
     direct database access — no subprocess overhead.
 
-    Thread safety: Each operation opens its own connection.
+    Thread safety: Each thread gets its own connection, cached thread-locally.
     For concurrent writes, enable WAL mode (default).
     """
 
@@ -318,7 +318,15 @@ class PythonMemoryStorage:
         against a file we may end up refusing (the journal mode is persistent
         and therefore deliberately left untouched here: see _configure).
         """
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=30.0)
+        except sqlite3.Error as e:
+            # A lock stays an OperationalError so _init_schema_resilient can
+            # retry it; every other open failure (a directory, an unreadable
+            # file) becomes the StorageError the CLI reports as one line.
+            if _is_lock_error(e):
+                raise
+            raise StorageError(f"cannot open {self.db_path}: {e}") from e
         # Named access for _row_to_dict; Row still supports row[0] indexing, so
         # the index-based callers keep working.
         conn.row_factory = sqlite3.Row
@@ -821,8 +829,8 @@ class PythonMemoryStorage:
         is ~0.1us on the memo-hit path where a per-id Counter.update cost
         ~0.9us — and warm recall p50 lives entirely on that path.
         """
-        # pending is never set to None (flush swaps in a fresh list), so
-        # AttributeError is the only miss case — try/except is the cheap path.
+        # ThreadState.pending starts as None; a flush swaps in a fresh list,
+        # so the None check is the only miss case.
         state = self._state()
         if state.pending is None:
             state.pending = []
@@ -988,6 +996,7 @@ class PythonMemoryStorage:
                 init_conn.execute("PRAGMA foreign_keys=OFF")
             init_conn.execute("BEGIN IMMEDIATE")
             compact_after_migration = False
+            rebuild_after_recovery = False
             try:
                 init_conn.execute(self.SCHEMA)
                 for ddl in self.FTS_DDL:
@@ -1001,9 +1010,17 @@ class PythonMemoryStorage:
                 for drop_sql in self.DROPPED_INDEXES:
                     init_conn.execute(drop_sql)
                 columns = {row[1] for row in init_conn.execute("PRAGMA table_info(memories)")}
-                if "remove_content_lower" in migration_actions and "content_lower" in columns:
-                    compact_after_migration = True
-                    self._remove_content_lower(init_conn)
+                if "remove_content_lower" in migration_actions:
+                    if "content_lower" in columns:
+                        compact_after_migration = True
+                        self._remove_content_lower(init_conn)
+                    else:
+                        # An earlier v2->v3 open swapped the table but stopped
+                        # before finishing (crash between the two commits below).
+                        # Its FTS rowids may be stale: rebuild before declaring
+                        # v3. v0/v1 stores never had content_lower to remove.
+                        if classified_version == 2:
+                            rebuild_after_recovery = True
                 for ddl in self.INDEXES:
                     name = ddl.split("IF NOT EXISTS", 1)[1].split()[0]
                     row = init_conn.execute(
@@ -1022,15 +1039,27 @@ class PythonMemoryStorage:
                     and init_conn.execute("PRAGMA foreign_key_check").fetchone()
                 ):
                     raise sqlite3.IntegrityError("schema migration would violate a foreign key")
-                init_conn.execute(f"PRAGMA user_version = {self.SCHEMA_VERSION}")
+                if rebuild_after_recovery:
+                    init_conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+                if not compact_after_migration:
+                    init_conn.execute(f"PRAGMA user_version = {self.SCHEMA_VERSION}")
                 init_conn.commit()
                 if compact_after_migration:
-                    # Table replacement releases old pages to SQLite's freelist;
-                    # VACUUM returns that space to the filesystem, but may
-                    # renumber hidden rowids. Rebuild the external-content FTS
-                    # index so its rowid mapping stays aligned afterwards.
-                    init_conn.execute("VACUUM")
+                    # Table replacement releases old pages to SQLite's freelist.
+                    # VACUUM returns them to the filesystem, but it can renumber
+                    # hidden rowids and cannot run inside a transaction, so the
+                    # version stays v2 until the rebuild commits: a crash in
+                    # this window is recovered by the next open, which sees the
+                    # swapped table and rebuilds the index.
+                    try:
+                        init_conn.execute("VACUUM")
+                    except sqlite3.Error:
+                        logger.warning(
+                            "VACUUM after migration failed; the free pages stay for reuse",
+                            exc_info=True,
+                        )
                     init_conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+                    init_conn.execute(f"PRAGMA user_version = {self.SCHEMA_VERSION}")
                     init_conn.commit()
                 # recall_keys backfill. The mirror is created after the
                 # (possibly compacting) migration so its rowids are final —
@@ -1453,6 +1482,37 @@ class PythonMemoryStorage:
             "removed": removed,
             "auto_applied": auto_apply,
         }
+
+    def reconcile_indexes(self) -> dict[str, Any]:
+        """Re-derive the FTS index and recall_keys mirror from memories.
+
+        Both are derived state: a crash can leave them disagreeing with the
+        rows they index (the v2->v3 migration had exactly that window), and a
+        stale index is silently wrong, not broken. Runs as an explicit
+        maintenance step, never on open, because the check reads the corpus.
+        """
+        conn = self._conn()
+        fts_ok = True
+        try:
+            try:
+                conn.execute(
+                    "INSERT INTO memories_fts(memories_fts, rank) VALUES('integrity-check', 1)"
+                )
+            except sqlite3.Error:
+                fts_ok = False
+                conn.rollback()
+                conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+            conn.execute("DELETE FROM recall_keys")
+            mirrored = conn.execute(
+                "INSERT INTO recall_keys (rowid, importance, created_at, id) "
+                "SELECT rowid, importance, created_at, id FROM memories"
+            ).rowcount
+            conn.commit()
+        except sqlite3.Error as e:
+            conn.rollback()
+            logger.exception("Index reconciliation failed")
+            raise StorageError(f"index reconciliation failed on {self.db_path}: {e}") from e
+        return {"fts_verified": fts_ok, "recall_keys": mirrored}
 
     def count(self, namespace: str | None = None) -> int:
         """

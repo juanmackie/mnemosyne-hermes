@@ -56,7 +56,9 @@ def resolve_db_path(db_path: str | None = None) -> str:
                 f"Unsupported DATABASE_URL scheme {parsed.scheme!r}; "
                 "Mnemosyne storage is SQLite-only (use sqlite:///path or a plain path)"
             )
-        # sqlite:///abs/path -> /abs/path; sqlite:///rel -> rel; sqlite:// -> ''
+        # urlparse keeps the leading slash: sqlite:///tmp/x.db -> /tmp/x.db
+        # (absolute, unlike SQLAlchemy's 3-slash relative convention);
+        # sqlite:// -> ''
         path = parsed.path or parsed.netloc
         if parsed.netloc and parsed.netloc != "localhost":
             path = parsed.netloc + parsed.path

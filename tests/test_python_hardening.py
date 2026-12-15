@@ -670,6 +670,33 @@ def test_v2_migration_rolls_back_the_table_swap_and_fts_objects():
             ).fetchall() == [(17,)]
 
 
+def test_crashed_v2_migration_rebuilds_fts_before_declaring_v3():
+    """A crash between the swap commit and the rebuild commit must self-heal.
+
+    VACUUM cannot run inside the migration transaction, so the version stays at
+    2 until the post-VACUUM rebuild commits. This is that window: a v3-shaped
+    table stamped v2 with a desynchronised FTS index.
+    """
+    fixture = Path(__file__).with_name("fixtures") / "lite-v2.sql"
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "v2.db"
+        with closing(sqlite3.connect(path)) as conn:
+            conn.executescript(fixture.read_text(encoding="utf-8"))
+        migrated = PythonMemoryStorage(str(path))
+        migrated.close()
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("PRAGMA user_version = 2")
+            conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('delete-all')")
+            conn.commit()
+
+        recovered = PythonMemoryStorage(str(path))
+        try:
+            assert recovered._conn().execute("PRAGMA user_version").fetchone()[0] == 3
+            assert [row["id"] for row in recovered.recall("zeppelin")] == ["v2-b"]
+        finally:
+            recovered.close()
+
+
 def test_v2_table_swap_preserves_foreign_key_references():
     fixture = Path(__file__).with_name("fixtures") / "lite-v2.sql"
     with tempfile.TemporaryDirectory() as d:
