@@ -375,6 +375,30 @@ def test_diagnostics_counts_namespaces_beyond_the_listing_cap():
         assert diag["namespace_counts"] == {"new-ns": 1001, "old-ns": 1}, diag["namespace_counts"]
 
 
+def test_maintenance_auto_apply_repairs_derived_indexes():
+    with tempfile.TemporaryDirectory() as d:
+        db = str(pathlib.Path(d) / "memory.db")
+        assert _run(["--db-path", db, "init"])[0] == 0
+        store = PythonMemoryStorage(db)
+        try:
+            store.remember("marimba and zeppelin", "ns", 5)
+        finally:
+            store.close()
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('delete-all')")
+            conn.execute("DELETE FROM recall_keys")
+            conn.commit()
+        code, out, err = _run(
+            ["--db-path", db, "maintenance", "--auto-apply", "--yes", "--format", "json"]
+        )
+        assert code == 0, (code, err)
+        report = json.loads(out)
+        assert report["indexes"] == {"fts_verified": False, "recall_keys": 1}, report
+        code, out, err = _run(["--db-path", db, "recall", "--query", "marimba", "--format", "json"])
+        assert code == 0, (code, err)
+        assert [row["content"] for row in json.loads(out)] == ["marimba and zeppelin"]
+
+
 def test_version_labels_come_from_this_package():
     assert not hasattr(CLI, "_package_version")
     assert not hasattr(CLI, "_default_db_path")

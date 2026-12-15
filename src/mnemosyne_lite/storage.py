@@ -1481,6 +1481,37 @@ class PythonMemoryStorage:
             "auto_applied": auto_apply,
         }
 
+    def reconcile_indexes(self) -> dict[str, Any]:
+        """Re-derive the FTS index and recall_keys mirror from memories.
+
+        Both are derived state: a crash can leave them disagreeing with the
+        rows they index (the v2->v3 migration had exactly that window), and a
+        stale index is silently wrong, not broken. Runs as an explicit
+        maintenance step, never on open, because the check reads the corpus.
+        """
+        conn = self._conn()
+        fts_ok = True
+        try:
+            try:
+                conn.execute(
+                    "INSERT INTO memories_fts(memories_fts, rank) VALUES('integrity-check', 1)"
+                )
+            except sqlite3.Error:
+                fts_ok = False
+                conn.rollback()
+                conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+            conn.execute("DELETE FROM recall_keys")
+            mirrored = conn.execute(
+                "INSERT INTO recall_keys (rowid, importance, created_at, id) "
+                "SELECT rowid, importance, created_at, id FROM memories"
+            ).rowcount
+            conn.commit()
+        except sqlite3.Error as e:
+            conn.rollback()
+            logger.exception("Index reconciliation failed")
+            raise StorageError(f"index reconciliation failed on {self.db_path}: {e}") from e
+        return {"fts_verified": fts_ok, "recall_keys": mirrored}
+
     def count(self, namespace: str | None = None) -> int:
         """
         Count memories.

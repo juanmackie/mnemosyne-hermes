@@ -417,6 +417,7 @@ def cmd_maintenance(args):
         preview = s.consolidate(namespace=args.namespace)
         groups = preview.get("exact_duplicate_groups", 0)
         if not groups:
+            preview["indexes"] = s.reconcile_indexes()
             _emit_value(args, preview)
             s.close()
             return 0
@@ -436,6 +437,7 @@ def cmd_maintenance(args):
             s.close()
             return 1
         result = s.consolidate(namespace=args.namespace, auto_apply=True)
+        result["indexes"] = s.reconcile_indexes()
     else:
         result = s.consolidate(namespace=args.namespace)
     _emit_value(args, result)
