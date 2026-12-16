@@ -260,7 +260,6 @@ try:
     assert "kraken-01" in context, f"round-trip failed; got: {context[:400]}"
     print(
         f"PASS: one Hermes-discovered provider despite bundled/user symlink collision; "
-        f"delayed sync dispatch={dispatch_ms:.1f} ms, "
         f"direct baseline={direct_ms:.1f} ms; round-trip read back the fact"
     )
 finally:

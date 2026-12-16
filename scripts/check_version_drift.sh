@@ -18,7 +18,7 @@ LITE_VERSION="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' src/mnemosyne_lite/__ini
 README_VERSION="$(sed -n 's/^\*\*Current Version\*\*: *\(.*\)$/\1/p' README.md | head -1)"
 
 [[ -n "$LITE_VERSION" ]] || err "no __version__ in src/mnemosyne_lite/__init__.py"
-if sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | grep -q .; then
+if grep -qE '^version = ".+"' pyproject.toml; then
   err "pyproject.toml carries a literal version again; keep it dynamic"
 fi
 grep -qE '^dynamic = \["version"\]' pyproject.toml ||

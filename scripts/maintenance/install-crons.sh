@@ -108,7 +108,7 @@ existing_jobs() {
 
 job_exists() {
   # Names are short enough that Hermes never truncates them in `cron list`.
-  existing_jobs | grep -Fq "Name:      $1"
+  grep -Fq "Name:      $1" <<< "$(existing_jobs)"
 }
 
 job_id() {
