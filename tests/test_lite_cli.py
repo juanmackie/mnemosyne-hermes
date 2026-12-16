@@ -58,6 +58,16 @@ def _env(**pairs):
                 os.environ[key] = value
 
 
+def _assert_aligned_table(lines):
+    """Every column the separator marks starts a non-empty cell in the row."""
+    starts = [
+        i for i, char in enumerate(lines[1]) if char == "-" and (i == 0 or lines[1][i - 1] != "-")
+    ]
+    assert len(starts) >= 3, lines
+    for start in starts:
+        assert lines[2][start : start + 1].strip(), (start, lines)
+
+
 def _run(argv, stdin_text=""):
     """Call the CLI; return (exit code, stdout, stderr).
 
@@ -343,6 +353,52 @@ def test_failed_restore_v2_backup_leaves_destination_and_no_staging_files():
         assert not list(pathlib.Path(d).glob("memory.db.restore-tmp.*"))
 
 
+def test_diagnostics_counts_namespaces_beyond_the_listing_cap():
+    """The namespace inventory is a GROUP BY, not the newest 1000 rows.
+
+    `list_memories(limit=1000)` fed the report, so a namespace whose rows were
+    all older than the cap vanished from the JSON.
+    """
+    with tempfile.TemporaryDirectory() as d:
+        db = str(pathlib.Path(d) / "memory.db")
+        assert _run(["--db-path", db, "init"])[0] == 0
+        store = PythonMemoryStorage(db)
+        try:
+            store.remember("old namespace row", "old-ns", 5)
+            for i in range(1001):
+                store.remember(f"new row {i}", "new-ns", 5)
+        finally:
+            store.close()
+        code, out, err = _run(["--db-path", db, "diagnostics", "--format", "json"])
+        assert code == 0, (code, err)
+        diag = json.loads(out)
+        assert diag["namespace_counts"] == {"new-ns": 1001, "old-ns": 1}, diag["namespace_counts"]
+
+
+def test_maintenance_auto_apply_repairs_derived_indexes():
+    with tempfile.TemporaryDirectory() as d:
+        db = str(pathlib.Path(d) / "memory.db")
+        assert _run(["--db-path", db, "init"])[0] == 0
+        store = PythonMemoryStorage(db)
+        try:
+            store.remember("marimba and zeppelin", "ns", 5)
+        finally:
+            store.close()
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('delete-all')")
+            conn.execute("DELETE FROM recall_keys")
+            conn.commit()
+        code, out, err = _run(
+            ["--db-path", db, "maintenance", "--auto-apply", "--yes", "--format", "json"]
+        )
+        assert code == 0, (code, err)
+        report = json.loads(out)
+        assert report["indexes"] == {"fts_verified": False, "recall_keys": 1}, report
+        code, out, err = _run(["--db-path", db, "recall", "--query", "marimba", "--format", "json"])
+        assert code == 0, (code, err)
+        assert [row["content"] for row in json.loads(out)] == ["marimba and zeppelin"]
+
+
 def test_version_labels_come_from_this_package():
     assert not hasattr(CLI, "_package_version")
     assert not hasattr(CLI, "_default_db_path")
@@ -463,7 +519,7 @@ def test_format_json_emits_one_parseable_document():
         lines = out.splitlines()
         assert len(lines) == 3, out  # header, separator, one result
         assert "CONTENT" in lines[0], out
-        assert set(lines[1]) == {"-", " "}, out
+        _assert_aligned_table(lines)
         assert "json please" in lines[2], out
 
         code, out, err = _run(["--db-path", db, "list"])
@@ -472,7 +528,7 @@ def test_format_json_emits_one_parseable_document():
         assert len(lines) == 3, out
         assert lines[0].startswith("ID") and "CONTENT" in lines[0], out
         assert "NAMESPACE" in lines[0] and "IMPORTANCE" in lines[0], out
-        assert set(lines[1]) == {"-", " "}, out
+        _assert_aligned_table(lines)
         assert "json please" in lines[2], out
 
 

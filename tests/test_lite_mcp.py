@@ -177,7 +177,7 @@ def test_count_read_failures_are_mcp_errors_after_successful_recall():
                 "method": "tools/call",
                 "params": {
                     "name": "mnemosyne_memory_search",
-                    "arguments": {"query": "local storage", "namespace": "ns"},
+                    "arguments": {"query": "local storage", "namespace": "ns", "max_results": 1},
                 },
             }
             with patch.object(
@@ -188,6 +188,49 @@ def test_count_read_failures_are_mcp_errors_after_successful_recall():
                 response = _serve(db, [request])[0]["result"]
             assert response["isError"] is True, response
             assert f"{method_name} read failed" in response["content"][0]["text"]
+
+
+def test_search_skips_total_query_when_limit_not_reached():
+    """Fewer hits than the limit is already an exact total; do not recount."""
+    with tempfile.TemporaryDirectory() as d:
+        db = _new_store(d)
+        storage = PythonMemoryStorage(db)
+        storage.remember("the user prefers local storage", "ns", 5)
+        storage.close()
+        request = {
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "mnemosyne_memory_search",
+                "arguments": {"query": "local storage", "namespace": "ns"},
+            },
+        }
+        with patch.object(
+            PythonMemoryStorage,
+            "count_matching",
+            side_effect=AssertionError("count_matching must not run when the limit is not reached"),
+        ):
+            response = _serve(db, [request])[0]["result"]
+        assert response["isError"] is False, response
+        data = response["structuredContent"]
+        assert data["total"] == 1, data
+        assert data["count"] == 1, data
+
+
+def test_tools_list_describes_the_store_once():
+    """One store summary per listing, not one per tool."""
+    with tempfile.TemporaryDirectory() as d:
+        db = _new_store(d)
+        calls = []
+        request = {"jsonrpc": "2.0", "id": 14, "method": "tools/list"}
+        with patch(
+            "mnemosyne_lite.mcp._dataset_suffix",
+            side_effect=lambda storage: calls.append(storage) or "",
+        ):
+            responses = _serve(db, [request])
+        assert responses[0]["result"]["tools"], responses
+        assert len(calls) == 1, calls
 
 
 def test_no_match_search_is_a_successful_empty_mcp_result():

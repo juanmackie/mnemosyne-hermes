@@ -37,7 +37,7 @@ Set up the Mnemosyne memory system on this Hermes agent, then keep it updated.
 2. Read ~/mnemosyne-hermes/docs/AGENT_SETUP.md and follow it step by step. In
    short: `./install.sh --dry-run`, show me the plan, then `./install.sh --yes`.
    One command installs the provider, the MCP wrapper, runs doctor, and
-   registers the scheduled jobs (maintenance + daily update check).
+   registers the scheduled jobs (maintenance, update check and doctor check).
    On native Windows use `.\install.ps1 -DryRun`, then `.\install.ps1 -Yes`.
 3. Verify: `hermes mnemosyne doctor --no-fix` must exit 0 and
    `hermes memory status` must show mnemosyne active. Never delete or
@@ -82,7 +82,7 @@ symlinks are unavailable), sets
 one provider registers. It then runs `hermes mnemosyne doctor --no-fix` before
 the install is committed (a doctor failure rolls back), installs the MCP
 wrapper next to the `mnemosyne` console script, and registers the seven
-scheduled jobs (maintenance + daily update check + daily doctor check) — pass `--no-crons` to skip
+scheduled jobs (maintenance, update check and doctor check) — pass `--no-crons` to skip
 the jobs, and set `MNEMOSYNE_MCP_WRAPPER_DIR` when the MCP server runs from a
 separate venv than the Hermes one. Use `./install.sh --copy` to force copy mode; its
 format-v1 `PROVENANCE.json` hashes the complete package inventory (excluding
@@ -156,9 +156,9 @@ hermes memory status               # mnemosyne installed / available / active
 
 `doctor` is the acceptance gate. It prints the resolved DB path, the provider
 package it loaded, the engine version and the detected Hermes version, and its
-exit code is decided by five critical checks — engine importable, provider
+exit code is decided by every critical check — engine importable, provider
 registered exactly once, DB resolved and writable, DB integrity, canonical
-provider deployed. A fresh install with no data directory yet passes: the check
+provider deployed, engine patches applied, among others. A fresh install with no data directory yet passes: the check
 walks up to the nearest existing ancestor and reports that the path will be
 created.
 
@@ -206,7 +206,8 @@ the rest of the safety arguments, are in
 
 ### Updates
 
-Updates ship as commits on `main`; there are no GitHub releases to watch.
+Updates ship as commits on `main`, and a version bump is released automatically
+once CI passes.
 `scripts/update.sh` (native Windows: `scripts\update.ps1`) checks and applies
 them:
 
@@ -361,7 +362,7 @@ docs/                            AGENT_SETUP, MAINTENANCE, HERMES_INTEGRATION, S
 
 ```bash
 ./test-all.sh --skip-llm         # provider contract gates + local unit tests
-bash scripts/checks.sh           # repo gates (version drift)
+bash scripts/checks.sh           # repo gates (version drift, secrets, exec bits, SIM ledger, engine contract, MCP engine, scorecard)
 pre-commit run --all-files       # ruff, ruff format, mypy, shellcheck
 ```
 

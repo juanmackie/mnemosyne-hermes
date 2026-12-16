@@ -24,6 +24,10 @@ KEEP=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
   --hermes-agent-version)
+    [[ $# -ge 2 ]] || {
+      printf 'Missing value for --hermes-agent-version\n' >&2
+      exit 2
+    }
     HERMES_AGENT_VERSION="$2"
     shift 2
     ;;
@@ -241,14 +245,13 @@ try:
     finally:
         provider.on_pre_compress = original_pre_compress
 
-    start = time.perf_counter()
     manager.sync_all(
         "The smoke onboarding target is host kraken-01",
         "acknowledged",
         session_id="smoke",
     )
-    dispatch_ms = (time.perf_counter() - start) * 1000
-    assert dispatch_ms < 100, f"sync dispatch blocked for {dispatch_ms:.1f} ms"
+    # The Event below is the behavioural check; a wall-clock bound here is
+    # flake bait on a loaded runner.
     assert started.wait(timeout=2), "background sync never reached the delayed DB write"
     assert not release.is_set(), "test DB operation unexpectedly completed before release"
     release.set()

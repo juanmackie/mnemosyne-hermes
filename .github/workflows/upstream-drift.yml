@@ -57,7 +57,10 @@ jobs:
           path: ./scorecard-artifacts
 
       - name: Open or update an issue
-        if: steps.drift.outputs.status != '0' || needs.contract-latest-engine.outputs.status != '0' || needs.scorecard.outputs.status != '0'
+        if: >-
+          steps.drift.outputs.status != '0' ||
+          needs.contract-latest-engine.outputs.status != '0' ||
+          needs.scorecard.outputs.status != '0'
         env:
           GH_TOKEN: ${{ github.token }}
           TITLE: "Upstream drift: an upstream release needs triage"
@@ -240,7 +243,9 @@ jobs:
           echo "Resolved mnemosyne-memory $version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Provider contract against mnemosyne-memory ${{ steps.latest.outputs.version }} (ignoring the pin)
+      - name: >-
+          Provider contract against mnemosyne-memory ${{ steps.latest.outputs.version }}
+          (ignoring the pin)
         id: contract
         continue-on-error: true
         run: |
@@ -253,7 +258,8 @@ jobs:
             # Newest engine, not the pin. Apply only the audited local engine
             # patches before testing the provider; the patcher refuses unknown
             # source revisions. Tee retains setup failures in the artifact.
-            uv pip install --python "$py" "mnemosyne-memory[embeddings]==${{ steps.latest.outputs.version }}" pytest
+            uv pip install --python "$py" \
+              "mnemosyne-memory[embeddings]==${{ steps.latest.outputs.version }}" pytest
             uv pip install --python "$py" --no-deps ./integrations/hermes-provider
             "$py" scripts/apply_engine_patches.py
             # A green run plus the drift diff is the evidence a pin bump needs;
@@ -309,11 +315,14 @@ jobs:
             set -euo pipefail
             mkdir -p .scorecard
             "$PYTHON_BIN" -m bench.scorecard.cli corpus --output .scorecard/corpus.json
+            recommended_env="MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS=1"
+            recommended_env+=",MNEMOSYNE_CAPTURE_TEMPORAL=1"
+            recommended_env+=",MNEMOSYNE_RECALL_CORRECTION_PRIORITY=1"
             for spec in "baseline:installed:" "aa:installed:" \
                         "abstain:installed:MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS=1" \
                         "temporal:installed:MNEMOSYNE_CAPTURE_TEMPORAL=1" \
                         "correction:installed:MNEMOSYNE_RECALL_CORRECTION_PRIORITY=1" \
-                        "recommended:installed:MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS=1,MNEMOSYNE_CAPTURE_TEMPORAL=1,MNEMOSYNE_RECALL_CORRECTION_PRIORITY=1"; do
+                        "recommended:installed:$recommended_env"; do
               IFS=: read -r arm patch envspec <<< "$spec"
               env_prefix=()
               if [[ -n "$envspec" ]]; then
@@ -350,7 +359,13 @@ jobs:
               --candidate .scorecard/arm-aa.json \
               --corpus .scorecard/corpus.json \
               --output .scorecard/compare-aa.json
-            "$PYTHON_BIN" -c 'import json,sys; a=json.load(open(".scorecard/compare-aa.json"))["paired"]["tool"]; bad=[n for n,b in a.items() if n!="surface" and b["difference"]["excludes_zero"]]; print("A/A non-zero differences:", bad or "none"); sys.exit(1 if bad else 0)'
+            "$PYTHON_BIN" - <<'PY'
+            import json, sys
+            a = json.load(open(".scorecard/compare-aa.json"))["paired"]["tool"]
+            bad = [n for n, b in a.items() if n != "surface" and b["difference"]["excludes_zero"]]
+            print("A/A non-zero differences:", bad or "none")
+            sys.exit(1 if bad else 0)
+            PY
           ) 2>&1 | tee scorecard.md
           status=${PIPESTATUS[0]}
           echo "Exit status: $status" | tee -a scorecard.md

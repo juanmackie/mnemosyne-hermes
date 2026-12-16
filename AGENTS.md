@@ -54,14 +54,17 @@ history keep it; do not restore it.
 - **No Hermes version requirement.** Do not add a supported range, a minimum or
   an upper bound for `hermes-agent`; `doctor` only prints the detected version
   (patch P30). CI installs the newest Hermes.
-- **No GitHub releases.** Updates ship as commits on `main`; there is no release
-  workflow. `scripts/update.sh` (`update.ps1` on Windows) is the update contract:
+- **Releases and updates.** A version bump on `main` is tagged and released by
+  `.github/workflows/release.yml` after CI succeeds. Updates ship as commits on
+  `main`; `scripts/update.sh` (`update.ps1` on Windows) is the update contract:
   `--check` exits 10 when an update exists and changes nothing; `--apply` is
   fast-forward only, refuses a dirty tree, and rolls back when the install or
   `doctor` fails. The agent prompt in `README.md` and `docs/AGENT_SETUP.md` §6
   must stay in step with it.
 - **Engine pin** `mnemosyne-memory[embeddings]>=3.15.1,<3.16` in `install.sh`,
-  `integrations/hermes-provider/pyproject.toml` and `VENDORED_FROM.json`. The
+  `install.ps1`, `integrations/hermes-provider/pyproject.toml`,
+  `integrations/hermes-provider/hermes_memory_provider/pyproject.toml` and
+  `VENDORED_FROM.json`. The
   upper bound is a real contract; widening it requires re-running
   `CONTRACT_AUDIT.md`.
 - **Provider DB precedence**: `memory.mnemosyne.db_path` > `MNEMOSYNE_DB_PATH` >

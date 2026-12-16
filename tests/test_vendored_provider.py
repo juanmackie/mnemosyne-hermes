@@ -17,11 +17,15 @@ import base64
 import hashlib
 import json
 import pathlib
+import re
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 VENDOR = ROOT / "integrations" / "hermes-provider"
 PACKAGE = VENDOR / "hermes_memory_provider"
 PATCH_MARKER = "# LOCAL PATCH:"
+# IDs that already head more than one ledger section. Renumbering one shrinks
+# this set (and is welcome); a new collision must fail the ratchet below.
+KNOWN_DUPLICATE_PATCH_IDS = {"P59", "P61", "P62", "P63"}
 MANIFEST = json.loads((VENDOR / "VENDORED_FROM.json").read_text(encoding="utf-8"))
 
 
@@ -31,10 +35,13 @@ def _digest(path: pathlib.Path) -> str:
 
 
 def test_no_unmanifested_provider_files():
-    on_disk = {f"hermes_memory_provider/{p.name}" for p in PACKAGE.glob("*.py")}
-    assert on_disk == set(MANIFEST["files"]), (
+    # Every file in the deployed package, not only the .py ones: plugin.yaml is
+    # shipped package data and can drift just as silently.
+    on_disk = {f"hermes_memory_provider/{p.name}" for p in PACKAGE.iterdir() if p.is_file()}
+    declared = set(MANIFEST["files"]) | set(MANIFEST.get("metadata_files", {}))
+    assert on_disk == declared, (
         "the vendored file set changed without updating VENDORED_FROM.json "
-        f"(on disk: {sorted(on_disk)}, manifest: {sorted(MANIFEST['files'])})"
+        f"(on disk: {sorted(on_disk)}, manifest: {sorted(declared)})"
     )
 
 
@@ -55,7 +62,10 @@ def test_directory_plugin_requirements_are_audited():
     import tomllib
 
     metadata = MANIFEST.get("metadata_files", {})
-    assert set(metadata) == {"hermes_memory_provider/pyproject.toml"}
+    assert set(metadata) == {
+        "hermes_memory_provider/pyproject.toml",
+        "hermes_memory_provider/plugin.yaml",
+    }
     requirements = tomllib.loads((PACKAGE / "pyproject.toml").read_text(encoding="utf-8"))
     pin = MANIFEST["engine_dependency"]["pin"]
     android_pin = pin.replace("[embeddings]", "")
@@ -86,6 +96,30 @@ def test_local_additions_are_manifested():
         assert (VENDOR / rel).is_file(), f"local addition {rel} is missing from the snapshot"
 
 
+def test_patch_ledger_ids_are_unique_except_the_known_duplicates():
+    ids = re.findall(r"^### (P\d+)", (VENDOR / "PATCHES.md").read_text(encoding="utf-8"), re.M)
+    duplicates = {patch_id for patch_id in ids if ids.count(patch_id) > 1}
+    assert duplicates <= KNOWN_DUPLICATE_PATCH_IDS, (
+        f"new duplicate patch IDs in PATCHES.md: {sorted(duplicates - KNOWN_DUPLICATE_PATCH_IDS)}"
+    )
+
+
+def test_every_patch_marker_names_a_ledger_entry():
+    declared = set(
+        re.findall(r"^### (P\d+)", (VENDOR / "PATCHES.md").read_text(encoding="utf-8"), re.M)
+    )
+    for rel in {**MANIFEST["files"], **MANIFEST.get("metadata_files", {})}:
+        for line_no, line in enumerate((VENDOR / rel).read_text(encoding="utf-8").splitlines(), 1):
+            if PATCH_MARKER not in line:
+                continue
+            match = re.search(r"LOCAL PATCH[^\n]*?\bP(\d+)", line)
+            if match:
+                assert f"P{match.group(1)}" in declared, (
+                    f"{rel}:{line_no} carries LOCAL PATCH P{match.group(1)} "
+                    "with no PATCHES.md entry"
+                )
+
+
 def test_local_patches_are_declared():
     patched = {
         rel
@@ -110,6 +144,8 @@ if __name__ == "__main__":
         test_vendored_files_match_manifest_hashes,
         test_directory_plugin_requirements_are_audited,
         test_local_patches_are_declared,
+        test_patch_ledger_ids_are_unique_except_the_known_duplicates,
+        test_every_patch_marker_names_a_ledger_entry,
         test_local_additions_are_manifested,
     ]
     for fn in tests:

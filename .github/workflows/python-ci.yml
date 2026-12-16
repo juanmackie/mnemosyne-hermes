@@ -14,6 +14,9 @@ on:
       - "fix/**"
       - "release/**"
 
+permissions:
+  contents: read
+
 jobs:
   tests:
     name: tests (${{ matrix.os }}, py${{ matrix.python }})
@@ -64,18 +67,27 @@ jobs:
           uv tool install ruff==0.16.0
           uv tool install mypy
           uv tool install shellcheck-py
+          uv tool install yamllint
 
       - name: Build the wheel (proves the dynamic version resolves)
         run: uv build --wheel --out-dir /tmp/wheel && ls /tmp/wheel
 
       - name: Ruff lint
-        run: ruff check src tests bench/mnemobench bench/sim bench/scorecard bench/rehearsal bench/precisionmembench foundry bench/hermes_prefetch_eval.py scripts/maintenance/mnemosyne-maintain.py
+        run: |
+          ruff check src tests scripts bench/mnemobench bench/sim bench/scorecard bench/rehearsal \
+            bench/precisionmembench foundry bench/hermes_prefetch_eval.py
       - name: Ruff format
-        run: ruff format --check src tests bench/mnemobench bench/sim bench/scorecard bench/rehearsal bench/precisionmembench foundry bench/hermes_prefetch_eval.py scripts/maintenance/mnemosyne-maintain.py
+        run: |
+          ruff format --check src tests scripts bench/mnemobench bench/sim bench/scorecard \
+            bench/rehearsal bench/precisionmembench foundry bench/hermes_prefetch_eval.py
       - name: Types (mypy)
         run: mypy
       - name: Shell (shellcheck)
-        run: shellcheck -S warning install.sh scripts/*.sh scripts/maintenance/*.sh bench/*.sh test-all.sh
+        run: |
+          shellcheck -S warning install.sh scripts/*.sh scripts/maintenance/*.sh bench/*.sh \
+            test-all.sh examples/basic-usage/*.sh scripts/mcp-wrapper/mnemosyne-mcp-wrapper
+      - name: YAML (yamllint)
+        run: yamllint .github
 
   engine-contract:
     name: engine-contract (${{ matrix.label }})
@@ -120,7 +132,8 @@ jobs:
           # The MCP tools-list contract starts the engine's own MCP server;
           # its extra is not part of the provider pin, so add it at the
           # already-resolved version instead of re-resolving the engine.
-          engine_version=$(uv pip show --python "$py" mnemosyne-memory | awk '/^Version:/{print $2}')
+          engine_version=$(uv pip show --python "$py" mnemosyne-memory |
+            awk '/^Version:/{print $2}')
           uv pip install --python "$py" "mnemosyne-memory[mcp]==$engine_version"
           # The engine wheel also ships a `hermes_memory_provider` copy, so one
           # combined install races the two sets of the same 11 files and lands a
@@ -141,7 +154,8 @@ jobs:
       - name: Hermes prefetch precision evaluation (14/14 required)
         shell: bash
         run: |
-          "$PYTHON_BIN" bench/hermes_prefetch_eval.py --require-pass --output .evals/hermes-prefetch/ci.json
+          "$PYTHON_BIN" bench/hermes_prefetch_eval.py --require-pass \
+            --output .evals/hermes-prefetch/ci.json
 
   hermes-onboarding:
     name: onboarding (${{ matrix.os }}, newest hermes)

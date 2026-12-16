@@ -78,11 +78,14 @@ def serve(db_path, stdin=None, stdout=None):
                 elif method == "ping":
                     result = {}
                 elif method == "tools/list":
+                    # One store summary for the whole listing: describe() runs a
+                    # set of aggregate queries, and it used to run once per tool.
+                    suffix = _dataset_suffix(storage)
                     result = {
                         "tools": [
                             {
                                 "name": t["name"],
-                                "description": t["description"] + _dataset_suffix(storage),
+                                "description": t["description"] + suffix,
                                 "inputSchema": t["parameters"],
                             }
                             for t in tool_schemas()

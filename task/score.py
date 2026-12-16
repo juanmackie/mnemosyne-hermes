@@ -122,6 +122,19 @@ def fail(fail_class, detail):
     sys.exit(1)
 
 
+def parse_metrics(out):
+    """Parse METRIC lines, keeping the FIRST value for each name.
+
+    The harness and the candidate share one process, so a candidate that prints
+    a second METRIC line (for example from an atexit hook) must not override
+    the harness's own measurement.
+    """
+    metrics = {}
+    for name, value in re.findall(r"^METRIC\s+(\w+)=(\S+)", out, re.M):
+        metrics.setdefault(name, value)
+    return metrics
+
+
 def main():
     if not os.path.isfile(HARNESS):
         fail("harness_missing", HARNESS)
@@ -151,7 +164,7 @@ def main():
             watcher.join(timeout=5)
         out = proc.stdout + proc.stderr
 
-    metrics = dict(re.findall(r"^METRIC\s+(\w+)=(\S+)", out, re.M))
+    metrics = parse_metrics(out)
     if proc.returncode != 0 and not metrics:
         fail("harness_error", out.strip()[-800:])
     if metrics.get("assert_ok") != "1":

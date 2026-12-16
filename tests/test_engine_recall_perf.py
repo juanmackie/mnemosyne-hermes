@@ -26,21 +26,13 @@ import tempfile
 import time
 from unittest.mock import patch
 
+import support
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 def _require_engine():
-    try:
-        import mnemosyne.core.beam as beam_mod
-        import mnemosyne.core.entities as entities_mod
-
-        return beam_mod, entities_mod
-    except ImportError:
-        print(
-            "skip: mnemosyne-memory engine not importable "
-            "(install ./integrations/hermes-provider to run the recall-perf lane)"
-        )
-        return None
+    return support.import_engine("mnemosyne.core.beam", "mnemosyne.core.entities")
 
 
 @contextlib.contextmanager

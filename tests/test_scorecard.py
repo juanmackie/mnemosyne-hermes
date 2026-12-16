@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import support
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -580,7 +581,7 @@ def test_staged_arm_keeps_the_inherited_environment(monkeypatch):
     must be called before the clear. This arm is the one that died on Windows
     with `Path.home()` raising inside the pool worker.
     """
-    mnemosyne = pytest.importorskip("mnemosyne")
+    (mnemosyne,) = support.import_engine("mnemosyne")
     from bench.scorecard import retention, runner
 
     captured: dict[str, str] = {}

@@ -24,11 +24,16 @@ def main() -> int:
     report = run()
     summary = report["summary"]
     active = summary["activePasses"]
+    total = summary["activeCases"]
+    if total != 43:
+        raise SystemExit(
+            f"activeCases changed: the score was calibrated on 43, got {total}; re-baseline it"
+        )
     over = summary["overreturnFailures"]
     missing = summary["missingExpectedBeliefs"]
 
     score = active * 100 - over - 10 * missing
-    passed = active == 43 and missing <= 1 and over <= 5
+    passed = active == total and missing <= 1 and over <= 5
     result = {
         "pass": passed,
         "score": score,

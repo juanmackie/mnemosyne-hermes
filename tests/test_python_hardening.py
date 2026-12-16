@@ -361,6 +361,61 @@ def test_resolve_db_path_rejects_non_sqlite():
             os.environ["DATABASE_URL"] = old
 
 
+def test_resolve_db_path_boundaries():
+    old = os.environ.get("DATABASE_URL")
+    try:
+        os.environ.pop("DATABASE_URL", None)
+        assert resolve_db_path() == os.path.expanduser("~/.mnemosyne-lite/mnemosyne.db")
+        os.environ["DATABASE_URL"] = "file:///tmp/x.db"
+        assert resolve_db_path() == "/tmp/x.db"
+        for value in (":memory:", "sqlite://", "sqlite:///:memory:"):
+            os.environ["DATABASE_URL"] = value
+            try:
+                resolve_db_path()
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"{value} must be rejected")
+        try:
+            resolve_db_path(":memory:")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("an explicit :memory: path must be rejected")
+    finally:
+        if old is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = old
+
+
+def test_lite_declared_refusals():
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            PythonMemoryStorage(":memory:")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(":memory: must be rejected")
+        store = PythonMemoryStorage(str(Path(d) / "refusals.db"))
+        try:
+            try:
+                store.remember("x" * 100_001, "ns", 5)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("content over 100000 characters must be rejected")
+            assert store.remember("x" * 100_000, "ns", 5)["success"]
+            try:
+                store.list_memories(sort_by="bogus")
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("an unknown sort_by must be rejected")
+        finally:
+            store.close()
+
+
 def test_foreign_schemas_are_refused_without_writing():
     """A database that is not a lite store is refused byte-identically.
 
@@ -668,6 +723,33 @@ def test_v2_migration_rolls_back_the_table_swap_and_fts_objects():
             assert conn.execute(
                 "SELECT rowid FROM memories_fts WHERE memories_fts MATCH 'zeppelin'"
             ).fetchall() == [(17,)]
+
+
+def test_crashed_v2_migration_rebuilds_fts_before_declaring_v3():
+    """A crash between the swap commit and the rebuild commit must self-heal.
+
+    VACUUM cannot run inside the migration transaction, so the version stays at
+    2 until the post-VACUUM rebuild commits. This is that window: a v3-shaped
+    table stamped v2 with a desynchronised FTS index.
+    """
+    fixture = Path(__file__).with_name("fixtures") / "lite-v2.sql"
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "v2.db"
+        with closing(sqlite3.connect(path)) as conn:
+            conn.executescript(fixture.read_text(encoding="utf-8"))
+        migrated = PythonMemoryStorage(str(path))
+        migrated.close()
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("PRAGMA user_version = 2")
+            conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('delete-all')")
+            conn.commit()
+
+        recovered = PythonMemoryStorage(str(path))
+        try:
+            assert recovered._conn().execute("PRAGMA user_version").fetchone()[0] == 3
+            assert [row["id"] for row in recovered.recall("zeppelin")] == ["v2-b"]
+        finally:
+            recovered.close()
 
 
 def test_v2_table_swap_preserves_foreign_key_references():

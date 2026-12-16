@@ -56,7 +56,7 @@ def _normal_quantile(p: float) -> float:
 
 
 def paired_mde(
-    n: int, *, sd_difference: float = 1.0, alpha: float = 0.05, power: float = 0.8
+    n: int, *, sd_difference: float = 2.0, alpha: float = 0.05, power: float = 0.8
 ) -> float:
     """Normal-approximation MDE for paired differences, with explicit SD."""
     if n < 2 or sd_difference < 0 or not 0 < alpha < 1 or not 0 < power < 1:
@@ -67,7 +67,7 @@ def paired_mde(
 
 
 def sample_size(
-    effect: float, *, sd_difference: float = 1.0, alpha: float = 0.05, power: float = 0.8
+    effect: float, *, sd_difference: float = 2.0, alpha: float = 0.05, power: float = 0.8
 ) -> int:
     if not 0 < effect <= 1:
         raise ValueError("effect must be in (0, 1]")
@@ -85,7 +85,7 @@ def planning_record(n: int = 27) -> dict:
         "method": "paired normal-approximation screening; confirm with paired bootstrap",
         "assumptions": {
             "metric_range": [-1, 1],
-            "paired_difference_sd_upper_bound": 1.0,
+            "paired_difference_sd_upper_bound": 2.0,
             "alpha": 0.05,
             "power": 0.8,
             "multiplicity": "Holm correction required across each registered sweep; sample sizes shown use unadjusted alpha and are lower bounds when corrected",
@@ -104,7 +104,7 @@ def render_readme(record: dict) -> str:
         "",
         "Generated from `power-record.json` by `python bench/mnemobench/power.py`.",
         "",
-        "The planning approximation assumes paired differences bounded by [-1, 1], an unknown SD conservatively set to 1, two-sided alpha=0.05, and 80% power. These are screening lower bounds; use the paired bootstrap and Holm-corrected registered sweeps for decisions.",
+        "The planning approximation assumes paired differences bounded by [-2, 2] (each metric is in [-1, 1], so a difference is in [-2, 2] and its SD is at most 2), an unknown SD conservatively set to 2, two-sided alpha=0.05, and 80% power. These are screening lower bounds; use the paired bootstrap and Holm-corrected registered sweeps for decisions.",
         "",
         f"Current retrieval fixture: {record['current_fixture_queries']} queries; conservative MDE = {record['current_fixture_mde']:.3f}.",
         "",
