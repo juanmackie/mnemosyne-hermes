@@ -710,34 +710,46 @@ def telemetry_problems(telemetry: dict) -> list[str]:
     return problems
 
 
-def engine_cmd(home: Path) -> list[str] | None:
+def engine_cmd(home: Path, *, windows: bool | None = None) -> list[str] | None:
     """Locate the engine CLI without importing it into this process.
 
     Order matters: an explicit override, then PATH, then the interpreter's own
     venv, then the venv Hermes itself lives in, then a bounded search of common
     virtualenv layouts. The engine is deliberately resolved as a binary: the
     maintenance script must keep working when the engine cannot be imported by
-    whichever Python the scheduler happens to run it with.
+    whichever Python the scheduler happens to run it with. Windows installs the
+    console script as ``mnemosyne.exe`` under ``Scripts/``; POSIX uses
+    ``mnemosyne`` under ``bin/``.
     """
     explicit = os.environ.get("MNEMOSYNE_CLI")
     if explicit and Path(explicit).is_file():
         return [explicit]
 
+    windows = os.name == "nt" if windows is None else windows
+    names = ("mnemosyne.exe", "mnemosyne") if windows else ("mnemosyne",)
+    script_dirs = ("Scripts", "bin") if windows else ("bin",)
+
     candidates: list[Path] = []
     which = shutil.which("mnemosyne")
     if which:
         candidates.append(Path(which))
-    candidates.append(Path(sys.executable).parent / "mnemosyne")
+    for name in names:
+        candidates.append(Path(sys.executable).parent / name)
     hermes = shutil.which("hermes")
     if hermes:
-        candidates.append(Path(os.path.realpath(hermes)).parent / "mnemosyne")
-    for pattern in (
-        str(Path.home() / "mnemosyne-venv/bin/mnemosyne"),
-        str(Path.home() / ".venvs/*/bin/mnemosyne"),
-        str(home.parent / "*venv*/bin/mnemosyne"),
-        str(home / "*venv*/bin/mnemosyne"),
+        hermes_parent = Path(os.path.realpath(hermes)).parent
+        candidates.extend(hermes_parent / name for name in names)
+    for base in (
+        Path.home() / "mnemosyne-venv",
+        Path.home() / ".venvs" / "*",
+        home.parent / "*venv*",
+        home / "*venv*",
     ):
-        candidates.extend(Path(path) for path in sorted(glob.glob(pattern)))
+        for script_dir in script_dirs:
+            for name in names:
+                candidates.extend(
+                    Path(path) for path in sorted(glob.glob(str(base / script_dir / name)))
+                )
 
     for path in candidates:
         if path.is_file() and os.access(path, os.X_OK):

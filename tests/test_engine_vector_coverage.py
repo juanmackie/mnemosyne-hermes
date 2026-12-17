@@ -503,7 +503,7 @@ def test_maintenance_backfill_dry_run_uses_the_patched_engine(
     assert db.is_file()
 
     bin_dir = pathlib.Path(sys.executable).parent
-    engine = bin_dir / "mnemosyne"
+    engine = bin_dir / ("mnemosyne.exe" if os.name == "nt" else "mnemosyne")
     if not support.require(
         engine.is_file(), f"the engine CLI is not installed beside {sys.executable}"
     ):

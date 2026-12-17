@@ -840,3 +840,26 @@ def test_backfill_reports_a_missing_engine_function(tmp_path):
     assert result.returncode == 78, result.stdout + result.stderr
     assert "backfill_missing_embeddings" in result.stderr
     assert "reindex" in result.stderr, "the refusal names what to do instead"
+
+
+def test_engine_cmd_finds_windows_console_script_beside_interpreter(tmp_path, monkeypatch):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("mnemosyne_maintain", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    scripts = tmp_path / "Scripts"
+    scripts.mkdir()
+    python_exe = scripts / "python.exe"
+    python_exe.write_text("", encoding="utf-8")
+    cli = scripts / "mnemosyne.exe"
+    cli.write_text("", encoding="utf-8")
+    cli.chmod(0o755)
+    monkeypatch.delenv("MNEMOSYNE_CLI", raising=False)
+    monkeypatch.setattr(module.os, "access", lambda path, mode: True)
+    monkeypatch.setattr(module.sys, "executable", str(python_exe))
+    monkeypatch.setattr(module.shutil, "which", lambda name: None)
+    home = tmp_path / "hermes"
+    home.mkdir()
+    assert module.engine_cmd(home, windows=True) == [str(cli)]
