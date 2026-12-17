@@ -498,6 +498,13 @@ engine patch (raw sqlite3 backup). 4.0.0 drops the `seed_config` parameter from
 store opened by 4.0.0 gains two additive tables (`media_assets`,
 `media_moments`), and 3.15.1 still reads it.
 
+**Re-triage (2026-12-17): the 4.x deferral is encoded in
+`VENDORED_FROM.json` under `upstream_policy.deferred_engine_majors: [4]`.** The
+weekly drift check reports deferred majors informationally, resolves the latest
+engine contract against the newest non-deferred release, and does not open a
+fresh issue for a deferred major. Revisit through the compatibility port above
+when a 4.x feature becomes necessary or 3.15.1 is unavailable or end-of-life.
+
 ```bash
 # 1. Get the new artifact, then diff vendored vs upstream
 scripts/vendor-provider-sync.sh /path/to/site-packages/hermes_memory_provider

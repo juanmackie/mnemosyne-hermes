@@ -5,7 +5,10 @@ Two upstreams matter here:
 
 * ``mnemosyne-memory`` — the engine, and the source of the vendored
   ``hermes_memory_provider`` snapshot. A new release means the snapshot should
-  be re-checked with ``scripts/vendor-provider-sync.sh``.
+  be re-checked with ``scripts/vendor-provider-sync.sh``. A major version
+  declared in ``VENDORED_FROM.json``'s ``upstream_policy.deferred_engine_majors``
+  is reported informationally; the drift check and latest-engine contract
+  resolve the newest non-deferred release instead.
 * ``hermes-agent`` — Hermes itself. There is no supported version range; the
   newest release is reported for information, and the upstream-drift workflow
   runs the onboarding smoke against it.
@@ -50,8 +53,7 @@ MAX_PROVIDER_FILES = 512
 PYPI = "https://pypi.org/pypi/{name}/json"
 
 
-def latest_release(name: str) -> dict:
-    """Latest version and its wheel URL, from the PyPI JSON API."""
+def _pypi_payload(name: str) -> dict:
     try:
         with urllib.request.urlopen(PYPI.format(name=name), timeout=30) as response:
             payload = json.load(response)
@@ -59,14 +61,12 @@ def latest_release(name: str) -> dict:
         raise RuntimeError(f"could not read {name} from PyPI: {e}") from e
     if not isinstance(payload, dict) or not isinstance(payload.get("info"), dict):
         raise RuntimeError(f"{name} returned an invalid PyPI response")
-    version = payload["info"].get("version")
-    urls = payload.get("urls")
-    if (
-        not isinstance(version, str)
-        or re.fullmatch(r"[0-9][A-Za-z0-9.!+_-]{0,127}", version) is None
-        or not isinstance(urls, list)
-    ):
-        raise RuntimeError(f"{name} returned an invalid PyPI version or file list")
+    return payload
+
+
+def _choose_wheel(name: str, version: str, urls: object) -> str:
+    if not isinstance(urls, list):
+        raise RuntimeError(f"{name} {version} returned an invalid file list")
     wheels = [
         entry
         for entry in urls
@@ -79,7 +79,52 @@ def latest_release(name: str) -> dict:
         raise RuntimeError(f"{name} {version} publishes no wheel")
     # Prefer a pure-Python wheel; the provider package is not compiled.
     wheels.sort(key=lambda entry: "py3-none-any" not in entry["filename"])
-    return {"name": name, "version": version, "wheel": wheels[0]["url"]}
+    return wheels[0]["url"]
+
+
+def latest_release(name: str) -> dict:
+    """Latest version and its wheel URL, from the PyPI JSON API."""
+    payload = _pypi_payload(name)
+    version = payload["info"].get("version")
+    if (
+        not isinstance(version, str)
+        or re.fullmatch(r"[0-9][A-Za-z0-9.!+_-]{0,127}", version) is None
+    ):
+        raise RuntimeError(f"{name} returned an invalid PyPI version")
+    return {
+        "name": name,
+        "version": version,
+        "wheel": _choose_wheel(name, version, payload.get("urls")),
+    }
+
+
+def stable_release_version(version: str) -> bool:
+    """True for a plain numeric stable version (no pre/post suffixes)."""
+    return re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version) is not None
+
+
+def latest_supported_release(name: str, deferred_majors: tuple[int, ...]) -> dict:
+    """Newest stable wheel whose major version is not deferred by policy."""
+    payload = _pypi_payload(name)
+    releases = payload.get("releases")
+    if not isinstance(releases, dict):
+        raise RuntimeError(f"{name} returned no release index")
+    candidates: list[tuple[tuple[int, ...], str, object]] = []
+    for version, files in releases.items():
+        if (
+            not isinstance(version, str)
+            or not stable_release_version(version)
+            or _version_tuple(version)[0] in deferred_majors
+            or not isinstance(files, list)
+        ):
+            continue
+        candidates.append((_version_tuple(version), version, files))
+    if not candidates:
+        raise RuntimeError(
+            f"{name} publishes no stable wheel outside deferred majors {deferred_majors}"
+        )
+    _, version, files = max(candidates, key=lambda item: item[0])
+    return {"name": name, "version": version, "wheel": _choose_wheel(name, version, files)}
 
 
 def vendored_engine_version() -> str:
@@ -88,6 +133,22 @@ def vendored_engine_version() -> str:
         return manifest["source"]["version"]
     except (OSError, json.JSONDecodeError, KeyError) as e:
         raise RuntimeError(f"could not read {MANIFEST}: {e}") from e
+
+
+def deferred_engine_majors() -> tuple[int, ...]:
+    try:
+        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        majors = manifest["upstream_policy"]["deferred_engine_majors"]
+    except (OSError, json.JSONDecodeError, KeyError, TypeError) as e:
+        raise RuntimeError(f"could not read upstream_policy from {MANIFEST}: {e}") from e
+    if not isinstance(majors, list) or any(
+        not isinstance(major, int) or isinstance(major, bool) or major < 0 for major in majors
+    ):
+        raise RuntimeError(
+            f"{MANIFEST} upstream_policy.deferred_engine_majors must be a list of "
+            "non-negative integers"
+        )
+    return tuple(majors)
 
 
 def _version_tuple(version: str) -> tuple[int, ...]:
@@ -245,13 +306,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.latest_engine:
         # Used by .github/workflows/upstream-drift.yml, which runs the
-        # engine-backed provider contract against the newest engine release
-        # (ignoring the pin) so a pin bump becomes a checked decision.
-        # Note: PyPI's info.version reports the latest STABLE release and
-        # ignores pre-releases (e.g. 4.0.0b1-b3), so this resolves to the pin
-        # until a newer stable ships. Pre-release triage is a manual step.
+        # engine-backed provider contract against the newest non-deferred
+        # engine release so a pin bump becomes a checked decision while a
+        # documented deferred major does not keep the workflow red.
         try:
-            print(latest_release("mnemosyne-memory")["version"])
+            deferred = deferred_engine_majors()
+            print(latest_supported_release("mnemosyne-memory", deferred)["version"])
         except RuntimeError as e:
             print(f"ERROR: {e}", file=sys.stderr)
             return 2
@@ -261,25 +321,34 @@ def main(argv: list[str] | None = None) -> int:
         engine = latest_release("mnemosyne-memory")
         hermes = latest_release("hermes-agent")
         pinned = vendored_engine_version()
+        deferred_majors = deferred_engine_majors()
+        supported = latest_supported_release("mnemosyne-memory", deferred_majors)
     except RuntimeError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
 
     actions: list[str] = []
-    engine_report: dict[str, Any] = {"latest": engine["version"], "vendored": pinned}
+    deferred_latest = _version_tuple(engine["version"])[0] in deferred_majors
+    engine_report: dict[str, Any] = {
+        "latest": engine["version"],
+        "vendored": pinned,
+        "supported": supported["version"],
+    }
+    if deferred_latest:
+        engine_report["deferred"] = True
     hermes_report: dict[str, Any] = {
         "latest": hermes["version"],
     }
     report: dict[str, Any] = {"engine": engine_report, "hermes": hermes_report}
 
-    engine_newer = _version_tuple(engine["version"]) > _version_tuple(pinned)
+    engine_newer = _version_tuple(supported["version"]) > _version_tuple(pinned)
     if engine_newer:
         actions.append(
-            f"mnemosyne-memory {engine['version']} is newer than the vendored "
+            f"mnemosyne-memory {supported['version']} is newer than the vendored "
             f"{pinned}. Re-vendor per PATCHES.md."
         )
         try:
-            drift, drift_report = provider_drift(engine["wheel"])
+            drift, drift_report = provider_drift(supported["wheel"])
         except (OSError, RuntimeError, ValueError, TypeError, zipfile.BadZipFile) as e:
             actions.append(f"could not compare the new wheel: {e}")
         else:
@@ -296,6 +365,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2))
     else:
         print(f"mnemosyne-memory: vendored {pinned}, latest {engine['version']}")
+        if deferred_latest:
+            print(
+                f"  deferred major {_version_tuple(engine['version'])[0]}: "
+                f"{engine['version']} is outside the supported pin; "
+                f"testing newest non-deferred release {supported['version']}"
+            )
         print(f"hermes-agent:     latest {hermes['version']}")
         if "drift_report" in engine_report:
             print()

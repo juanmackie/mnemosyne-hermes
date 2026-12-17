@@ -82,8 +82,8 @@ jobs:
           INTRO = "The weekly upstream check found something to look at.\n\n"
           CONTRACT_HEADER = (
               "\n---\n"
-              "Engine contract against the newest mnemosyne-memory\n"
-              "(ignoring the pin; see the contract-latest-engine job):\n\n"
+              "Engine contract against the newest non-deferred mnemosyne-memory\n"
+              "(see the contract-latest-engine job):\n\n"
           )
           SCORECARD_HEADER = (
               "\n---\n"
@@ -223,7 +223,7 @@ jobs:
           fi
 
   contract-latest-engine:
-    name: contract against the latest engine
+    name: contract against the latest non-deferred engine
     runs-on: ubuntu-latest
     outputs:
       status: ${{ steps.contract.outputs.status }}
@@ -245,7 +245,7 @@ jobs:
 
       - name: >-
           Provider contract against mnemosyne-memory ${{ steps.latest.outputs.version }}
-          (ignoring the pin)
+          (newest non-deferred release)
         id: contract
         continue-on-error: true
         run: |
@@ -255,9 +255,10 @@ jobs:
             uv venv --python 3.11 .venv
             py="$PWD/.venv/bin/python"
             echo "PYTHON_BIN=$py" >> "$GITHUB_ENV"
-            # Newest engine, not the pin. Apply only the audited local engine
-            # patches before testing the provider; the patcher refuses unknown
-            # source revisions. Tee retains setup failures in the artifact.
+            # Newest non-deferred engine, not the pin. Apply only the audited
+            # local engine patches before testing the provider; the patcher
+            # refuses unknown source revisions. Tee retains setup failures in
+            # the artifact.
             uv pip install --python "$py" \
               "mnemosyne-memory[embeddings]==${{ steps.latest.outputs.version }}" pytest
             uv pip install --python "$py" --no-deps ./integrations/hermes-provider

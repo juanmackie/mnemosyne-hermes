@@ -409,9 +409,15 @@ The engine is pinned to `mnemosyne-memory` 3.15.1 deliberately.
 Upstream 4.0.0 is a major rewrite (see issue #58: 4,846 lines differ in
 `__init__.py` alone, four files removed upstream), so the port is
 deferred, not skipped. Re-triage when a 4.x feature is needed or 3.15.1
-becomes unavailable or end-of-life. Closing #58 does not silence the
-signal: the weekly upstream-drift workflow opens a new issue whenever
-drift is found and no open drift issue exists.
+becomes unavailable or end-of-life.
+
+The deferral is machine-readable in `VENDORED_FROM.json` under
+`upstream_policy.deferred_engine_majors`. The weekly upstream-drift check
+reports a deferred latest release informationally, resolves the newest-engine
+contract and provider-drift comparison against the newest **non-deferred**
+release, and does not open an issue for a deferred major. A new stable release
+outside the deferred majors still triggers the workflow and a fresh issue.
+Update `upstream_policy` in the same change as any re-triage decision.
 
 ## Manual evidence review
 
