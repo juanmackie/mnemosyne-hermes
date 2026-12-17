@@ -863,3 +863,4 @@ def test_engine_cmd_finds_windows_console_script_beside_interpreter(tmp_path, mo
     home = tmp_path / "hermes"
     home.mkdir()
     assert module.engine_cmd(home, windows=True) == [str(cli)]
+    assert module.engine_python(home, windows=True) == str(python_exe)

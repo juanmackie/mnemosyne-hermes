@@ -1332,12 +1332,14 @@ print(json.dumps({"result": result}, default=str))
 """
 
 
-def engine_python(home: Path) -> str | None:
+def engine_python(home: Path, *, windows: bool | None = None) -> str | None:
     """The interpreter that owns the engine, next to its console script."""
-    cmd = engine_cmd(home)
+    windows = os.name == "nt" if windows is None else windows
+    cmd = engine_cmd(home, windows=windows)
     if cmd is None:
         return None
-    for name in ("python", "python3"):
+    names = ("python.exe", "python3.exe", "python", "python3") if windows else ("python", "python3")
+    for name in names:
         sibling = Path(cmd[0]).with_name(name)
         if sibling.is_file() and os.access(sibling, os.X_OK):
             return str(sibling)
