@@ -384,6 +384,251 @@ def test_real_recall_score_floor_preserves_multitier_precision_and_auth() -> Non
     _run_real_recall_regression()
 
 
+def _run_real_recall_trust_guards() -> None:
+    source = _engine_package_root()
+    if source is None:
+        if os.environ.get("MNEMOSYNE_REQUIRE_ENGINE") == "1":
+            raise AssertionError("real-engine recall trust test requires mnemosyne-memory")
+        print("skip: mnemosyne-memory is not importable")
+        return
+
+    child = r"""
+import os, pathlib, sys
+overlay, scratch = map(pathlib.Path, sys.argv[1:3])
+sys.path.insert(0, str(overlay))
+os.environ["MNEMOSYNE_DATA_DIR"] = str(scratch / "data")
+os.environ["HERMES_HOME"] = str(scratch / "hermes")
+os.environ["MNEMOSYNE_EMBEDDINGS_OFF"] = "1"
+os.environ["MNEMOSYNE_AUTO_MIGRATE"] = "0"
+os.environ["MNEMOSYNE_POLYPHONIC_RECALL"] = "0"
+GUARDS = (
+    "MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS",
+    "MNEMOSYNE_CAPTURE_TEMPORAL",
+    "MNEMOSYNE_RECALL_CORRECTION_PRIORITY",
+)
+for key in (*GUARDS, "MNEMOSYNE_RECALL_SCORE_FLOOR", "MNEMOSYNE_FACT_RECALL_ENABLED"):
+    os.environ.pop(key, None)
+
+from mnemosyne.core.beam import (
+    BeamMemory,
+    _abstain_on_unknown_identifier,
+    _correction_subject_key,
+    _recall_tokens,
+)
+
+
+def guards(**values):
+    for key in GUARDS:
+        os.environ.pop(key, None)
+    os.environ.update(values)
+
+
+def ids(rows):
+    return [row["id"] for row in rows]
+
+
+def valid_until(memory_id):
+    return owner.conn.execute(
+        "SELECT valid_until FROM working_memory WHERE id = ?", (memory_id,)
+    ).fetchone()[0]
+
+
+# The matcher itself: boundary-aware presence and narrowed shapes.
+assert _abstain_on_unknown_identifier(
+    _recall_tokens("copper12 backup"), ["the copper120 backup uses snapshots"]
+)
+assert not _abstain_on_unknown_identifier(
+    _recall_tokens("copper120 backup"), ["the copper120 backup uses snapshots"]
+)
+assert not _abstain_on_unknown_identifier(
+    _recall_tokens("copper12 backup"), ["the copper12-01 backup uses snapshots"]
+)
+assert not _abstain_on_unknown_identifier(_recall_tokens("policy indeed review"), ["policy review"])
+assert not _abstain_on_unknown_identifier(_recall_tokens("migration review 2026-04-05"), ["migration review"])
+# Ordinary words whose last four letters are hexadecimal never abstain.
+assert not _abstain_on_unknown_identifier(_recall_tokens("replaced weekly review"), ["weekly review"])
+assert not _abstain_on_unknown_identifier(_recall_tokens("embedded weekly review"), ["weekly review"])
+assert not _abstain_on_unknown_identifier(_recall_tokens("proceeded weekly review"), ["weekly review"])
+assert not _abstain_on_unknown_identifier(_recall_tokens("interface weekly review"), ["weekly review"])
+assert _abstain_on_unknown_identifier(_recall_tokens("review kestrelfbcc"), ["weekly review"])
+
+db_path = scratch / "trust.db"
+owner = BeamMemory(session_id="trust", db_path=db_path, seed_config=False)
+
+copper120 = owner.remember("The copper120 backup uses incremental snapshots.", importance=0.5, scope="session")
+migration = owner.remember("The migration review happened on 2026-03-04.", importance=0.5, scope="session")
+surface = owner.remember("The API surface is documented in the runbook.", importance=0.5, scope="session")
+policy = owner.remember("The policy requires an external review.", importance=0.5, scope="session")
+weekly = owner.remember("The weekly review is on Friday.", importance=0.5, scope="session")
+
+guards()
+# Partial identifier: copper12 is not answered by the copper120 row.
+assert owner.recall("copper12 backup", top_k=5, _cross_session=False) == []
+assert copper120 in ids(owner.recall("copper120 backup", top_k=5, _cross_session=False))
+# Ordinary words (including hex-shaped endings) and numeric dates never abstain.
+assert surface in ids(owner.recall("api surface", top_k=5, _cross_session=False))
+assert policy in ids(owner.recall("policy indeed review", top_k=5, _cross_session=False))
+assert weekly in ids(owner.recall("cascade weekly review", top_k=5, _cross_session=False))
+assert weekly in ids(owner.recall("replaced weekly review", top_k=5, _cross_session=False))
+assert migration in ids(owner.recall("migration review 2026-04-05", top_k=5, _cross_session=False))
+# Unknown identifier shapes still abstain.
+assert owner.recall("weekly review kestrelfbcc", top_k=5, _cross_session=False) == []
+assert owner.recall("weekly review unknownasset79", top_k=5, _cross_session=False) == []
+# Explicit opt-out restores the unguarded answer.
+guards(MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS="0")
+assert copper120 in ids(owner.recall("copper12 backup", top_k=5, _cross_session=False))
+
+# The optional fact supplement cannot refill an identifier abstention even
+# when the working candidate set is empty.
+guards()
+owner.fact_recall = lambda query, top_k=10: [
+    {
+        "fact_id": "trust-fact",
+        "content": "the unknownasset79 fact",
+        "score": 0.9,
+        "subject": "x",
+        "predicate": "y",
+    }
+]
+os.environ["MNEMOSYNE_FACT_RECALL_ENABLED"] = "1"
+assert owner.recall("unknownasset79 quantum", top_k=5, _cross_session=False) == []
+os.environ.pop("MNEMOSYNE_FACT_RECALL_ENABLED", None)
+
+# Newest correction of one subject ranks first, even though its text is longer.
+guards()
+base = owner.remember("The amber731 deployment database is MySQL.", importance=0.5, scope="session")
+first = owner.remember("Correction: the amber731 deployment database is SQLite.", importance=0.5, scope="session")
+second = owner.remember("Correction: the amber731 deployment database is MariaDB.", importance=0.5, scope="session")
+unrelated = owner.remember("The amber731 backup is nightly.", importance=0.5, scope="session")
+ranked = owner.recall("amber731 deployment database", top_k=10, _cross_session=False)
+assert ids(ranked)[:3] == [second, first, base], [(r["id"], r["content"], r["score"]) for r in ranked]
+assert ranked[0]["correction_rank"] == 0 and ranked[1]["correction_rank"] == 1
+assert ranked[2]["correction_group"] == "the amber731 deployment database"
+assert ranked[2]["correction_rank"] is None
+for row in owner.recall("amber731 backup nightly", top_k=10, _cross_session=False):
+    if row["id"] == unrelated:
+        assert "correction_group" not in row
+        break
+else:
+    raise AssertionError("the unrelated row was not returned")
+# History stays retrievable, and an explicit historical ask keeps its own order.
+historical = owner.recall("which database did amber731 use previously", top_k=10, _cross_session=False)
+assert {base, first, second} <= set(ids(historical))
+assert all("correction_group" not in row for row in historical)
+query_time_kept = owner.recall(
+    "amber731 deployment database", top_k=10, query_time="2018-01-01T00:00:00", _cross_session=False
+)
+assert ids(query_time_kept)[:3] == [second, first, base], [
+    (r["id"], r["content"], r["score"]) for r in query_time_kept
+]
+assert query_time_kept[0]["correction_group"] == "the amber731 deployment database"
+assert query_time_kept[0]["correction_rank"] == 0
+# Provider capture prepends a [USER] label; stripping it must let both the
+# base statement and its corrections share one subject group.
+assert (
+    _correction_subject_key("[USER] The amber731 deployment database is MySQL.")
+    == "the amber731 deployment database"
+)
+assert (
+    _correction_subject_key("[USER] Correction: the amber731 deployment database is MariaDB.")
+    == "the amber731 deployment database"
+)
+labelled_base = owner.remember(
+    "[USER] The quartz418 shell is nushell.", importance=0.5, scope="session"
+)
+labelled_first = owner.remember(
+    "[USER] Correction: the quartz418 shell is bash.", importance=0.5, scope="session"
+)
+labelled_second = owner.remember(
+    "[USER] Correction: the quartz418 shell is zsh.", importance=0.5, scope="session"
+)
+labelled = owner.recall("quartz418 shell", top_k=10, _cross_session=False)
+assert ids(labelled)[:3] == [labelled_second, labelled_first, labelled_base], [
+    (r["id"], r["content"], r["score"]) for r in labelled
+]
+assert labelled[2]["correction_group"] == "the quartz418 shell"
+assert labelled[2]["correction_rank"] is None
+# The opt-in score floor cannot drop a group's newest correction while another
+# member of that group survives; the fact-recall merge re-applies group order.
+fennec_base = owner.remember(
+    "[USER] The fennecac9c shell is nushell.", importance=0.5, scope="session"
+)
+fennec_first = owner.remember(
+    "[USER] Correction: the fennecac9c shell is bash.", importance=0.5, scope="session"
+)
+fennec_second = owner.remember(
+    "[USER] Correction: the fennecac9c shell is zsh.", importance=0.5, scope="session"
+)
+shell_query = "which shell is used for fennecac9c?"
+os.environ["MNEMOSYNE_RECALL_SCORE_FLOOR"] = "0.9999"
+floored_shell = owner.recall(shell_query, top_k=10, _cross_session=False)
+assert ids(floored_shell)[0] == fennec_second, floored_shell
+os.environ.pop("MNEMOSYNE_RECALL_SCORE_FLOOR", None)
+owner.fact_recall = lambda query, top_k=10: [
+    {
+        "fact_id": "trust-fact-shell",
+        "content": "the supplemental shell fact",
+        "score": 0.9,
+        "subject": "x",
+        "predicate": "y",
+    }
+]
+os.environ["MNEMOSYNE_FACT_RECALL_ENABLED"] = "1"
+merged_shell = owner.recall(shell_query, top_k=10, _cross_session=False)
+merged_shell_ids = ids(merged_shell)
+assert (
+    merged_shell_ids.index(fennec_second)
+    < merged_shell_ids.index(fennec_first)
+    < merged_shell_ids.index(fennec_base)
+), merged_shell
+os.environ.pop("MNEMOSYNE_FACT_RECALL_ENABLED", None)
+# Explicit opt-out keeps every version and publishes no ordering metadata.
+guards(MNEMOSYNE_RECALL_CORRECTION_PRIORITY="0")
+plain = owner.recall("amber731 deployment database", top_k=10, _cross_session=False)
+assert {base, first, second} <= set(ids(plain))
+assert all("correction_group" not in row for row in plain)
+
+# Temporal capture is on by default, an explicit valid_until wins, prose alone
+# never sets a date, and an explicit opt-out turns capture off.
+guards()
+expired_id = owner.remember("The CI runner is OldRunner until 2020-01-01.", importance=0.5, scope="session")
+assert valid_until(expired_id) == "2020-01-01T00:00:00", valid_until(expired_id)
+assert expired_id not in ids(owner.recall("CI runner OldRunner", top_k=10, _cross_session=False))
+explicit = owner.remember(
+    "The widget cache is OldCache until 2020-01-01.",
+    importance=0.5,
+    scope="session",
+    valid_until="2099-01-01",
+)
+assert valid_until(explicit) == "2099-01-01"
+prose = owner.remember("The 2024-06-01 rollback is documented in the runbook.", importance=0.5, scope="session")
+assert valid_until(prose) is None
+guards(MNEMOSYNE_CAPTURE_TEMPORAL="0")
+opt_out = owner.remember("The gate is OldGate until 2020-01-01.", importance=0.5, scope="session")
+assert valid_until(opt_out) is None
+owner.conn.close()
+print("recall trust guards ok")
+"""
+
+    with tempfile.TemporaryDirectory(prefix="mnemosyne-recall-trust-") as temp:
+        scratch = pathlib.Path(temp)
+        overlay = _reconstruct_engine_overlay(source, scratch)
+        result = subprocess.run(
+            [sys.executable, "-c", child, str(overlay), str(scratch)],
+            text=True,
+            capture_output=True,
+            timeout=60,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        print(result.stdout, end="")
+
+
+def test_real_recall_trust_guards_default_on_and_opt_out() -> None:
+    _run_real_recall_trust_guards()
+
+
 if __name__ == "__main__":
     test_real_recall_score_floor_preserves_multitier_precision_and_auth()
-    print("\n1 real-engine recall precision check passed")
+    test_real_recall_trust_guards_default_on_and_opt_out()
+    print("\n2 real-engine recall checks passed")

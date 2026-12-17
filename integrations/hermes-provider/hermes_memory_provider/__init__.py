@@ -465,6 +465,32 @@ def _recent_user_semantically_related(query_embedding: Any, stored_json: Any) ->
         return False
 
 
+# LOCAL PATCH: P77 the recent-session fallback answers with the engine's own
+# abstention rule. A query naming an identifier that no candidate holds is
+# unanswerable, and the engine abstained correctly -- then P62 filled the empty
+# result with topical recent rows and fabricated an answer. The engine matcher
+# is reused lazily so the two surfaces cannot disagree; each candidate row is
+# tested on its own content, so an unrelated row is dropped while one that
+# names the identifier stays as real continuity.
+def _engine_identifier_abstains(query: str, content: str) -> bool:
+    """Ask the installed engine whether one row fails *query*'s identifier guard."""
+    try:
+        from mnemosyne.core import beam as engine_beam
+    except Exception as exc:
+        logger.debug("Mnemosyne: engine identifier guard unavailable: %s", exc)
+        return False
+    matcher = getattr(engine_beam, "_abstain_on_unknown_identifier", None)
+    tokens = getattr(engine_beam, "_recall_tokens", None)
+    if matcher is None or tokens is None:
+        # An engine without the guard keeps the pre-P77 continuity behavior.
+        return False
+    try:
+        return bool(matcher(tokens(query.lower()), [content]))
+    except Exception as exc:
+        logger.debug("Mnemosyne: engine identifier guard failed: %s", exc)
+        return False
+
+
 # LOCAL PATCH: P62 restores recent-session continuity: the newest one or two
 # user rows from the active session are injected when they share a meaningful
 # token with the query or clear the semantic gate. Global rows are excluded, so
@@ -500,8 +526,12 @@ def _prefetch_recent_session_users(beam, query: str) -> List[Dict[str, Any]]:
         return []
     out: List[Dict[str, Any]] = []
     query_embedding = None
+    # LOCAL PATCH: P77 honour the engine's identifier abstention per row.
+    identifier_guard = not _env_disabled("MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS")
     for row in rows:
         content = row["content"] if hasattr(row, "keys") else row[1]
+        if identifier_guard and _engine_identifier_abstains(query, content):
+            continue
         lexical = bool(query_tokens.intersection(_prefetch_tokens(content)))
         semantic = False
         if not lexical and _prefetch_recent_user_similarity() > 0:
@@ -1036,6 +1066,36 @@ def _prefetch_adjusted_score(row: Dict[str, Any]) -> float:
     return (score * 0.65 + signal * 0.35 + importance * 0.05) * _prefetch_source_quality(row)
 
 
+# LOCAL PATCH: P78 keep the engine's newest-correction-first order inside a
+# correction group. The quality-adjusted re-sort scores a distilled row above a
+# raw one, and dedup keeps whichever variant it meets first, so either could
+# put the superseded statement back on top after recall ranked the correction
+# ahead. Only rows the engine tagged with a correction group are touched, and
+# only inside the slots their own group already occupies, so unrelated rows keep
+# their rank.
+def _correction_rank_key(row: Dict[str, Any]) -> Tuple[bool, int]:
+    rank = row.get("correction_rank")
+    return (rank is None, int(rank) if rank is not None else 0)
+
+
+def _preserve_correction_order(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Order each correction group newest-first without moving other rows."""
+    groups: Dict[str, List[int]] = {}
+    for index, row in enumerate(rows):
+        group = row.get("correction_group")
+        if group:
+            groups.setdefault(str(group), []).append(index)
+    for indexes in groups.values():
+        if len(indexes) < 2:
+            continue
+        ordered = sorted(
+            (rows[index] for index in indexes), key=_correction_rank_key
+        )
+        for index, row in zip(indexes, ordered, strict=True):
+            rows[index] = row
+    return rows
+
+
 def _semantic_dedup_prefetch(rows: List[Dict[str, Any]], threshold: float = 0.72) -> List[Dict[str, Any]]:
     """Collapse near-duplicate memory rows, keeping the best-ranked variant."""
     kept: List[Dict[str, Any]] = []
@@ -1044,20 +1104,29 @@ def _semantic_dedup_prefetch(rows: List[Dict[str, Any]], threshold: float = 0.72
         tokens = _prefetch_tokens(row.get("content", ""))
         if not tokens:
             continue
-        duplicate = False
-        for existing in kept_tokens:
+        duplicate_index = None
+        for index, existing in enumerate(kept_tokens):
             overlap = len(tokens & existing)
             if not overlap:
                 continue
             jaccard = overlap / max(len(tokens | existing), 1)
             containment = overlap / max(min(len(tokens), len(existing)), 1)
             if jaccard >= threshold or containment >= 0.86:
-                duplicate = True
+                duplicate_index = index
                 break
-        if duplicate:
+        if duplicate_index is None:
+            kept.append(row)
+            kept_tokens.append(tokens)
             continue
-        kept.append(row)
-        kept_tokens.append(tokens)
+        # LOCAL PATCH: P78 a near-duplicate newer correction replaces the older
+        # variant instead of being dropped as the duplicate.
+        existing_rank = kept[duplicate_index].get("correction_rank")
+        new_rank = row.get("correction_rank")
+        if new_rank is not None and (
+            existing_rank is None or int(new_rank) < int(existing_rank)
+        ):
+            kept[duplicate_index] = row
+            kept_tokens[duplicate_index] = tokens
     return kept
 
 
@@ -3723,13 +3792,33 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if beam is None:
             return out
         try:
+            import sqlite3 as _sqlite3
+
             cur = beam.conn.cursor()
-            cur.execute(
-                "SELECT content, importance, timestamp FROM working_memory "
-                "WHERE source='identity' AND session_id=? "
-                "ORDER BY importance DESC, timestamp DESC",
-                (beam.session_id,),
-            )
+            # LOCAL PATCH: P76 an identity row expires and can be superseded like
+            # any other working row. The read used to ignore both columns, so an
+            # expired or replaced identity was injected on every turn. The
+            # comparison is the full timestamp against now, the same rule P62's
+            # recent-session read uses: a date-only value expires at that day's
+            # start rather than being kept alive for the rest of the day.
+            try:
+                cur.execute(
+                    "SELECT content, importance, timestamp FROM working_memory "
+                    "WHERE source='identity' AND session_id=? "
+                    "AND (valid_until IS NULL OR valid_until > ?) "
+                    "AND superseded_by IS NULL "
+                    "ORDER BY importance DESC, timestamp DESC",
+                    (beam.session_id, datetime.now().isoformat()),
+                )
+            except _sqlite3.OperationalError:
+                # A schema without the currency columns (pre-migration store)
+                # keeps the legacy read instead of losing identity entirely.
+                cur.execute(
+                    "SELECT content, importance, timestamp FROM working_memory "
+                    "WHERE source='identity' AND session_id=? "
+                    "ORDER BY importance DESC, timestamp DESC",
+                    (beam.session_id,),
+                )
             for content, importance, timestamp in cur.fetchall():
                 if not content:
                     continue
@@ -3847,15 +3936,39 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 filtered.append(r)
 
             filtered.sort(key=_prefetch_adjusted_score, reverse=True)
-            # LOCAL PATCH: P58 drop weak trailing distractors relative to the
-            # strongest quality-adjusted candidate for silent automatic context.
+            # LOCAL PATCH: P78 the quality-adjusted sort can invert the engine's
+            # newest-correction order. Measure the P58 cutoff against the real
+            # strongest row, then restore the group order before dedup keeps one
+            # variant and before the cutoff is applied to the reordered list.
+            cutoff = None
             if profile.min_relative_score > 0.0 and len(filtered) > 1:
                 best_adjusted = _prefetch_adjusted_score(filtered[0])
                 if best_adjusted > 0.0:
                     cutoff = best_adjusted * profile.min_relative_score
-                    kept = [r for r in filtered if _prefetch_adjusted_score(r) >= cutoff]
-                    counts["skipped_relevance"] += len(filtered) - len(kept)
-                    filtered = kept
+            filtered = _preserve_correction_order(filtered)
+            # LOCAL PATCH: P58 drop weak trailing distractors relative to the
+            # strongest quality-adjusted candidate for silent automatic context.
+            if cutoff is not None:
+                surviving = {
+                    id(row) for row in filtered
+                    if _prefetch_adjusted_score(row) >= cutoff
+                }
+                answered_groups = {
+                    str(row.get("correction_group"))
+                    for row in filtered
+                    if id(row) in surviving and row.get("correction_group")
+                }
+                kept = [
+                    row for row in filtered
+                    if id(row) in surviving
+                    or (
+                        row.get("correction_rank") == 0
+                        and row.get("correction_group")
+                        and str(row.get("correction_group")) in answered_groups
+                    )
+                ]
+                counts["skipped_relevance"] += len(filtered) - len(kept)
+                filtered = kept
             if profile.semantic_dedup:
                 filtered = _semantic_dedup_prefetch(filtered)
             # LOCAL PATCH: P62 reserve slots for recent session continuity and

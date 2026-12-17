@@ -91,12 +91,17 @@ python -m bench.scorecard.cli corpus --output .scorecard/corpus.json
 
 # 2. one arm (resumable; each life is checkpointed)
 python -m bench.scorecard.cli run --arm baseline \
-  --corpus .scorecard/corpus.json --output .scorecard/arm-baseline.json --workers 8
+  --corpus .scorecard/corpus.json --output .scorecard/arm-baseline.json --workers 8 \
+  --env MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS=0 \
+  --env MNEMOSYNE_CAPTURE_TEMPORAL=0 \
+  --env MNEMOSYNE_RECALL_CORRECTION_PRIORITY=0
 
-# 3. an arm with a flag-gated fix
-MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS=1 \
-  python -m bench.scorecard.cli run --arm abstain \
-  --corpus .scorecard/corpus.json --output .scorecard/arm-abstain.json --workers 8
+# 3. enable only the identifier guard
+python -m bench.scorecard.cli run --arm abstain \
+  --corpus .scorecard/corpus.json --output .scorecard/arm-abstain.json --workers 8 \
+  --env MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS=1 \
+  --env MNEMOSYNE_CAPTURE_TEMPORAL=0 \
+  --env MNEMOSYNE_RECALL_CORRECTION_PRIORITY=0
 
 # 4. paired comparison with CIs
 python -m bench.scorecard.cli compare --baseline .scorecard/arm-baseline.json \
@@ -117,6 +122,28 @@ Runs are CPU-bound on ingestion, so `run` is parallel over lives (each life is
 an independent store) and checkpoints every finished life under
 `<output>/lives/<arm>-<digest>/`. Rerunning resumes; `--no-resume` forces a full
 remeasurement.
+
+### Weekly comparison settings
+
+The runner clears inherited recall settings. Pass each override with
+`--env KEY=VALUE`. The arm name is a label only. Without overrides, the
+patched engine enables all three guards. Use `--no-resume` after changing
+engine or provider code to avoid reusing results from the previous build. Each
+arm report records the explicit `--env` overrides under `environment.arm_environment`.
+
+| Arm | `MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS` | `MNEMOSYNE_CAPTURE_TEMPORAL` | `MNEMOSYNE_RECALL_CORRECTION_PRIORITY` |
+| --- | --- | --- | --- |
+| `baseline` | 0 | 0 | 0 |
+| `aa` | 0 | 0 | 0 |
+| `abstain` | 1 | 0 | 0 |
+| `temporal` | 0 | 1 | 0 |
+| `correction` | 0 | 0 | 1 |
+| `recommended` | 1 | 1 | 1 |
+
+The weekly check rejects incomplete runs and compares two baseline runs for
+unexpected differences. The standard corpus omits optional lesson probes.
+The instrument gate disables all three guards for its baseline and admission
+floor checks so that abstention cannot hide a change in the floor.
 
 ## Per-candidate score dumps
 

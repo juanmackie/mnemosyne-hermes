@@ -81,9 +81,8 @@ trusts the list never offers a call that fails with "Unknown tool".
 
 Use the same `mcpServers` shape as the lite examples above, with
 command `mnemosyne-mcp-wrapper`, args `["mcp"]`, and the engine's data
-directory in the environment. Launch the wrapper, not the bare `mnemosyne`
-binary: the wrapper is what exports the measured recall guards, so a client
-launching the bare binary silently runs without them.
+directory in the environment. The wrapper keeps the
+engine import path and process settings consistent across restarts.
 
 The shipped wrapper is `scripts/mcp-wrapper/mnemosyne-mcp-wrapper`.
 `./install.sh` installs it next to the `mnemosyne` console script in the
@@ -97,12 +96,9 @@ single copy, not the stale mixed-revision overlay that used to shadow it.
 this: it hashes the engine the MCP interpreter actually imports against
 `integrations/engine-patches/manifest.json` and fails loudly on a mismatch.
 
-The wrapper also exports the measured recall guards by default:
-`MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS=1`,
-`MNEMOSYNE_CAPTURE_TEMPORAL=1` and
-`MNEMOSYNE_RECALL_CORRECTION_PRIORITY=1`. On the repo's synthetic
-scorecard corpus, those three flags cut fabricated-query returns from
-2,803/2,851 to 0/2,851 and expired facts served from 45 of 1,289 probes
-to 0, at tool answerable recall 1.000 and prefetch 0.982.
+The patched engine enables identifier checks, expiry capture and correction
+priority by default. The shipped wrapper explicitly sets all three to `1`,
+overriding inherited values. See the [engine guard settings](../integrations/engine-patches/README.md)
+for behavior and opt-outs when running directly.
 `MNEMOSYNE_RECALL_SCORE_FLOOR` stays off: its threshold retuning is
 still pending (see `bench/PRECISION_RECALL_RESULTS.md`).

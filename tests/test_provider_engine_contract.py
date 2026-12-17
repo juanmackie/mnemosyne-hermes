@@ -870,6 +870,203 @@ def test_agent_acceptance_across_sessions_abstention_and_provenance():
         second.shutdown()
 
 
+# LOCAL PATCH: P76-P78 recall trust on the provider surface.
+@contextlib.contextmanager
+def _recall_guard_env(**values):
+    """Pin the three engine recall/capture guards for one scenario.
+
+    The guards default on, so a value exported in the caller's shell would
+    otherwise change which arm a scenario exercises.
+    """
+    keys = (
+        "MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS",
+        "MNEMOSYNE_CAPTURE_TEMPORAL",
+        "MNEMOSYNE_RECALL_CORRECTION_PRIORITY",
+    )
+    saved = {key: os.environ.get(key) for key in keys}
+    for key in keys:
+        os.environ.pop(key, None)
+    os.environ.update(values)
+    try:
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def test_recall_trust_guards_end_to_end():
+    """Default-on trust guards, their opt-outs and their controls, end to end."""
+    if _require_engine() is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp, session_id="trust_surface")
+        with _recall_guard_env():
+            # P76: an expired or superseded identity row is not injected.
+            current = _remember_id(
+                provider, "The current nickname is trustZephyr.", source="identity"
+            )
+            _remember_id(
+                provider,
+                "The historical nickname is historicalZephyr.",
+                source="identity",
+                valid_until="2018-02-01",
+            )
+            replaced = _remember_id(
+                provider, "The replaced nickname is replacedZephyr.", source="identity"
+            )
+            beam = provider._beam
+            beam.conn.execute(
+                "UPDATE working_memory SET superseded_by = ? WHERE id = ?",
+                (current, replaced),
+            )
+            beam.conn.commit()
+            identity = [row["content"] for row in provider._identity_fichas()]
+            assert identity == ["The current nickname is trustZephyr."], identity
+            context = provider.prefetch("hello there", session_id="trust_surface")
+            assert "trustZephyr" in context, context
+            assert "historicalZephyr" not in context, context
+            assert "replacedZephyr" not in context, context
+
+            # P76/P66: an explicit end date expires on the default path; an
+            # explicit valid_until wins; dates in plain prose are not captured.
+            expired = _remember_id(
+                provider, "The legacy build runner is OldRunner until 2020-01-01."
+            )
+            stored = beam.conn.execute(
+                "SELECT valid_until FROM working_memory WHERE id = ?", (expired,)
+            ).fetchone()[0]
+            assert stored == "2020-01-01T00:00:00", stored
+            explicit = _remember_id(
+                provider,
+                "The widget cache is OldCache until 2020-01-01.",
+                valid_until="2099-01-01",
+            )
+            assert (
+                beam.conn.execute(
+                    "SELECT valid_until FROM working_memory WHERE id = ?", (explicit,)
+                ).fetchone()[0]
+                == "2099-01-01"
+            )
+            prose = _remember_id(provider, "The 2024-06-01 rollback is documented in the runbook.")
+            assert (
+                beam.conn.execute(
+                    "SELECT valid_until FROM working_memory WHERE id = ?", (prose,)
+                ).fetchone()[0]
+                is None
+            )
+
+            # Identifier guard: partial ID, ordinary words and control queries.
+            copper = _remember_id(
+                provider, "The copper120 backup uses incremental snapshots.", scope="global"
+            )
+            _remember_id(provider, "The API surface is documented in the runbook.", scope="global")
+            partial = _call(provider, "mnemosyne_recall", {"query": "copper12 backup", "limit": 5})
+            _assert_answered("mnemosyne_recall(partial-id)", partial)
+            assert partial.get("results") == [], partial
+            full = _call(provider, "mnemosyne_recall", {"query": "copper120 backup", "limit": 5})
+            assert copper in {r.get("id") for r in full.get("results", [])}, full
+            ordinary = _call(
+                provider,
+                "mnemosyne_recall",
+                {"query": "api surface", "limit": 5},
+            )
+            assert ordinary.get("results"), ordinary
+            dated = _call(
+                provider,
+                "mnemosyne_recall",
+                {"query": "copper120 backup 2026-04-05", "limit": 5},
+            )
+            assert dated.get("results"), dated
+
+            # Newest correction ranks first on top of the engine's order.
+            base = _remember_id(
+                provider, "The amber731 deployment database is MySQL.", scope="global"
+            )
+            first = _remember_id(
+                provider,
+                "Correction: the amber731 deployment database is SQLite.",
+                scope="global",
+            )
+            second = _remember_id(
+                provider,
+                "Correction: the amber731 deployment database is MariaDB.",
+                scope="global",
+            )
+            ranked = _call(
+                provider,
+                "mnemosyne_recall",
+                {"query": "amber731 deployment database", "limit": 5},
+            )
+            ranked_ids = [r.get("id") for r in ranked.get("results", [])]
+            assert ranked_ids[:3] == [second, first, base], ranked
+            # History stays retrievable when the query asks for the old value.
+            historical = _call(
+                provider,
+                "mnemosyne_recall",
+                {"query": "which database did amber731 use previously", "limit": 5},
+            )
+            assert {base, first, second} <= {r.get("id") for r in historical.get("results", [])}, (
+                historical
+            )
+            context = provider.prefetch("amber731 deployment database", session_id="trust_surface")
+            assert context.index("MariaDB") < context.index("SQLite"), context
+
+        # Explicit opt-outs restore the unguarded behavior.
+        with _recall_guard_env(MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS="0"):
+            opt_out = _call(provider, "mnemosyne_recall", {"query": "copper12 backup", "limit": 5})
+            assert opt_out.get("results"), opt_out
+        with _recall_guard_env(MNEMOSYNE_RECALL_CORRECTION_PRIORITY="0"):
+            plain = _call(
+                provider,
+                "mnemosyne_recall",
+                {"query": "amber731 deployment database", "limit": 5},
+            )
+            assert {base, first, second} <= {r.get("id") for r in plain.get("results", [])}, plain
+
+        # Provider capture prepends [USER]; the captured base statement must
+        # still join its correction group.
+        with _recall_guard_env():
+            captured = _init_contract_provider(tmp, session_id="trust_capture")
+            captured._sync_roles = {"user", "assistant"}
+            captured.sync_turn("The quartz418 shell is nushell.", "")
+            captured.sync_turn("Correction: the quartz418 shell is bash.", "")
+            captured.sync_turn("Correction: the quartz418 shell is zsh.", "")
+            recalled = _call(
+                captured,
+                "mnemosyne_recall",
+                {"query": "quartz418 shell", "limit": 5},
+            )
+            contents = [str(row.get("content") or "") for row in recalled.get("results", [])]
+            positions = {
+                word: next(i for i, content in enumerate(contents) if word in content)
+                for word in ("zsh", "bash", "nushell")
+            }
+            assert positions["zsh"] < positions["bash"] < positions["nushell"], contents
+
+        # P77: the recent-session fallback cannot refill an abstained recall.
+        recent = _init_contract_provider(tmp, session_id="trust_recent")
+        recent._sync_roles = {"user", "assistant"}
+        with _recall_guard_env():
+            recent.sync_turn(
+                "I might change the coffee machine at some point.",
+                "Noted the coffee machine.",
+            )
+            fabricated = recent.prefetch(
+                "how do they take coffee for perrin3ce6?", session_id="trust_recent"
+            )
+            assert "coffee machine" not in fabricated, fabricated
+            ordinary = recent.prefetch("how do they take coffee?", session_id="trust_recent")
+            assert "coffee machine" in ordinary, ordinary
+        with _recall_guard_env(MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS="0"):
+            opt_out = recent.prefetch(
+                "how do they take coffee for perrin3ce6?", session_id="trust_recent"
+            )
+            assert "coffee machine" in opt_out, opt_out
+
+
 def test_sync_turn_failure_rolls_back_and_retry_commits_all_roles():
     if _require_engine() is None:
         return

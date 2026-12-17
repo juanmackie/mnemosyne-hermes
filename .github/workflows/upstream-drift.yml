@@ -315,23 +315,24 @@ jobs:
             set -euo pipefail
             mkdir -p .scorecard
             "$PYTHON_BIN" -m bench.scorecard.cli corpus --output .scorecard/corpus.json
-            recommended_env="MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS=1"
-            recommended_env+=",MNEMOSYNE_CAPTURE_TEMPORAL=1"
-            recommended_env+=",MNEMOSYNE_RECALL_CORRECTION_PRIORITY=1"
-            for spec in "baseline:installed:" "aa:installed:" \
-                        "abstain:installed:MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS=1" \
-                        "temporal:installed:MNEMOSYNE_CAPTURE_TEMPORAL=1" \
-                        "correction:installed:MNEMOSYNE_RECALL_CORRECTION_PRIORITY=1" \
-                        "recommended:installed:$recommended_env"; do
-              IFS=: read -r arm patch envspec <<< "$spec"
-              env_prefix=()
-              if [[ -n "$envspec" ]]; then
-                IFS=, read -r -a env_prefix <<< "$envspec"
-              fi
-              env "${env_prefix[@]}" "$PYTHON_BIN" -m bench.scorecard.cli run \
-                --arm "$arm" --engine-patch "$patch" \
+            # The runner clears shell overrides. Pass each setting through --env.
+            guards=(
+              MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS
+              MNEMOSYNE_CAPTURE_TEMPORAL
+              MNEMOSYNE_RECALL_CORRECTION_PRIORITY
+            )
+            for spec in "baseline:000" "aa:000" "abstain:100" \
+                        "temporal:010" "correction:001" "recommended:111"; do
+              IFS=: read -r arm guard_bits <<< "$spec"
+              env_args=()
+              for index in 0 1 2; do
+                env_args+=(--env "${guards[index]}=${guard_bits:index:1}")
+              done
+              "$PYTHON_BIN" -m bench.scorecard.cli run \
+                --arm "$arm" --engine-patch installed \
                 --corpus .scorecard/corpus.json \
-                --output ".scorecard/arm-$arm.json" --workers 4
+                --output ".scorecard/arm-$arm.json" --workers 4 \
+                "${env_args[@]}"
             done
             "$PYTHON_BIN" -m bench.scorecard.cli compare \
               --baseline .scorecard/arm-baseline.json \
@@ -360,12 +361,25 @@ jobs:
               --corpus .scorecard/corpus.json \
               --output .scorecard/compare-aa.json
             "$PYTHON_BIN" - <<'PY'
-            import json, sys
-            a = json.load(open(".scorecard/compare-aa.json"))["paired"]["tool"]
-            bad = [n for n, b in a.items() if n != "surface" and b["difference"]["excludes_zero"]]
-            print("A/A non-zero differences:", bad or "none")
-            sys.exit(1 if bad else 0)
-            PY
+          import json, sys
+          from pathlib import Path
+
+          root = Path(".scorecard")
+          for arm in ("baseline", "aa", "abstain", "temporal", "correction", "recommended"):
+              report = json.loads((root / f"arm-{arm}.json").read_text())
+              complete = 0 < report["probes_measured"] == report["probes_in_split"]
+              if not report["headline"]["valid"] or not complete:
+                  sys.exit(f"Invalid or incomplete scorecard arm: {arm}")
+          metrics = json.loads((root / "compare-aa.json").read_text())["paired"]["tool"]
+          # The standard corpus omits optional lessons, which have no confidence interval.
+          bad = [
+              name for name, block in metrics.items()
+              if name != "surface" and not (name.startswith("lesson_") and block["n"] == 0)
+              and block["difference"]["excludes_zero"]
+          ]
+          print("A/A non-zero differences:", bad or "none")
+          sys.exit(1 if bad else 0)
+          PY
           ) 2>&1 | tee scorecard.md
           status=${PIPESTATUS[0]}
           echo "Exit status: $status" | tee -a scorecard.md

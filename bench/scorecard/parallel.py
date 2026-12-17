@@ -88,7 +88,7 @@ def _measure_life(job: dict[str, Any]) -> dict[str, Any]:
 
             for probe_index, probe in enumerate(probes):
                 try:
-                    payload = store.recall(probe["query"], limit=limit)
+                    payload = store.recall(probe["query"], limit=limit, query_time=probe["as_of"])
                     if payload.get("error"):
                         raise RuntimeError(str(payload["error"]))
                     results = payload.get("results") or []
