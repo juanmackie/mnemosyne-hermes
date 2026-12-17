@@ -970,3 +970,36 @@ doctor hash audit is unavailable. Regression coverage is in
 | Behaviour | The dispatcher is renamed `_mnemosyne_dispatch`, and `mnemosyne_command` (the handler Hermes registers) calls it and raises `SystemExit(code)` for a non-zero return. Successful returns and handlers that already raise are unchanged. |
 | Verification | `tests/test_provider_config_write.py` drives the parser with an export that fails and asserts SystemExit(1); `python tests/test_vendored_provider.py` gates the snapshot hash. |
 | Upstream | Not sent. |
+
+### P76 — identity rows expire and can be superseded like any other memory
+
+| | |
+| --- | --- |
+| File | `hermes_memory_provider/__init__.py` (`_identity_fichas`) |
+| Date | 2026-12-17 |
+| Reason | The identity read selected every `source='identity'` row of the active session without checking `valid_until` or `superseded_by`. An identity row that had expired or had been replaced was therefore injected on every turn, while recall filtered the same row. The P62 recent-session read and recall already had the currency filter; identity was the one automatic-context source without it. |
+| Behaviour | The read filters `(valid_until IS NULL OR valid_until > ?)` with the current timestamp and `superseded_by IS NULL`, the same rule P62 uses. Comparison is by full timestamp, not by day: a row whose `valid_until` is a date-only value expires at the start of that day, and a row that expired earlier today is gone. No row is rewritten and no migration runs; an explicit `valid_until` still wins over the end date captured from the text. A schema without those columns keeps the previous unfiltered read instead of losing identity entirely. |
+| Verification | `tests/test_provider_prefetch.py::test_identity_fichas_respect_expiry_and_supersession` covers the current row, a past date, a timestamp earlier today, a future date-only value, and supersession; `tests/test_provider_engine_contract.py::test_recall_trust_guards_end_to_end` drives the identity block through the provider. |
+| Upstream | Not sent. |
+
+### P77 — the recent-session fallback reuses the engine's identifier guard
+
+| | |
+| --- | --- |
+| File | `hermes_memory_provider/__init__.py` (`_engine_identifier_abstains`, `_prefetch_recent_session_users`) |
+| Date | 2026-12-17 |
+| Reason | The engine abstains when a query names an identifier no candidate row contains. P62 then filled the empty result with recent session-user rows that shared an ordinary token (`coffee`, `editor`) with the fabricated query, so the provider answered where the engine had correctly refused. |
+| Behaviour | Each candidate recent row is tested with the installed engine's own matcher (`mnemosyne.core.beam._abstain_on_unknown_identifier` with its own tokenizer), on that row's content alone. A row that lacks the query identifier is dropped; a row that names it stays as real continuity; queries without an identifier token are unchanged. The matcher is imported lazily, and an absent engine or an engine without the guard keeps the previous continuity behavior. An explicit `MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS=0` skips the guard. |
+| Verification | `tests/test_provider_prefetch.py` covers per-row delegation, the opt-out, and the fail-safe paths; `tests/test_provider_engine_contract.py::test_recall_trust_guards_end_to_end` covers a fabricated query, an ordinary continuity query and the opt-out against the real engine. |
+| Upstream | Not sent. |
+
+### P78 — prefetch keeps the engine's newest-correction order
+
+| | |
+| --- | --- |
+| File | `hermes_memory_provider/__init__.py` (`_preserve_correction_order`, `_semantic_dedup_prefetch`, bank assembly) |
+| Date | 2026-12-17 |
+| Reason | The engine ranks a subject's newest explicit correction first and publishes `correction_group`/`correction_rank`. Prefetch then re-sorted by quality-adjusted score, where source quality (distilled 1.12 vs raw `[USER]` 0.68) outweighs the engine's bounded bonus, and semantic dedup kept whichever near-duplicate it met first. Either could put the superseded statement back on top. |
+| Behaviour | After the adjusted-score sort, rows that share an engine correction group are reordered newest-rank-first inside the positions that group already occupied; no other row moves. Semantic dedup replaces a near-duplicate kept row when the incoming row is a strictly newer correction, and otherwise behaves unchanged. The P58 relative-score floor still measures its cutoff against the strongest row, then does not drop a group's newest correction while another member of its group survives. Rows without engine correction metadata are untouched. |
+| Verification | `tests/test_provider_prefetch.py::test_prefetch_preserves_newest_correction_through_quality_resort` and `::test_prefetch_dedup_keeps_newer_correction_variant`; the engine test asserts the metadata is published. |
+| Upstream | Not sent. |

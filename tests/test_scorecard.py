@@ -606,6 +606,103 @@ def test_staged_arm_keeps_the_inherited_environment(monkeypatch):
     assert "PATH" in captured
 
 
+def test_measurement_paths_pass_probe_as_of_as_query_time(monkeypatch):
+    from bench.scorecard import parallel, runner
+
+    calls = []
+
+    class FakeStore:
+        @classmethod
+        def create(cls, scratch, life_id, **kwargs):
+            return cls()
+
+        def ingest_turn(self, message):
+            pass
+
+        def recall(self, query, *, limit, query_time=None):
+            calls.append((query, limit, query_time))
+            return {"results": []}
+
+        def prefetch(self, query):
+            return ""
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(runner, "LifeStore", FakeStore)
+    monkeypatch.setattr(runner, "activate_engine_path", lambda engine_sys_path: None)
+    probe = {
+        "probe_id": "p1",
+        "life_id": "l1",
+        "kind": "fabricated",
+        "query": "q",
+        "answers": [],
+        "stale_values": [],
+        "as_of": "2026-01-01T00:00:00Z",
+    }
+    life = {"life_id": "l1", "events": [], "sessions": [], "secrets": []}
+    job = {
+        "life": life,
+        "probes": [probe],
+        "arm": "test",
+        "ingest": "conversation",
+        "limit": 10,
+        "dump_candidates": False,
+        "dump_every": 40,
+        "environment": None,
+        "engine_sys_path": None,
+    }
+    parallel._measure_life(job)
+    parallel_call = calls[-1]
+    runner.run_arm(
+        {"lives": [life], "probes": [probe]},
+        arm="test",
+        environment=None,
+        ingest="conversation",
+        limit=10,
+        dump_candidates=False,
+        progress=False,
+    )
+    runner_call = calls[-1]
+    assert parallel_call == runner_call == ("q", 10, "2026-01-01T00:00:00Z")
+
+
+def test_arm_report_attests_explicit_arm_environment(monkeypatch):
+    from bench.scorecard import report
+
+    monkeypatch.setattr(report, "engine_attestation", lambda: {})
+    monkeypatch.setattr(report, "provider_tree_hashes", lambda: {})
+    merged = {
+        "records": [],
+        "candidate_dumps": [],
+        "probes_measured": 0,
+        "lives_measured": 0,
+        "wall_seconds": 0.0,
+        "errors": [],
+        "secret_audit": {"planted": 0, "stored": 0},
+    }
+    built = report.build_arm_report(
+        merged,
+        corpus={"counts": {}},
+        probes=[],
+        corpus_digest_value="digest",
+        arm_name="abstain",
+        engine_state={"kind": "installed", "write_free": True, "files": {}},
+        ingest="conversation",
+        limit=10,
+        workers=1,
+        split="held_out",
+        arm_environment={
+            "MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS": "1",
+            "MNEMOSYNE_CAPTURE_TEMPORAL": "0",
+        },
+    )
+    assert built["environment"]["arm_environment"] == {
+        "MNEMOSYNE_CAPTURE_TEMPORAL": "0",
+        "MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS": "1",
+    }
+
+
 # --- carried lessons (P55 provenance probe) --------------------------------
 
 

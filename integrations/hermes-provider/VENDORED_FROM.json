@@ -17,9 +17,9 @@
   },
   "files": {
     "hermes_memory_provider/__init__.py": {
-      "sha256": "a_4RHhfhr4APZ2TmJqDuJZdXAKUW1ImCc6Qux-br36Y",
-      "bytes": 326737,
-      "lines": 6853
+      "sha256": "ow73ukjerdOgA9-4y9xEJ9uy7ZBam2UAxGfZ3Un6DxM",
+      "bytes": 332449,
+      "lines": 6966
     },
     "hermes_memory_provider/audit.py": {
       "sha256": "D9GLkqzg6Nd--AdouH1YIe731WhXpFwvgZEKgGRcAdg",
@@ -130,7 +130,10 @@
       "P70 prefetch cache key observes MNEMOSYNE_VEC_WEIGHT/FTS_WEIGHT/IMPORTANCE_WEIGHT and MNEMOSYNE_AUTHOR_ID env fallbacks (profile-unset weights resolve in the engine) plus the P68 closable open-loops tool gate; temporal-halflife env checked unreachable (profile always passes a concrete halflife)",
       "P72 gateway preflight audits and repairs the selected engine before importing BEAM after a Hermes PM rebuild",
       "P73 save_config reads/writes through the shipped YAML loader/dumper and stages the write atomically",
-      "P74 pending-approval records are staged owner-only (0700 dir, 0600 file)"
+      "P74 pending-approval records are staged owner-only (0700 dir, 0600 file)",
+      "P76 identity rows expire and can be superseded like any other memory",
+      "P77 the recent-session fallback reuses the engine's identifier guard",
+      "P78 prefetch keeps the engine's newest-correction order"
     ],
     "hermes_memory_provider/cli.py": [
       "P4 doctor names the required engine and the install command on failure",

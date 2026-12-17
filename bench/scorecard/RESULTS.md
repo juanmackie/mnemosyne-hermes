@@ -62,17 +62,21 @@ On the full 12,559-probe sweep the same baseline is 2,851/2,851 fabricated
 queries returning rows and 1,289/1,289 expired served — the failure is uniform,
 not a slice artefact.
 
-## 3. The fixes, each behind a flag (all default-off)
+## 3. The fixes, measured with each guard pinned explicitly
 
-Each flag is one engine patch hunk in `integrations/engine-patches/core-beam.py.patch`;
+Each guard is one engine patch hunk in `integrations/engine-patches/core-beam.py.patch`;
 see `integrations/engine-patches/README.md` for the mechanism and why each is
 narrow. The design came from the per-candidate dumps: on every unanswerable probe
 the entity token was absent from *all* candidates, and corrections and their
-predecessors ranked within 0.002 of each other.
+predecessors ranked within 0.002 of each other. This record was taken while the
+guards were opt-in; they are now on by default, and every measurement arm pins
+all three settings explicitly (`0` for baseline, `1` for an enabled guard), so
+these results still describe the same configurations. See the
+[scorecard README](README.md#weekly-comparison-settings) for the current defaults.
 
 | Arm (2,511 held-out probes) | answerable recall | fabricated queries w/ rows | expired served | stale above current |
 | --- | ---: | ---: | ---: | ---: |
-| baseline (no flags) | 1.000 | 563 / 563 | 301 / 289 | 876 |
+| baseline (flags pinned 0) | 1.000 | 563 / 563 | 301 / 289 | 876 |
 | `MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS` | **1.000** | **10 / 563** | 301 / 289 | 878 |
 | historical broad-anchor experiment (removed) | **0.819** | **0 / 563** | 301 / 289 | 693 |
 | `MNEMOSYNE_CAPTURE_TEMPORAL` | **1.000** | 563 / 563 | **0 / 289** | 876 |

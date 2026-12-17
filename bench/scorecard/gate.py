@@ -11,6 +11,10 @@ so it belongs in CI, and it checks the *instrument*, not the product's quality:
 4. reverting the 0.15 admission-floor engine patch is detected;
 5. staged A/A, deletion, sleep, and degradation controls run on scratch stores.
 
+The measured arms pin every engine recall/capture guard explicitly (see
+``UNGUARDED``), so a changed engine default cannot move the instrument under the
+arms' names.
+
 A quality regression in the product does not fail this gate; a broken instrument
 does. Product quality is reported by `bench/scorecard/`, weekly in the drift
 workflow, and in the record under `bench/scorecard/RESULTS.md`.
@@ -30,6 +34,16 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+
+# The three engine recall/capture guards, pinned off. The engine defaults decide
+# what an unset arm measures, and a changed default would silently turn the
+# gate's A/A and floor-revert arms into a different instrument. 000 is the arm
+# the weekly workflow reports as `baseline`, so the gate measures that one.
+UNGUARDED = {
+    "MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS": "0",
+    "MNEMOSYNE_CAPTURE_TEMPORAL": "0",
+    "MNEMOSYNE_RECALL_CORRECTION_PRIORITY": "0",
+}
 
 
 def _check(condition: bool, message: str, failures: list[str]) -> None:
@@ -138,6 +152,7 @@ def main(argv: list[str] | None = None) -> int:
                 arm=arm,
                 dump_candidates=False,
                 engine_sys_path=state["sys_path"],
+                environment=UNGUARDED,
                 workers=args.workers,
             )
         merged = parallel.merge(results, arm=arm, wall_seconds=0.0)

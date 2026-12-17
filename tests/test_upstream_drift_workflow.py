@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -215,8 +216,92 @@ def test_weekly_scorecard_job_reinstalls_vendored_provider_and_uses_live_flags()
     workflow = WORKFLOW.read_text(encoding="utf-8")
     assert "--reinstall-package mnemosyne-hermes-provider" in workflow
     assert "MNEMOSYNE_CAPTURE_SUPERSEDE" not in workflow
-    assert "MNEMOSYNE_RECALL_CORRECTION_PRIORITY=1" in workflow
+    assert "MNEMOSYNE_RECALL_CORRECTION_PRIORITY" in workflow
     assert "provider_import" not in workflow
+
+
+GUARDS = (
+    "MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS",
+    "MNEMOSYNE_CAPTURE_TEMPORAL",
+    "MNEMOSYNE_RECALL_CORRECTION_PRIORITY",
+)
+ARM_GUARDS = {
+    "baseline": "000",
+    "aa": "000",
+    "abstain": "100",
+    "temporal": "010",
+    "correction": "001",
+    "recommended": "111",
+}
+
+
+@pytest.mark.skipif(not BASH.exists(), reason="weekly workflow runs on Ubuntu")
+@pytest.mark.parametrize(
+    ("differs", "complete", "message"),
+    [
+        (False, True, "A/A non-zero differences: none"),
+        (True, True, "A/A non-zero differences: ['answerable_recall']"),
+        (False, False, "Invalid or incomplete scorecard arm: recommended"),
+    ],
+)
+def test_weekly_scorecard_flags_and_verdict(tmp_path, differs, complete, message):
+    """Execute the step with recorded CLI arguments and the real A/A verdict."""
+    reports = tmp_path / ".scorecard"
+    reports.mkdir()
+    for arm in ARM_GUARDS:
+        report = {
+            "headline": {"valid": True},
+            "probes_in_split": 10,
+            "probes_measured": 10 if complete or arm != "recommended" else 9,
+        }
+        (reports / f"arm-{arm}.json").write_text(json.dumps(report), encoding="utf-8")
+    metrics = {
+        "surface": "tool",
+        "answerable_recall": {"n": 10, "difference": {"excludes_zero": differs}},
+        # Without --lessons, the real report has no interval for lesson probes.
+        "lesson_recall": {"n": 0, "difference": {"mean": None}},
+    }
+    (reports / "compare-aa.json").write_text(
+        json.dumps({"paired": {"tool": metrics}}), encoding="utf-8"
+    )
+    stub = tmp_path / "record-python"
+    stub.write_text(
+        "#!/bin/bash\n"
+        'if [[ "$1" == "-" ]]; then exec "$REAL_PYTHON" -; fi\n'
+        'if [[ "$3" == "run" ]]; then echo "$*" >> calls; fi\n',
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    script = run_block(WORKFLOW.read_text(encoding="utf-8"), "id: scorecard")
+    result = subprocess.run(
+        [str(BASH), "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
+        cwd=tmp_path,
+        env=os.environ
+        | {
+            "PYTHON_BIN": bash_path(stub),
+            "REAL_PYTHON": bash_path(Path(sys.executable)),
+            "GITHUB_OUTPUT": bash_path(tmp_path / "github-output"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    expected_status = int(differs or not complete)
+    assert result.returncode == expected_status, result.stdout + result.stderr
+    output = (tmp_path / "scorecard.md").read_text(encoding="utf-8")
+    assert message in output
+    assert f"Exit status: {expected_status}" in output
+    calls = (tmp_path / "calls").read_text(encoding="utf-8").splitlines()
+    assert len(calls) == len(ARM_GUARDS)
+    observed = {}
+    for line in calls:
+        args = line.split()
+        arm = args[args.index("--arm") + 1]
+        observed[arm] = sorted(args[i + 1] for i, arg in enumerate(args) if arg == "--env")
+    assert observed == {
+        arm: sorted(f"{key}={bit}" for key, bit in zip(GUARDS, bits, strict=True))
+        for arm, bits in ARM_GUARDS.items()
+    }
 
 
 def create_issue_stubs(tmp_path: Path) -> tuple[Path, Path, Path]:

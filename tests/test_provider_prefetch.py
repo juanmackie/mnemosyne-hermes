@@ -475,6 +475,21 @@ def test_prefetch_cache_key_observes_engine_guard_and_confidence_flags():
     beam = RecallBeam(rows=[_row("User prefers brief summaries")])
     instance = _provider(beam)
     profile = provider_mod._resolve_profile("general")
+    # LOCAL PATCH: the three engine recall/capture guards default on, so a value
+    # exported in the caller's shell (for example 1 from a wrapper) made the
+    # baseline arm equal to an explicit arm. Pin the whole guard set instead.
+    guard_keys = {
+        "MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS",
+        "MNEMOSYNE_CAPTURE_TEMPORAL",
+        "MNEMOSYNE_RECALL_CORRECTION_PRIORITY",
+        "MNEMOSYNE_LABEL_STRICT_ABSTAIN",
+        "MNEMOSYNE_RECALL_CONFIDENCE_ENABLED",
+        "MNEMOSYNE_VEC_WEIGHT",
+        "MNEMOSYNE_FTS_WEIGHT",
+        "MNEMOSYNE_IMPORTANCE_WEIGHT",
+        "MNEMOSYNE_AUTHOR_ID",
+    }
+    baseline = {key: value for key, value in os.environ.items() if key not in guard_keys}
     try:
         keys = []
         for env in (
@@ -491,7 +506,7 @@ def test_prefetch_cache_key_observes_engine_guard_and_confidence_flags():
             {"MNEMOSYNE_IMPORTANCE_WEIGHT": "0.7"},
             {"MNEMOSYNE_AUTHOR_ID": "other-author"},
         ):
-            with patch.dict(os.environ, env, clear=False):
+            with patch.dict(os.environ, {**baseline, **env}, clear=True):
                 keys.append(instance._prefetch_cache_key("query", "session-a", profile))
         assert len(set(keys)) == len(keys), "each guard flag must produce a distinct cache key"
     finally:
@@ -688,6 +703,329 @@ def test_prefetch_cache_observes_recent_user_changes():
         instance.prefetch(query, session_id="session-a")
 
     assert beam.recall_calls == 4
+
+
+# --------------------------------------------------------------------------- #
+# LOCAL PATCH: P76 identity rows expire and can be superseded.
+# --------------------------------------------------------------------------- #
+
+
+def _identity_beam():
+    beam = RecallBeam()
+    beam.conn.executescript(
+        """
+        CREATE TABLE working_memory (
+            id TEXT, content TEXT, source TEXT, timestamp TEXT, importance REAL,
+            trust_tier TEXT, scope TEXT, veracity TEXT, valid_until TEXT,
+            superseded_by TEXT, session_id TEXT
+        )
+        """
+    )
+    return beam
+
+
+def _insert_identity(beam, memory_id, content, *, valid_until=None, superseded_by=None):
+    beam.conn.execute(
+        "INSERT INTO working_memory VALUES (?, ?, 'identity', ?, ?, 'STATED', "
+        "'session', 'stated', ?, ?, 'session-a')",
+        (
+            memory_id,
+            content,
+            "2026-11-27T10:00:00",
+            0.95,
+            valid_until,
+            superseded_by,
+        ),
+    )
+
+
+def test_identity_fichas_respect_expiry_and_supersession(monkeypatch):
+    beam = _identity_beam()
+    _insert_identity(beam, "current", "The current nickname is Zephyr.")
+    _insert_identity(
+        beam,
+        "expired-date",
+        "The historical nickname is historicalZephyr.",
+        valid_until="2018-02-01",
+    )
+    # Timestamp expiry, not day-only: a row that expired earlier today is gone.
+    earlier_today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    _insert_identity(
+        beam,
+        "expired-today",
+        "The morning nickname is morningZephyr.",
+        valid_until=earlier_today.isoformat(),
+    )
+    _insert_identity(
+        beam,
+        "future-date-only",
+        "The future nickname is futureZephyr.",
+        valid_until="2099-11-01",
+    )
+    _insert_identity(
+        beam,
+        "superseded",
+        "The replaced nickname is replacedZephyr.",
+        superseded_by="current",
+    )
+    _insert_identity(
+        beam,
+        "expired-superseded",
+        "The old nickname is oldZephyr.",
+        valid_until="2018-02-01",
+        superseded_by="current",
+    )
+    provider = _provider(beam)
+    rows = provider._identity_fichas()
+    contents = sorted(row["content"] for row in rows)
+    assert contents == sorted(
+        [
+            "The current nickname is Zephyr.",
+            "The future nickname is futureZephyr.",
+        ]
+    )
+    rendered = provider._prefetch_identity([], provider_mod._resolve_profile("general"))
+    assert "futureZephyr" in rendered
+    assert "historicalZephyr" not in rendered
+    assert "morningZephyr" not in rendered
+    assert "replacedZephyr" not in rendered
+    beam.conn.close()
+
+
+def test_identity_fichas_legacy_schema_without_currency_columns():
+    beam = RecallBeam()
+    beam.conn.executescript(
+        """
+        CREATE TABLE working_memory (
+            content TEXT, importance REAL, timestamp TEXT, source TEXT, session_id TEXT
+        );
+        INSERT INTO working_memory VALUES (
+            'The legacy nickname is legacyZephyr.', 0.95, '2026-11-27T10:00:00',
+            'identity', 'session-a'
+        );
+        """
+    )
+    provider = _provider(beam)
+    assert [row["content"] for row in provider._identity_fichas()] == [
+        "The legacy nickname is legacyZephyr."
+    ]
+    beam.conn.close()
+
+
+# --------------------------------------------------------------------------- #
+# LOCAL PATCH: P77 the recent-session fallback reuses the engine identifier
+# guard per row instead of refilling an abstained recall result.
+# --------------------------------------------------------------------------- #
+
+
+def _recent_user_beam():
+    beam = RecallBeam()
+    beam.conn.executescript(
+        """
+        CREATE TABLE working_memory (
+            id TEXT, content TEXT, source TEXT, timestamp TEXT, importance REAL,
+            trust_tier TEXT, scope TEXT, veracity TEXT, valid_until TEXT,
+            superseded_by TEXT, session_id TEXT
+        );
+        CREATE TABLE memory_embeddings (memory_id TEXT, embedding_json TEXT)
+        """
+    )
+    return beam
+
+
+def _insert_recent_user(beam, memory_id, content, timestamp="2026-11-27T10:00:00"):
+    beam.conn.execute(
+        "INSERT INTO working_memory VALUES (?, ?, 'conversation', ?, 0.65, "
+        "'STATED', 'session', 'stated', NULL, NULL, 'session-a')",
+        (memory_id, content, timestamp),
+    )
+
+
+def _stub_engine_identifier_guard(monkeypatch, matcher):
+    """Install a fake engine beam module exposing the identifier guard."""
+    import types
+
+    package = types.ModuleType("mnemosyne")
+    core = types.ModuleType("mnemosyne.core")
+    beam = types.ModuleType("mnemosyne.core.beam")
+    beam._recall_tokens = lambda text: tuple(text.split())
+    if matcher is not None:
+        beam._abstain_on_unknown_identifier = matcher
+    package.core = core
+    core.beam = beam
+    monkeypatch.setitem(sys.modules, "mnemosyne", package)
+    monkeypatch.setitem(sys.modules, "mnemosyne.core", core)
+    monkeypatch.setitem(sys.modules, "mnemosyne.core.beam", beam)
+
+
+def test_recent_session_fallback_reuses_engine_identifier_guard(monkeypatch):
+    beam = _recent_user_beam()
+    _insert_recent_user(beam, "subject", "[USER] perrin3ce6 takes coffee dark")
+    _insert_recent_user(
+        beam, "unrelated", "[USER] coffee at the office is free", timestamp="2026-11-27T10:05:00"
+    )
+    calls = []
+
+    def matcher(tokens, contents):
+        calls.append((tokens, tuple(contents)))
+        return all("perrin3ce6" not in content for content in contents)
+
+    _stub_engine_identifier_guard(monkeypatch, matcher)
+    for key in (
+        "MNEMOSYNE_PREFETCH_RECENT_USER",
+        "MNEMOSYNE_PREFETCH_RECENT_USER_LIMIT",
+        "MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    rows = provider_mod._prefetch_recent_session_users(
+        beam, "how do they take coffee for perrin3ce6?"
+    )
+    assert [row["id"] for row in rows] == ["subject"], rows
+    assert len(calls) == 2, "each candidate row must be tested on its own content"
+    assert {contents for _, contents in calls} == {
+        ("[USER] perrin3ce6 takes coffee dark",),
+        ("[USER] coffee at the office is free",),
+    }
+    beam.conn.close()
+
+
+def test_recent_session_identifier_guard_honours_explicit_opt_out(monkeypatch):
+    beam = _recent_user_beam()
+    _insert_recent_user(beam, "unrelated", "[USER] coffee at the office is free")
+    calls = []
+    _stub_engine_identifier_guard(
+        monkeypatch, lambda tokens, contents: calls.append(contents) or True
+    )
+    monkeypatch.setenv("MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS", "0")
+    monkeypatch.delenv("MNEMOSYNE_PREFETCH_RECENT_USER", raising=False)
+    rows = provider_mod._prefetch_recent_session_users(
+        beam, "how do they take coffee for perrin3ce6?"
+    )
+    assert [row["id"] for row in rows] == ["unrelated"]
+    assert calls == [], "an explicit opt-out must skip the guard"
+    beam.conn.close()
+
+
+def test_recent_session_identifier_guard_fails_safe(monkeypatch):
+    # Engine not importable: keep the pre-P77 continuity behavior.
+    for name in ("mnemosyne", "mnemosyne.core", "mnemosyne.core.beam"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setitem(sys.modules, "mnemosyne", None)
+    assert (
+        provider_mod._engine_identifier_abstains(
+            "how do they take coffee for perrin3ce6?", "[USER] coffee at the office"
+        )
+        is False
+    )
+    # Engine without the guard function: same fallback.
+    _stub_engine_identifier_guard(monkeypatch, None)
+    assert (
+        provider_mod._engine_identifier_abstains(
+            "how do they take coffee for perrin3ce6?", "[USER] coffee at the office"
+        )
+        is False
+    )
+
+
+# --------------------------------------------------------------------------- #
+# LOCAL PATCH: P78 the prefetch re-sort and dedup keep the engine's
+# newest-correction-first order inside a correction group.
+# --------------------------------------------------------------------------- #
+
+
+def test_prefetch_preserves_newest_correction_through_quality_resort(monkeypatch):
+    query = "amber731 deployment database"
+    newest = {
+        "id": "newest-correction",
+        "content": "[USER] Correction: the amber731 deployment database is MariaDB.",
+        "source": "conversation",
+        "score": 0.55,
+        "keyword_score": 0.9,
+        "fts_score": 0.9,
+        "importance": 0.5,
+        "timestamp": "2026-11-27T10:05:00",
+        "correction_group": "the amber731 deployment database",
+        "correction_rank": 0,
+    }
+    older = {
+        "id": "older-correction",
+        "content": "Correction: the amber731 deployment database is SQLite.",
+        "source": "preference",
+        "score": 0.55,
+        "keyword_score": 0.9,
+        "fts_score": 0.9,
+        "importance": 0.9,
+        "timestamp": "2026-11-27T10:00:00",
+        "correction_group": "the amber731 deployment database",
+        "correction_rank": 1,
+    }
+    beam = RecallBeam(rows=[newest, older])
+    provider = _provider(beam)
+    # The raw [USER] row has lower source quality than the distilled row, so the
+    # quality-adjusted sort alone would put SQLite first.
+    assert provider_mod._prefetch_adjusted_score(older) > provider_mod._prefetch_adjusted_score(
+        newest
+    )
+    context = provider.prefetch(query, session_id="session-a")
+    assert "MariaDB" in context and "SQLite" in context
+    assert context.index("MariaDB") < context.index("SQLite")
+    beam.conn.close()
+
+
+def test_prefetch_relative_floor_keeps_newest_correction_of_surviving_group():
+    query = "amber731 deployment database"
+    newest = {
+        "id": "newest-correction",
+        "content": "[USER] Correction: the amber731 deployment database is MariaDB.",
+        "source": "conversation",
+        "score": 0.05,
+        "keyword_score": 0.9,
+        "fts_score": 0.9,
+        "importance": 0.9,
+        "timestamp": "2026-11-27T10:05:00",
+        "correction_group": "the amber731 deployment database",
+        "correction_rank": 0,
+    }
+    older = {
+        "id": "older-correction",
+        "content": "Correction: the amber731 deployment database is SQLite.",
+        "source": "preference",
+        "score": 0.9,
+        "keyword_score": 0.9,
+        "fts_score": 0.9,
+        "importance": 0.9,
+        "timestamp": "2026-11-27T10:00:00",
+        "correction_group": "the amber731 deployment database",
+        "correction_rank": 1,
+    }
+    profile = provider_mod._resolve_profile("general")
+    cutoff = provider_mod._prefetch_adjusted_score(older) * profile.min_relative_score
+    assert provider_mod._prefetch_adjusted_score(newest) < cutoff
+    beam = RecallBeam(rows=[newest, older])
+    provider = _provider(beam)
+    context = provider.prefetch(query, session_id="session-a")
+    assert "MariaDB" in context and "SQLite" in context
+    assert context.index("MariaDB") < context.index("SQLite")
+    beam.conn.close()
+
+
+def test_prefetch_dedup_keeps_newer_correction_variant():
+    older = {
+        "content": "Correction: the backup retention policy for the amber731 deployment is thirty days.",
+        "correction_group": "the backup retention policy for the amber731 deployment",
+        "correction_rank": 1,
+    }
+    newer = {
+        "content": "Correction: the backup retention policy for the amber731 deployment is ninety days.",
+        "correction_group": "the backup retention policy for the amber731 deployment",
+        "correction_rank": 0,
+    }
+    kept = provider_mod._semantic_dedup_prefetch([older, newer])
+    assert [row["correction_rank"] for row in kept] == [0]
+    # Without engine correction metadata the first variant still wins.
+    assert provider_mod._semantic_dedup_prefetch(
+        [{"content": older["content"]}, {"content": newer["content"]}]
+    ) == [{"content": older["content"]}]
 
 
 # --------------------------------------------------------------------------- #

@@ -85,6 +85,7 @@ def build_arm_report(
     limit: int,
     workers: int,
     split: str,
+    arm_environment: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     tool = summarize_surface(probes, merged["records"], "tool")
     prefetch = summarize_surface(probes, merged["records"], "prefetch")
@@ -111,6 +112,7 @@ def build_arm_report(
                 "recall_limit": limit,
                 "workers": workers,
                 "embeddings": "on (opt-out scrubbed)",
+                "arm_environment": dict(sorted((arm_environment or {}).items())),
             }
         ),
         "wall_seconds": merged["wall_seconds"],
