@@ -721,3 +721,51 @@ def test_dry_run_lists_wrapper_jobs_and_doctor(installer):
     assert "7 jobs" in result.stdout
     assert "doctor" in result.stdout
     assert not (venv / "bin/mnemosyne-mcp-wrapper").exists()
+
+
+@pytest.mark.parametrize("layout", ["hermes-home", "install-dir"])
+def test_pm_selected_generation_resolves_install_root_separate_from_venv(installer, layout):
+    """Issue #89: --venv may be a separate MCP venv (TrueNAS layout)."""
+    import hashlib
+    import json
+
+    run, _, venv, _, home, installs, hermes_calls = installer
+    hermes_path = venv / "bin/hermes"
+    _script(
+        hermes_path,
+        'printf "%s\\n" "$0 $*" >> "$TEST_HERMES_LOG"\n'
+        'if [[ "${1:-}" == "pm" && "${2:-}" == "status" ]]; then exit 0; fi\n'
+        'if [[ "${1:-}" == "pm" && "${2:-}" == "install" ]]; then exit 0; fi\n'
+        'if [[ "${1:-}" == "config" && "${2:-}" == "set" ]]; then '
+        'printf "memory:\\n  provider: %s\\n" "$4" > "$HERMES_HOME/config.yaml"; exit 0; fi\n',
+    )
+    run.env.pop("HERMES_INSTALL_DIR", None)
+    run.env.pop("HERMES_INSTALL_ROOT", None)
+    if layout == "hermes-home":
+        install_root = home / "hermes-agent"
+    else:
+        install_root = home.parent / "custom-hermes"
+        run.env["HERMES_INSTALL_DIR"] = str(install_root)
+    (install_root / "pm").mkdir(parents=True)
+    (install_root / "pm/environments.py").write_text(
+        "# fake Hermes PM install root\n", encoding="utf-8"
+    )
+    (install_root / "pm/cli.py").write_text("# fake Hermes PM CLI\n", encoding="utf-8")
+    install_key = hashlib.sha256(str(install_root.resolve()).encode("utf-8")).hexdigest()[:16]
+    state = home / "installs" / install_key
+    environment = state / "environments" / "gen-fixture"
+    selected_python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    selected_python.parent.mkdir(parents=True)
+    shutil.copy(venv / "bin/python", selected_python)
+    (environment / "pyvenv.cfg").write_text("home = fixture\n", encoding="utf-8")
+    (state / "facts.json").write_text(
+        json.dumps({"packages": {"venv": {"environment": str(environment)}}}),
+        encoding="utf-8",
+    )
+    result = run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not installs.exists(), "Hermes PM owns dependency installation"
+    assert "Hermes loader selected deployed provider class" in result.stdout
+    calls = hermes_calls.read_text(encoding="utf-8")
+    assert "config set memory.provider mnemosyne" in calls
+    assert "pm install" in calls

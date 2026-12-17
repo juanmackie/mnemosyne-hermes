@@ -381,12 +381,37 @@ function Invoke-Hermes([string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { Fail "Hermes command failed ($LASTEXITCODE): hermes $($Arguments -join ' ')" }
 }
 
+function Resolve-HermesInstallRoot {
+    $candidates = @()
+    if ($env:HERMES_INSTALL_DIR) { $candidates += $env:HERMES_INSTALL_DIR }
+    if ($env:HERMES_INSTALL_ROOT) { $candidates += $env:HERMES_INSTALL_ROOT }
+    foreach ($start in @($Venv, $HermesCommand)) {
+        if (-not $start) { continue }
+        $candidate = Split-Path -Parent $start
+        while ($candidate) {
+            $candidates += $candidate
+            $parent = Split-Path -Parent $candidate
+            if (-not $parent -or $parent -eq $candidate) { break }
+            $candidate = $parent
+        }
+    }
+    $candidates += (Join-Path $HermesHome 'hermes-agent')
+    $candidates += $HermesHome
+    foreach ($candidate in ($candidates | Select-Object -Unique)) {
+        if ($candidate -and (Test-Path -LiteralPath (Join-Path $candidate 'pm/environments.py') -PathType Leaf)) {
+            return (Resolve-Path -LiteralPath $candidate).Path
+        }
+    }
+    return $null
+}
+
 function Resolve-PmPython {
     # Hermes facts.json is the current PM selection record. Requiring the
     # resolved interpreter to remain under this install's environments folder
-    # prevents patching a different Python or a user-supplied path.
-    $projectRoot = Split-Path -Parent $Venv
-    if (-not (Test-Path -LiteralPath (Join-Path $projectRoot 'pm/environments.py'))) { Fail "could not identify the Hermes PM checkout beside $Venv" }
+    # prevents patching a different Python or a user-supplied path. The install
+    # root is independent of a separate MCP -Venv path.
+    $projectRoot = Resolve-HermesInstallRoot
+    if (-not $projectRoot) { Fail "could not identify the Hermes PM checkout beside $Venv or under $HermesHome" }
     $keyCode = 'import hashlib,pathlib,sys; print(hashlib.sha256(str(pathlib.Path(sys.argv[1]).resolve()).encode("utf-8")).hexdigest()[:16])'
     $key = Invoke-PythonCode $keyCode @($projectRoot)
     if ($script:PythonExitCode -ne 0 -or -not $key) { Fail 'could not derive the Hermes install key' }
@@ -423,10 +448,10 @@ else {
     if ($found) { $HermesCommand = $found.Source }
 }
 
+$HermesInstallRoot = Resolve-HermesInstallRoot
 $HermesPM = $false
 if ($HermesCommand) {
-    $projectCandidate = Split-Path -Parent $Venv
-    if ((Test-Path -LiteralPath (Join-Path $projectCandidate 'pm/cli.py')) -or (Test-Path -LiteralPath (Join-Path $HermesHome 'hermes-agent/pm/cli.py'))) {
+    if ($HermesInstallRoot) {
         $HermesPM = $true
     } elseif (-not $DryRun) {
         & $HermesCommand pm status *> $null

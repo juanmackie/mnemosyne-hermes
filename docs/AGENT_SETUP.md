@@ -33,7 +33,11 @@ seven scheduled jobs (maintenance + daily update check + daily doctor
 check). Pass `--no-crons`
 to skip the jobs; set `MNEMOSYNE_MCP_WRAPPER_DIR` when the MCP server
 runs from a separate venv than the Hermes one (for example TrueNAS,
-where the wrapper goes in `/opt/data/mnemosyne-venv/bin`).
+where the wrapper goes in `/opt/data/mnemosyne-venv/bin`). When `--venv`
+names that separate MCP venv, the installer still resolves the Hermes
+install root independently (explicit `HERMES_INSTALL_DIR` /
+`HERMES_INSTALL_ROOT`, an ancestor containing `pm/environments.py`, or
+`$HERMES_HOME/hermes-agent`) before reading PM facts and the install key.
 There is **no curl one-liner** — the installer needs a checkout — and there is
 no native release binary to download. `./install.sh --dry-run` prints the
 resolved venv, DB path and symlink target without writing anything.

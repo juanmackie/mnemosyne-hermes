@@ -443,14 +443,18 @@ uninstall_package() {
 pm_selected_python() {
   # Mirror Hermes' documented PM facts layout: installs/<install-key>/facts.json
   # names the selected generation. Validate both the state file and generation
-  # boundary before using the path for engine patching.
-  "$VENV_PY" - "$VENV" <<'PMEOF'
+  # boundary before using the path for engine patching. The key is derived from
+  # the Hermes install root, which is independent of a separate MCP --venv.
+  local project_root="${HERMES_INSTALL_ROOT:-}"
+  [[ -n "$project_root" ]] || project_root="$(hermes_install_root 2>/dev/null || true)"
+  [[ -n "$project_root" ]] || return 1
+  "$VENV_PY" - "$project_root" <<'PMEOF'
 import hashlib
 import json
 from pathlib import Path
 import sys
 
-project = Path(sys.argv[1]).resolve().parent
+project = Path(sys.argv[1]).resolve()
 if not (project / "pm" / "environments.py").is_file():
     raise SystemExit(1)
 home = Path(__import__("os").environ["HERMES_HOME"]).resolve()
@@ -490,6 +494,33 @@ venv_python() {
   else
     printf '%s' ""
   fi
+}
+
+hermes_install_root() {
+  # Locate the Hermes install checkout (the directory holding
+  # pm/environments.py). --venv may name a separate MCP venv (the TrueNAS
+  # layout), so the venv's parent is only one candidate, never an assumption.
+  local candidate parent start
+  local -a candidates=()
+  if [[ -n "${HERMES_INSTALL_DIR:-}" ]]; then candidates+=("$HERMES_INSTALL_DIR"); fi
+  if [[ -n "${HERMES_INSTALL_ROOT:-}" ]]; then candidates+=("$HERMES_INSTALL_ROOT"); fi
+  for start in "${VENV:-}" "${HERMES_CLI:-}"; do
+    [[ -n "$start" ]] || continue
+    candidate="$(dirname "$start")"
+    while [[ -n "$candidate" ]]; do
+      candidates+=("$candidate")
+      parent="$(dirname "$candidate")"
+      [[ "$parent" == "$candidate" ]] && break
+      candidate="$parent"
+    done
+  done
+  candidates+=("$HERMES_HOME/hermes-agent" "$HERMES_HOME" "/usr/local/lib/hermes-agent")
+  for candidate in "${candidates[@]}"; do
+    [[ -n "$candidate" && -f "$candidate/pm/environments.py" ]] || continue
+    (cd "$candidate" && pwd -P)
+    return 0
+  done
+  return 1
 }
 
 # --- 1. resolve the Hermes venv ---------------------------------------------
@@ -532,11 +563,15 @@ if [[ -z "$HERMES_CLI" ]]; then
   HERMES_CLI="$(command -v hermes 2>/dev/null || true)"
 fi
 
+HERMES_INSTALL_ROOT="$(hermes_install_root 2>/dev/null || true)"
+
 # Hermes' package manager owns its selected Python environment. Detect it via
 # the supported read-only PM status command; callers must never inject packages
 # into a generation with uv/pip when this succeeds.
 if [[ -n "$HERMES_CLI" ]]; then
-  if [[ -f "$(dirname "$VENV")/pm/cli.py" || -f "$HERMES_HOME/hermes-agent/pm/cli.py" ]]; then
+  if [[ -n "$HERMES_INSTALL_ROOT" && -f "$HERMES_INSTALL_ROOT/pm/environments.py" ]]; then
+    HERMES_PM=true
+  elif [[ -f "$(dirname "$VENV")/pm/cli.py" || -f "$HERMES_HOME/hermes-agent/pm/cli.py" ]]; then
     HERMES_PM=true
   elif [[ "$DRY_RUN" != true ]] && "$HERMES_CLI" pm status >/dev/null 2>&1; then
     HERMES_PM=true
