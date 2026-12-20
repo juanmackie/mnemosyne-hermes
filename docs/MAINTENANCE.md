@@ -45,21 +45,45 @@ because the resolved home is baked into every wrapper:
 HERMES_HOME=/path/to/hermes-home scripts/maintenance/install-crons.sh
 ```
 
+### Updating an existing install
+
+Re-running the installer adds missing jobs, repairs their wrapper scripts, and
+leaves existing jobs exactly as they are — including their schedule. That is
+deliberate: a schedule you changed by hand stays yours.
+
+Schedules can change between releases. This release moved
+`mnemosyne-sweep-orphans` from **Saturday 03:00** to **Saturday 03:05**, so it
+no longer starts in the same minute as the daily `mnemosyne-doctor-check`
+(03:00). An install that already registered the old job keeps running it at
+03:00 until you replace that one job yourself:
+
+```bash
+hermes cron list                        # note the id next to mnemosyne-sweep-orphans
+hermes cron remove <id>                 # removes only that job
+scripts/maintenance/install-crons.sh    # re-registers it at the new time
+```
+
+The sweep is idempotent, so skipping a week while you do this is harmless.
+`install-crons.sh --uninstall` also works, but it removes every Mnemosyne job,
+not just the moved one. Do not edit the cron state files by hand.
+
 ## What runs
 
 | Job | Schedule | Command | What it does |
 | --- | --- | --- | --- |
 | `mnemosyne-backup` | daily 02:30 | `backup --keep 14` | Consistent snapshot, full integrity check, prunes to 14 |
 | `mnemosyne-consolidate` | daily 21:20 | `consolidate` | Engine consolidation: working → episodic → BEAM tiers |
+| `mnemosyne-sweep-orphans` | Saturday 03:05 | `sweep-orphans` | Deletes vectors and gists whose memory row is gone; idempotent, skipped while a writer holds the database |
 | `mnemosyne-verify` | Sunday 03:10 | `verify --full --fail-on-orphans` | Full `integrity_check` + WAL/freelist thresholds; fails while orphan rows exist |
 | `mnemosyne-hygiene` | Sunday 03:40 | `hygiene` | Noise audit — reports candidates, deletes nothing |
 | `mnemosyne-compact` | 1st of month 03:30 | `compact` | `VACUUM`, only above a 20% freelist, after a verified checkpoint |
 | `mnemosyne-update-check` | daily 09:00 | `update.sh --check --quiet` | Notify-only update check — prints the new commits when an update exists, nothing when current; never applies anything |
 | `mnemosyne-doctor-check` | daily 03:00 | `hermes mnemosyne doctor --no-fix` | Read-only drift check. A failure calls for `hermes mnemosyne doctor`. The symlinked provider also checks and repairs audited engine drift at [gateway startup](../integrations/hermes-provider/README.md#gateway-startup-after-a-pm-rebuild). |
 
-The schedules are deliberately spread out: nothing here runs at the same minute
-as anything else, and compaction is monthly because it is the only command that
-rewrites the file.
+The schedules are deliberately spread out across the day and the week (the
+weekly sweep starts five minutes after the daily doctor check, not with it),
+and compaction is monthly because it is the only command that rewrites the
+file.
 
 ### Output policy
 
@@ -77,7 +101,7 @@ If you never hear from these jobs, that is the intended state. `hermes cron runs
 ## The commands, by hand
 
 The installer schedules `scripts/maintenance/mnemosyne-maintain.py` for the
-five maintenance jobs, `scripts/update.sh --check --quiet` for the daily
+six maintenance jobs, `scripts/update.sh --check --quiet` for the daily
 update check, and `hermes mnemosyne doctor --no-fix` for the daily doctor
 check. You can run the same commands yourself at any time.
 
@@ -99,7 +123,11 @@ in `vec_working`, `vec_episodes`, `memory_embeddings` and `gists`, and nothing e
 second run deletes zero. When the store contains `vec_working` or
 `vec_episodes`, run `sweep-orphans` under the engine Python interpreter (with
 `sqlite-vec` installed) — running it without `sqlite-vec` exits non-zero rather
-than reporting unreadable vec0 tables as clean. `backfill` asks the engine to
+than reporting unreadable vec0 tables as clean. The schema probe and the orphan
+counts run in one read transaction, and a store that cannot be read fails the
+run (exit 1, with a JSON `error` for `--json`) instead of reporting zero
+orphans; a writer holding the database is still a documented skip (exit 0,
+JSON `skipped: busy`). `backfill` asks the engine to
 embed rows with non-empty content that have no vector yet and to mirror the
 vectors it already has; it works on any resolved database path, never rewrites
 a row's content, skips a row that changed while its batch was embedding, and
@@ -143,14 +171,23 @@ database whose filename is not `mnemosyne.db`, and refuses to run if the target
 is missing. When it cannot target the resolved database it prints a `skipped`
 line instead of pretending to work.
 
-**Snapshots are self-contained.** SQLite's backup API writes a copy that inherits
-WAL mode from page 1. The snapshot is flattened to `journal_mode=DELETE` before
-it is renamed, because a `.db` moved away from its `-wal` is a silently truncated
-backup. Every snapshot passes a full `integrity_check` before it is kept; a
-snapshot created in the same second replaces its own partial file atomically.
+**Snapshots are self-contained and land atomically.** SQLite's backup API
+writes a copy that inherits WAL mode from page 1. The snapshot is flattened to
+`journal_mode=DELETE` before it is renamed, because a `.db` moved away from its
+`-wal` is a silently truncated backup. Backups and the pre-compaction checkpoint
+both reserve their final name, write to an exclusive randomized temp file in
+the same directory (mode 0600, kept through the rename), run a full
+`integrity_check`, and only then rename over the reservation. An interrupted run
+leaves the reservation and its own temp file at worst, never a truncated file
+under a real backup name. Cleanup removes only the temp file this run created:
+a pre-existing `*.partial` or sidecar next to the target is never deleted.
 
-**Pruning only touches our own files.** Retention matches the
-`mnemosyne-*.db` pattern this tool writes and nothing else. Set `--keep 0` to
+**Pruning only touches proven snapshots.** Retention matches the
+`mnemosyne-*.db` pattern this tool writes, and then only counts a file that is
+a regular SQLite database whose header page count agrees with its change
+counter/version-valid-for numbers and with the actual file length, with no hot
+`-wal`/`-journal`. Empty reservations, header-only fragments, whole-page
+truncations and symlinks are left alone rather than deleted. Set `--keep 0` to
 disable pruning, or `--no-prune` for a single run.
 
 **Only compaction rewrites the file, and only with a way back.** `compact`:
@@ -162,7 +199,10 @@ disable pruning, or `--no-prune` for a single run.
 5. re-runs `integrity_check` and reports the before/after size.
 
 If a live writer holds the database, `VACUUM` fails as `locked`/`busy`; that is
-treated as a skip, not an error, and the next scheduled run retries.
+treated as a skip, not an error, and the next scheduled run retries. The
+checkpoint snapshot retries a busy database for a bounded time first, then
+skips the run; any other checkpoint error aborts loudly. `backup` has no retry
+budget: a locked source fails the run (exit 1) instead of waiting.
 
 **Hygiene is report-only.** `hygiene` calls the engine's `audit`, never
 `clean`. Deciding that a memory is noise is a judgement call, and automated
@@ -219,8 +259,8 @@ alarming but is normal; the warning is a checkpoint hint, not corruption.
 ## Windows
 
 The maintenance script is pure Python and runs on native Windows. The cron
-installer is bash; on Windows, register the same five commands with Task
-Scheduler, pointing at `python` and
+installer is bash; on Windows, register the same six maintenance commands with
+Task Scheduler, pointing at `python` and
 `<repo>\scripts\maintenance\mnemosyne-maintain.py` with the arguments shown in
 the table above.
 

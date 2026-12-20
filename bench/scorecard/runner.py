@@ -38,9 +38,7 @@ import json
 import os
 import sqlite3
 import sys
-import tempfile
 import time
-import traceback
 from pathlib import Path
 from typing import Any
 
@@ -112,25 +110,66 @@ def require_vendored_provider(module: Any) -> dict[str, Any]:
 
 
 def engine_attestation() -> dict[str, Any]:
-    """Distribution version plus the digest of every manifest-covered file.
+    """Attest the engine this process actually imports, plus its distribution.
+
+    The runtime package path decides what was measured: a PYTHONPATH overlay or
+    an editable install can differ from the tree the ``mnemosyne-memory``
+    distribution metadata points at, and hashing the distribution's tree would
+    attest an engine that never ran. Distribution name, version and root are
+    reported as metadata, separately from the runtime path.
 
     A mismatch is reported, never repaired: an arm that does not run the pinned
-    patched engine has to be visible in the report, not silently "fixed".
+    patched engine has to be visible in the report, not silently "fixed". A
+    runtime engine that cannot be imported, or whose package path is ambiguous,
+    is an error: there is nothing honest to attest.
     """
-    attestation: dict[str, Any] = {"distribution": None, "version": None, "files": {}}
+    attestation: dict[str, Any] = {
+        "distribution": None,
+        "version": None,
+        "distribution_root": None,
+        "package_root": None,
+        "runtime_version": None,
+        "runtime_differs_from_distribution": None,
+        "files": {},
+        "all_patched": None,
+    }
     try:
         distribution = importlib.metadata.distribution("mnemosyne-memory")
     except importlib.metadata.PackageNotFoundError:
-        attestation["error"] = "mnemosyne-memory is not installed"
-        return attestation
-    attestation["distribution"] = distribution.metadata["Name"]
-    attestation["version"] = distribution.version
+        distribution = None
+        attestation["distribution_error"] = (
+            "mnemosyne-memory distribution metadata is not installed"
+        )
+    if distribution is not None:
+        attestation["distribution"] = distribution.metadata["Name"]
+        attestation["version"] = distribution.version
+        attestation["distribution_root"] = str(
+            Path(str(distribution.locate_file("mnemosyne"))).resolve()
+        )
+
     try:
-        package_root = Path(str(distribution.locate_file("mnemosyne"))).resolve(strict=True)
-    except OSError as error:
-        attestation["error"] = f"cannot resolve the engine package: {error}"
-        return attestation
+        import mnemosyne as engine
+    except ImportError as error:
+        raise RuntimeError(f"cannot import the runtime engine: {error}") from error
+    module_file = getattr(engine, "__file__", None)
+    if not module_file:
+        raise RuntimeError("the imported mnemosyne has no __file__; cannot attest a package")
+    package_root = Path(module_file).resolve().parent
+    package_paths = [Path(entry).resolve() for entry in getattr(engine, "__path__", [])]
+    if len(package_paths) != 1:
+        raise RuntimeError(f"ambiguous mnemosyne package path for attestation: {package_paths}")
+    if package_paths[0] != package_root:
+        raise RuntimeError(
+            f"ambiguous mnemosyne package: __file__ {package_root} disagrees with "
+            f"__path__ {package_paths[0]}"
+        )
     attestation["package_root"] = str(package_root)
+    attestation["runtime_version"] = getattr(engine, "__version__", None)
+    if attestation["distribution_root"] is not None:
+        attestation["runtime_differs_from_distribution"] = (
+            Path(attestation["distribution_root"]) != package_root
+        )
+
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     attestation["manifest_match_expected"] = {
         "distribution": manifest["distribution"],
@@ -316,10 +355,13 @@ class LifeStore:
         except json.JSONDecodeError:
             return {"error": raw}
 
-    def recall_explain(self, query: str, *, limit: int) -> dict[str, Any]:
-        raw = self.provider.handle_tool_call(
-            "mnemosyne_recall", {"query": query, "limit": limit, "explain": True}
-        )
+    def recall_explain(
+        self, query: str, *, limit: int, query_time: str | None = None
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"query": query, "limit": limit, "explain": True}
+        if query_time:
+            payload["query_time"] = query_time
+        raw = self.provider.handle_tool_call("mnemosyne_recall", payload)
         try:
             return json.loads(raw)
         except json.JSONDecodeError:
@@ -401,6 +443,13 @@ def candidate_dump(
     return rows
 
 
+def _attempted_probe_count(result: dict[str, Any]) -> int:
+    """Probes one measured life actually reached: a record or a probe error."""
+    probe_ids = {row["probe_id"] for row in result["records"]}
+    probe_ids.update(error["probe_id"] for error in result["errors"] if "probe_id" in error)
+    return len(probe_ids)
+
+
 def run_arm(
     corpus: dict[str, Any],
     *,
@@ -413,152 +462,60 @@ def run_arm(
     probe_limit: int | None = None,
     progress: bool = True,
 ) -> dict[str, Any]:
-    """Measure one arm over the corpus and return the raw per-probe records."""
-    from .grade import grade, grade_prefetch, grade_provenance, prefetch_entries
+    """Measure one arm serially through the authoritative life measurement path.
+
+    Every life is measured by ``parallel._measure_life``, the same function the
+    worker pool and the single-worker ``run_lives`` branch call, so ingestion,
+    grading, timestamps, provenance, the secret audit and error handling have
+    one implementation. This wrapper preserves the legacy serial semantics:
+    lives are visited in corpus order and the probe-limit budget counts probes
+    actually attempted, not pre-sliced across lives when a life fails to build.
+    """
+    from . import parallel
 
     lives = corpus["lives"]
     probes_by_life: dict[str, list[dict[str, Any]]] = {}
     for probe in corpus["probes"]:
         probes_by_life.setdefault(probe["life_id"], []).append(probe)
 
-    records: list[dict[str, Any]] = []
-    dumps: list[dict[str, Any]] = []
-    errors: list[dict[str, Any]] = []
+    results: list[dict[str, Any]] = []
     started = time.perf_counter()
-    measured = 0
-
+    remaining = probe_limit
+    records_count = 0
     for life_index, life in enumerate(lives):
-        life_probes = probes_by_life.get(life["life_id"], [])
-        if probe_limit is not None and measured >= probe_limit:
+        if remaining is not None and remaining <= 0:
             break
-        # See parallel._measure_life: leftover handles must not fail the run.
-        with tempfile.TemporaryDirectory(
-            prefix=f"mnemosyne-scorecard-{arm}-", ignore_cleanup_errors=True
-        ) as folder:
-            scratch = Path(folder)
-            resolved = clean_environment(scratch, environment)
-            previous = dict(os.environ)
-            os.environ.clear()
-            os.environ.update(resolved)
-            store = None
-            try:
-                store = LifeStore.create(scratch, life["life_id"])
-                if ingest == "conversation":
-                    for session in life["sessions"]:
-                        for message in session["messages"]:
-                            store.ingest_turn(message)
-                else:
-                    for event in life["events"]:
-                        if event["disposition"] != "store":
-                            continue
-                        store.ingest_tool(
-                            event["sentence"],
-                            valid_until=event["valid_to"]
-                            if event.get("valid_to_stated_in_text")
-                            else None,
-                        )
-                # Carried lessons: written under model A, then measured under
-                # model B. Stamping happens at write time, so the later switch
-                # cannot rewrite what the store recorded.
-                lessons = life.get("lessons") or []
-                if lessons:
-                    os.environ["MNEMOSYNE_MODEL_ID"] = str(lessons[0]["model_a"])
-                    for lesson in lessons:
-                        store.ingest_lesson(lesson["text"])
-                    # The query phase must not leave a declared model behind for
-                    # the next life's writes; provenance is stamped at write time,
-                    # so nothing after the ingest needs this set.
-                    os.environ.pop("MNEMOSYNE_MODEL_ID", None)
-
-                for probe_index, probe in enumerate(life_probes):
-                    if probe_limit is not None and measured >= probe_limit:
-                        break
-                    measured += 1
-                    try:
-                        payload = store.recall(
-                            probe["query"], limit=limit, query_time=probe["as_of"]
-                        )
-                        results = payload.get("results") or []
-                        # Only string rows are graded; a malformed payload is an
-                        # error, not an empty answer (fail loud).
-                        if payload.get("error"):
-                            raise RuntimeError(str(payload["error"]))
-                        texts = [str(row.get("content") or "") for row in results]
-                        tool_grade = grade(probe, texts)
-                        tool_grade["surface"] = "tool"
-                        if probe["kind"] == "carried_lesson":
-                            tool_grade.update(
-                                grade_provenance(
-                                    probe,
-                                    [
-                                        (text, str(row.get("learned_under") or ""))
-                                        for text, row in zip(texts, results, strict=True)
-                                    ],
-                                )
-                            )
-                        records.append(tool_grade)
-
-                        context = store.prefetch(probe["query"])
-                        prefetch_grade = grade_prefetch(probe, context)
-                        prefetch_grade["surface"] = "prefetch"
-                        if probe["kind"] == "carried_lesson":
-                            prefetch_grade.update(
-                                grade_provenance(probe, prefetch_entries(context))
-                            )
-                        records.append(prefetch_grade)
-
-                        want_dump = dump_candidates and (
-                            probe_index % max(dump_every, 1) == 0 or probe["kind"] == "fabricated"
-                        )
-                        if want_dump:
-                            explained = store.recall_explain(probe["query"], limit=limit)
-                            dumps.extend(
-                                {"arm": arm, **row}
-                                for row in candidate_dump(probe, explained, texts)
-                            )
-                    except Exception as error:  # noqa: BLE001 - recorded, not swallowed
-                        errors.append(
-                            {
-                                "arm": arm,
-                                "probe_id": probe["probe_id"],
-                                "life_id": life["life_id"],
-                                "error": f"{type(error).__name__}: {error}",
-                                "traceback": traceback.format_exc(limit=4),
-                            }
-                        )
-            except Exception as error:  # noqa: BLE001 - a life that cannot be built is data
-                errors.append(
-                    {
-                        "arm": arm,
-                        "life_id": life["life_id"],
-                        "error": f"{type(error).__name__}: {error}",
-                        "traceback": traceback.format_exc(limit=4),
-                    }
-                )
-            finally:
-                if store is not None:
-                    store.close()
-                os.environ.clear()
-                os.environ.update(previous)
-            if progress and (life_index + 1) % 25 == 0:
-                elapsed = time.perf_counter() - started
-                print(
-                    f"  [{arm}] {life_index + 1}/{len(lives)} lives, "
-                    f"{len(records) // 2} probes, {elapsed:.0f}s",
-                    file=sys.stderr,
-                    flush=True,
-                )
+        life_probes = probes_by_life.get(life["life_id"], [])
+        selected = life_probes if remaining is None else life_probes[:remaining]
+        job = parallel._jobs_for_life(
+            arm,
+            life,
+            selected,
+            ingest=ingest,
+            limit=limit,
+            dump_candidates=dump_candidates,
+            dump_every=dump_every,
+            environment=environment,
+            engine_sys_path=None,
+        )
+        result = parallel._measure_life(job)
+        results.append(result)
+        records_count += len(result["records"])
+        if remaining is not None:
+            remaining -= _attempted_probe_count(result)
+        if progress and (life_index + 1) % 25 == 0:
+            elapsed = time.perf_counter() - started
+            print(
+                f"  [{arm}] {life_index + 1}/{len(lives)} lives, "
+                f"{records_count // 2} probes, {elapsed:.0f}s",
+                file=sys.stderr,
+                flush=True,
+            )
 
     wall = time.perf_counter() - started
-    return {
-        "arm": arm,
-        "probes_measured": len({row["probe_id"] for row in records if row["surface"] == "tool"}),
-        "records": records,
-        "candidate_dumps": dumps,
-        "errors": errors,
-        "wall_seconds": round(wall, 3),
-        "measured_probes": measured,
-    }
+    merged = parallel.merge(results, arm=arm, wall_seconds=wall)
+    merged["measured_probes"] = sum(_attempted_probe_count(result) for result in results)
+    return merged
 
 
 def store_texts(db_path: Path) -> list[str]:

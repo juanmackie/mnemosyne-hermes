@@ -25,6 +25,37 @@ from . import runner as runner_module
 from .grade import grade, grade_prefetch, grade_provenance, prefetch_entries
 
 
+def _ingested_texts(life: dict[str, Any], ingest: str) -> list[str]:
+    """The statements this ingest path actually sends to the store."""
+    if ingest == "conversation":
+        return [
+            message
+            for session in life.get("sessions") or []
+            for message in session.get("messages") or []
+        ]
+    return [
+        event["sentence"]
+        for event in life.get("events") or []
+        if event.get("disposition") == "store"
+    ]
+
+
+def _delivered_secret_ids(life: dict[str, Any], ingest: str) -> list[str]:
+    """Secret statements actually delivered on this ingest path.
+
+    ``--ingest tool`` only stores events with disposition ``store``; a
+    ``never_store`` secret statement is never sent, so finding it absent from
+    the store proves nothing about redaction.
+    """
+    ingested = _ingested_texts(life, ingest)
+    folded = [text.casefold() for text in ingested]
+    return [
+        secret["event_id"]
+        for secret in life.get("secrets") or []
+        if any(secret["text"].casefold() in text for text in folded)
+    ]
+
+
 def _measure_life(job: dict[str, Any]) -> dict[str, Any]:
     """Measure one life in this process. Returns records, dumps and errors."""
     life = job["life"]
@@ -41,7 +72,12 @@ def _measure_life(job: dict[str, Any]) -> dict[str, Any]:
     records: list[dict[str, Any]] = []
     dumps: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
-    secrets: dict[str, Any] = {"planted": len(life.get("secrets") or []), "stored": 0}
+    secrets: dict[str, Any] = {
+        "planted": len(life.get("secrets") or []),
+        "delivered": 0,
+        "stored": 0,
+        "audited": False,
+    }
 
     # A store that is closed can still leave a handle that Windows will not let
     # us delete (sqlite/vec teardown races); a leftover temp dir must not turn a
@@ -77,14 +113,27 @@ def _measure_life(job: dict[str, Any]) -> dict[str, Any]:
                 os.environ["MNEMOSYNE_MODEL_ID"] = str(lessons[0]["model_a"])
                 for lesson in lessons:
                     store.ingest_lesson(lesson["text"])
-                # See runner.run_arm: never leave a declared model behind.
+                # The query phase must not leave a declared model behind; the
+                # model is stamped at write time.
                 os.environ.pop("MNEMOSYNE_MODEL_ID", None)
 
-            if life.get("secrets"):
+            secret_rows = life.get("secrets") or []
+            delivered = _delivered_secret_ids(life, ingest)
+            secrets["delivered"] = len(delivered)
+            if delivered:
                 texts = runner_module.store_texts(Path(store.provider._beam.db_path))
-                audit = runner_module.secrets_in_texts({"lives": [life]}, texts)
+                delivered_rows = [
+                    secret for secret in secret_rows if secret["event_id"] in delivered
+                ]
+                audit = runner_module.secrets_in_texts(
+                    {"lives": [{"secrets": delivered_rows}]}, texts
+                )
                 secrets["stored"] = audit["stored"]
                 secrets["stored_event_ids"] = audit["stored_event_ids"]
+                secrets["audited"] = True
+            elif secret_rows:
+                # Nothing was sent to the store: 0 stored would be vacuous.
+                secrets["stored"] = None
 
             for probe_index, probe in enumerate(probes):
                 try:
@@ -118,7 +167,9 @@ def _measure_life(job: dict[str, Any]) -> dict[str, Any]:
                         probe_index % max(dump_every, 1) == 0 or probe["kind"] == "fabricated"
                     )
                     if want_dump:
-                        explained = store.recall_explain(probe["query"], limit=limit)
+                        explained = store.recall_explain(
+                            probe["query"], limit=limit, query_time=probe["as_of"]
+                        )
                         dumps.extend(
                             {"arm": arm, **row}
                             for row in runner_module.candidate_dump(probe, explained, texts)
@@ -223,7 +274,7 @@ def run_lives(
     if not jobs:
         return []
 
-    def record(job: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    def record(result: dict[str, Any]) -> dict[str, Any]:
         if on_life_done is not None:
             on_life_done(result["life_id"], result)
         return result
@@ -241,7 +292,7 @@ def run_lives(
         return results
     if resolved_workers <= 1:
         for job in remaining:
-            results.append(record(job, _measure_life(job)))
+            results.append(record(_measure_life(job)))
             if progress:
                 _report_progress(len(results), len(jobs), results)
         return _ordered(results, lives)
@@ -251,7 +302,7 @@ def run_lives(
     context = mp.get_context("spawn")
     with context.Pool(processes=resolved_workers) as pool:
         for result in pool.imap_unordered(_measure_life, remaining, chunksize=1):
-            results.append(record({"life": {"life_id": result["life_id"]}}, result))
+            results.append(record(result))
             if progress and len(results) % 10 == 0:
                 _report_progress(len(results), len(jobs), results)
     return _ordered(results, lives)
@@ -288,14 +339,31 @@ def merge(results: list[dict[str, Any]], *, arm: str, wall_seconds: float) -> di
     dumps: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     planted = 0
+    delivered = 0
     stored = 0
+    saw_undelivered = False
+    audit_incomplete = False
     for row in results:
         records.extend(row["records"])
         dumps.extend(row["candidate_dumps"])
         errors.extend(row["errors"])
-        planted += row["secrets"].get("planted", 0)
-        stored += row["secrets"].get("stored", 0)
+        life_secrets = row["secrets"]
+        planted += life_secrets.get("planted", 0)
+        delivered += life_secrets.get("delivered", 0)
+        value = life_secrets.get("stored", 0)
+        if life_secrets.get("planted", 0) and not life_secrets.get("audited", False):
+            # The store or ingest failed before the audit ran: a 0 here is
+            # unmeasured, not clean, and must not hide behind another life.
+            audit_incomplete = True
+        if value is None:
+            saw_undelivered = True
+        else:
+            stored += value
     tool_rows = [row for row in records if row.get("surface") == "tool"]
+    # A measured leak always surfaces; an incomplete audit can never read clean.
+    audit_stored: int | None = stored
+    if stored == 0 and (audit_incomplete or (saw_undelivered and delivered == 0)):
+        audit_stored = None
     return {
         "arm": arm,
         "probes_measured": len({row["probe_id"] for row in tool_rows}),
@@ -304,5 +372,9 @@ def merge(results: list[dict[str, Any]], *, arm: str, wall_seconds: float) -> di
         "errors": errors,
         "wall_seconds": round(wall_seconds, 3),
         "lives_measured": len(results),
-        "secret_audit": {"planted": planted, "stored": stored},
+        "secret_audit": {
+            "planted": planted,
+            "delivered": delivered,
+            "stored": audit_stored,
+        },
     }

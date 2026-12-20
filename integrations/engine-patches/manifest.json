@@ -4,8 +4,8 @@
     "core/beam.py": {
       "original_sha256": "00d79c0642a01b666473fd6e36749ed012802930ea8694eb24f3b17593a20aa0",
       "patch": "core-beam.py.patch",
-      "patch_sha256": "f39b5433812743c5c67cb3b63242a193d786dee174226355ed5dbf8854d204a3",
-      "patched_sha256": "880b566376c80a3b88c84576839c3883addd7322dfc879a4e8634c0021c755e2",
+      "patch_sha256": "de241cd8f10b7293940aff298f189d4e3d3f1ed910a0adfbca15196d6c0e6d98",
+      "patched_sha256": "60b3b5cad0de7f765cc3a83b35df522e726f5d62ee76dd945b1f1fc793e60f4a",
       "previous_patched_sha256": [
         "db3e79e0d5bf27475bf8fb19979d4385d6f06390a2074063b8ef8bdca50ba804",
         "48dc10ad4ecd5523516f15f35a5a64ade369ccebccd59c6c74c94c61edf0b30c",
@@ -43,7 +43,9 @@
         "70937117204987a1ed1ca42e42b4d80224f1fc2b4295c21fe3edf08770daa557",
         "eeb550806c5dd79c4ee2713b048041ac984697337b876139b65e93e4dc7617bb",
         "226e09ae3352ca983090f2b4aa3c49a330749cd79079845c4774306ec93a0cb3",
-        "4258176db8497f66d3656a153aeef4cf38fce7bfcbdda904c2ef1d8459510644"
+        "4258176db8497f66d3656a153aeef4cf38fce7bfcbdda904c2ef1d8459510644",
+        "880b566376c80a3b88c84576839c3883addd7322dfc879a4e8634c0021c755e2",
+        "d82b1127af493a392b13d1b217415448f1fba40fd925993388da2ccf65124a6f"
       ]
     },
     "core/config.py": {
@@ -67,10 +69,11 @@
     "core/memory.py": {
       "original_sha256": "c7088c7bbe84054ad66b97b6c281d15b1ee00dc9b08811a28852034a86dcf1fc",
       "patch": "core-memory.py.patch",
-      "patch_sha256": "a32413a25a5fb0b679412676fc0dd72456a8e55eb34824138c45c6100c86a944",
-      "patched_sha256": "9d88ac16727e30f2522db84a310f1303e86fb72938a552f981cf5b0ce7aaf8d2",
+      "patch_sha256": "0953b85ee5dda0665cf1740c3f89f9da39b189c568bfabf38a9ab91ba91510be",
+      "patched_sha256": "c3bc08a50b0bf36a56d172681b35b9e28ca08484836343b8c0c8ac94a3c8ea94",
       "previous_patched_sha256": [
-        "e2a0e57068d82e7c1a7384200a30d2ea542ec76e1655d4a5ed5b45dbb51678a2"
+        "e2a0e57068d82e7c1a7384200a30d2ea542ec76e1655d4a5ed5b45dbb51678a2",
+        "9d88ac16727e30f2522db84a310f1303e86fb72938a552f981cf5b0ce7aaf8d2"
       ]
     },
     "core/polyphonic_recall.py": {
@@ -97,10 +100,11 @@
     "mcp_tools.py": {
       "original_sha256": "65b766bd2d4a09401c1c0b2ab492ee254cc97fccf493140c2455de12e64c1dda",
       "patch": "mcp_tools.py.patch",
-      "patch_sha256": "c4bd2ee119f9a557af0c938528382d704b7a2ee37d02a4beb64d76f9f9b9f695",
-      "patched_sha256": "27e69dcf18e3ba4e79410312ac2fb2090126497f4b5da51ddb42e91d35a81ae2",
+      "patch_sha256": "ec759ed29edfb4a531c16a540104c5d7d0264a2a69907f59199d72826b2a3a17",
+      "patched_sha256": "91ed43da601b70203a6fc1931dfed42867805b58bb09966e9ad75514c86147b1",
       "previous_patched_sha256": [
-        "8d540920eb006a9edbb2f7983572d68ee438a4257445159bf3eea664e738afcd"
+        "8d540920eb006a9edbb2f7983572d68ee438a4257445159bf3eea664e738afcd",
+        "27e69dcf18e3ba4e79410312ac2fb2090126497f4b5da51ddb42e91d35a81ae2"
       ]
     },
     "dr/recovery.py": {

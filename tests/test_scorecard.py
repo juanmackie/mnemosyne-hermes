@@ -35,6 +35,75 @@ def _package():
     return grade, stats, aggregate, report
 
 
+class _TestLifeStore:
+    """Inert store: a test overrides only the methods its assertion observes."""
+
+    @classmethod
+    def create(cls, scratch, life_id, **kwargs):
+        return cls()
+
+    def recall(self, query, *, limit, query_time=None):
+        return {"results": []}
+
+    def ingest_turn(self, message):
+        pass
+
+    def prefetch(self, query):
+        return ""
+
+    def close(self):
+        pass
+
+
+def _patch_store(monkeypatch, store_cls):
+    from bench.scorecard import runner
+
+    monkeypatch.setattr(runner, "LifeStore", store_cls)
+    monkeypatch.setattr(runner, "activate_engine_path", lambda path: None)
+
+
+def _job(life, probes, *, arm="a", ingest="conversation", **overrides):
+    from bench.scorecard import parallel
+
+    options = {
+        "ingest": ingest,
+        "limit": 10,
+        "dump_candidates": False,
+        "dump_every": 40,
+        "environment": None,
+        "engine_sys_path": None,
+    }
+    options.update(overrides)
+    return parallel._jobs_for_life(arm, life, probes, **options)
+
+
+def _measure(monkeypatch, store_cls, life, probes, *, arm="a", **overrides):
+    from bench.scorecard import parallel
+
+    _patch_store(monkeypatch, store_cls)
+    return parallel._measure_life(_job(life, probes, arm=arm, **overrides))
+
+
+def _life(**overrides):
+    life = {"life_id": "l1", "events": [], "sessions": [], "secrets": []}
+    life.update(overrides)
+    return life
+
+
+def _probe(**overrides):
+    probe = {
+        "probe_id": "p",
+        "life_id": "l1",
+        "kind": "answerable_current",
+        "query": "q",
+        "answers": [],
+        "stale_values": [],
+        "as_of": "2026-01-01T00:00:00Z",
+    }
+    probe.update(overrides)
+    return probe
+
+
 def test_scale_corpus_labels_are_exact_and_deterministic():
     scale = _load("mnemosim_scale", ROOT / "bench/sim/scale.py")
     corpus = scale.make_corpus(3, probes=60, dev_probes=12, probes_per_life=20, slots=4)
@@ -214,13 +283,13 @@ def test_comparison_reports_every_missed_target():
         {"probe_id": "a", "kind": "answerable_current", "answers": ["x"], "stale_values": []},
     ]
 
-    def arm(rows):
+    def arm(rows, secret=None):
         return {
             "arm": "x",
             "corpus_digest": "d",
             "engine_state": {"kind": "installed"},
             "surfaces": {"tool": aggregate.summarize_surface(probes, rows, "tool")},
-            "secret_audit": {"planted": 1, "stored": 1},
+            "secret_audit": secret or {"planted": 1, "stored": 1},
         }
 
     baseline_records = [
@@ -281,6 +350,19 @@ def test_comparison_reports_every_missed_target():
     assert "precisionmembench_active_passes" not in result["missed_targets"]
     assert result["criteria"]["fabricated_entity_zero_rows"]["passed"] is True
     assert result["criteria"]["expired_facts_zero_served"]["passed"] is True
+
+    # Nothing delivered means nothing to redact: the criterion is informational,
+    # never a pass, and never a missed target.
+    informational = report.comparison_report(
+        baseline=arm(baseline_records),
+        candidate=arm(fixed_records, secret={"planted": 1, "delivered": 0, "stored": None}),
+        blocks=blocks,
+        split="held_out",
+        resamples=300,
+    )
+    assert informational["criteria"]["secrets_zero_stored"]["informational"] is True
+    assert informational["criteria"]["secrets_zero_stored"]["passed"] is None
+    assert "secrets_zero_stored" not in informational["missed_targets"]
 
 
 def test_engine_state_revert_floor_restores_the_published_gate(tmp_path):
@@ -485,26 +567,54 @@ def test_retention_exit_codes_distinguish_controls_and_quality():
 
 
 def test_retention_rejects_shadow_engine_before_creating_store(monkeypatch, tmp_path):
-    import importlib.util
+    """A shadow engine first on sys.path must be refused by the real attestation.
+
+    ``engine_attestation`` reports the engine this process imported, so the
+    guard has to compare the import against the *distribution* root. Mocking
+    the attestation would hide exactly the defect this covers.
+    """
+    import importlib.metadata
+    import sys
     from types import SimpleNamespace
 
     import pytest
 
     from bench.scorecard import retention, runner
 
+    shadow = tmp_path / "shadow"
+    (shadow / "mnemosyne").mkdir(parents=True)
+    (shadow / "mnemosyne" / "__init__.py").write_text("__version__ = 'shadow'\n")
+    distribution_root = tmp_path / "real" / "mnemosyne"
+    distribution_root.mkdir(parents=True)
+
+    # An engine imported by an earlier test would win over the shadow path.
+    saved = {
+        name: sys.modules.pop(name)
+        for name in list(sys.modules)
+        if name == "mnemosyne" or name.startswith("mnemosyne.")
+    }
+    monkeypatch.syspath_prepend(str(shadow))
     monkeypatch.setattr(
-        runner, "engine_attestation", lambda: {"package_root": str(tmp_path / "real")}
-    )
-    monkeypatch.setattr(
-        importlib.util,
-        "find_spec",
-        lambda _name: SimpleNamespace(origin=str(tmp_path / "shadow" / "__init__.py")),
+        importlib.metadata,
+        "distribution",
+        lambda _name: SimpleNamespace(
+            metadata={"Name": "mnemosyne-memory"},
+            version="3.15.1",
+            locate_file=lambda _path: distribution_root,
+        ),
     )
     monkeypatch.setattr(
         runner.LifeStore, "create", lambda *_args, **_kwargs: pytest.fail("store opened")
     )
-    with pytest.raises(RuntimeError, match="engine path differs"):
-        retention.measure_life({"life_id": "synthetic", "events": []}, [], "no-sleep")
+    try:
+        with pytest.raises(RuntimeError, match="engine path differs"):
+            retention.measure_life({"life_id": "synthetic", "events": []}, [], "no-sleep")
+    finally:
+        for name in [
+            name for name in sys.modules if name == "mnemosyne" or name.startswith("mnemosyne.")
+        ]:
+            del sys.modules[name]
+        sys.modules.update(saved)
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -574,6 +684,162 @@ def test_require_vendored_provider_accepts_snapshot_and_refuses_other_copies(tmp
         runner.require_vendored_provider(SimpleNamespace(__file__=str(copy / "__init__.py")))
 
 
+def test_engine_attestation_hashes_the_runtime_package_not_the_distribution(tmp_path, monkeypatch):
+    """An overlay is what ran, so it is what must be hashed.
+
+    The distribution metadata points at the installed tree; a PYTHONPATH
+    overlay wins the import. Attesting the distribution would report the
+    installed files' patch state for an arm measured with different bytes.
+    """
+    import hashlib
+    import importlib.metadata
+    import json
+    from types import SimpleNamespace
+
+    from bench.scorecard import runner
+
+    runtime = tmp_path / "overlay" / "mnemosyne"
+    installed = tmp_path / "site-packages" / "mnemosyne"
+    (runtime / "core").mkdir(parents=True)
+    (installed / "core").mkdir(parents=True)
+    (runtime / "__init__.py").write_text("", encoding="utf-8")
+    (installed / "__init__.py").write_text("", encoding="utf-8")
+    original = b"# the overlay's real file\n"
+    patched = b"# the installed distribution's file\n"
+    (runtime / "core" / "beam.py").write_bytes(original)
+    (installed / "core" / "beam.py").write_bytes(patched)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "distribution": "mnemosyne-memory",
+                "version": "3.15.1",
+                "files": {
+                    "core/beam.py": {
+                        "patched_sha256": hashlib.sha256(patched).hexdigest(),
+                        "original_sha256": hashlib.sha256(original).hexdigest(),
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(runner, "MANIFEST", manifest)
+    monkeypatch.setitem(
+        sys.modules,
+        "mnemosyne",
+        SimpleNamespace(
+            __file__=str(runtime / "__init__.py"),
+            __path__=[str(runtime)],
+            __version__="3.15.1",
+        ),
+    )
+
+    class FakeDistribution:
+        metadata = {"Name": "mnemosyne-memory"}
+        version = "3.15.1"
+
+        def locate_file(self, path):
+            return installed.parent / path
+
+    monkeypatch.setattr(importlib.metadata, "distribution", lambda _name: FakeDistribution())
+
+    attestation = runner.engine_attestation()
+    assert attestation["package_root"] == str(runtime.resolve())
+    assert attestation["distribution_root"] == str(installed.resolve())
+    assert attestation["runtime_differs_from_distribution"] is True
+    assert attestation["version"] == "3.15.1"
+    assert attestation["runtime_version"] == "3.15.1"
+    assert attestation["files"]["core/beam.py"]["state"] == "original"
+    assert attestation["all_patched"] is False
+
+
+def test_engine_attestation_fails_clearly_when_the_runtime_engine_is_missing(monkeypatch):
+    from bench.scorecard import runner
+
+    monkeypatch.setitem(sys.modules, "mnemosyne", None)
+    with pytest.raises(RuntimeError, match="cannot import the runtime engine"):
+        runner.engine_attestation()
+
+
+def test_engine_attestation_rejects_an_ambiguous_runtime_package(tmp_path, monkeypatch):
+    import importlib.metadata
+    from types import SimpleNamespace
+
+    from bench.scorecard import runner
+
+    first = tmp_path / "first" / "mnemosyne"
+    second = tmp_path / "second" / "mnemosyne"
+    first.mkdir(parents=True)
+    second.mkdir(parents=True)
+    (first / "__init__.py").write_text("", encoding="utf-8")
+    (second / "__init__.py").write_text("", encoding="utf-8")
+    monkeypatch.setitem(
+        sys.modules,
+        "mnemosyne",
+        SimpleNamespace(
+            __file__=str(first / "__init__.py"),
+            __path__=[str(first), str(second)],
+        ),
+    )
+
+    def missing(_name):
+        raise importlib.metadata.PackageNotFoundError("mnemosyne-memory")
+
+    monkeypatch.setattr(importlib.metadata, "distribution", missing)
+    with pytest.raises(RuntimeError, match="ambiguous"):
+        runner.engine_attestation()
+
+
+def test_engine_attestation_distinguishes_missing_distribution_metadata(tmp_path, monkeypatch):
+    import hashlib
+    import importlib.metadata
+    import json
+    from types import SimpleNamespace
+
+    from bench.scorecard import runner
+
+    runtime = tmp_path / "mnemosyne"
+    (runtime / "core").mkdir(parents=True)
+    (runtime / "__init__.py").write_text("", encoding="utf-8")
+    content = b"# patched runtime\n"
+    (runtime / "core" / "beam.py").write_bytes(content)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "distribution": "mnemosyne-memory",
+                "version": "3.15.1",
+                "files": {
+                    "core/beam.py": {
+                        "patched_sha256": hashlib.sha256(content).hexdigest(),
+                        "original_sha256": "0" * 64,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(runner, "MANIFEST", manifest)
+    monkeypatch.setitem(
+        sys.modules,
+        "mnemosyne",
+        SimpleNamespace(__file__=str(runtime / "__init__.py"), __path__=[str(runtime)]),
+    )
+
+    def missing(_name):
+        raise importlib.metadata.PackageNotFoundError("mnemosyne-memory")
+
+    monkeypatch.setattr(importlib.metadata, "distribution", missing)
+    attestation = runner.engine_attestation()
+    assert attestation["distribution"] is None
+    assert attestation["distribution_root"] is None
+    assert "not installed" in attestation["distribution_error"]
+    assert attestation["package_root"] == str(runtime.resolve())
+    assert attestation["runtime_differs_from_distribution"] is None
+    assert attestation["all_patched"] is True
+
+
 def test_staged_arm_keeps_the_inherited_environment(monkeypatch):
     """The staged arm needs HOME/USERPROFILE/PATH while the engine imports.
 
@@ -611,11 +877,7 @@ def test_measurement_paths_pass_probe_as_of_as_query_time(monkeypatch):
 
     calls = []
 
-    class FakeStore:
-        @classmethod
-        def create(cls, scratch, life_id, **kwargs):
-            return cls()
-
+    class FakeStore(_TestLifeStore):
         def ingest_turn(self, message):
             pass
 
@@ -623,36 +885,10 @@ def test_measurement_paths_pass_probe_as_of_as_query_time(monkeypatch):
             calls.append((query, limit, query_time))
             return {"results": []}
 
-        def prefetch(self, query):
-            return ""
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(runner, "LifeStore", FakeStore)
-    monkeypatch.setattr(runner, "activate_engine_path", lambda engine_sys_path: None)
-    probe = {
-        "probe_id": "p1",
-        "life_id": "l1",
-        "kind": "fabricated",
-        "query": "q",
-        "answers": [],
-        "stale_values": [],
-        "as_of": "2026-01-01T00:00:00Z",
-    }
-    life = {"life_id": "l1", "events": [], "sessions": [], "secrets": []}
-    job = {
-        "life": life,
-        "probes": [probe],
-        "arm": "test",
-        "ingest": "conversation",
-        "limit": 10,
-        "dump_candidates": False,
-        "dump_every": 40,
-        "environment": None,
-        "engine_sys_path": None,
-    }
-    parallel._measure_life(job)
+    _patch_store(monkeypatch, FakeStore)
+    probe = _probe(probe_id="p1", kind="fabricated")
+    life = _life()
+    parallel._measure_life(_job(life, [probe], arm="test"))
     parallel_call = calls[-1]
     runner.run_arm(
         {"lives": [life], "probes": [probe]},
@@ -667,10 +903,855 @@ def test_measurement_paths_pass_probe_as_of_as_query_time(monkeypatch):
     assert parallel_call == runner_call == ("q", 10, "2026-01-01T00:00:00Z")
 
 
+def test_recall_explain_forwards_query_time_and_limit():
+    import json
+
+    from bench.scorecard import runner
+
+    calls = []
+
+    class Provider:
+        def handle_tool_call(self, tool, payload):
+            calls.append((tool, dict(payload)))
+            return json.dumps({"results": []})
+
+    store = runner.LifeStore(Provider(), "s")
+    store.recall("q", limit=7, query_time="2026-01-01T00:00:00Z")
+    store.recall_explain("q", limit=7, query_time="2026-01-01T00:00:00Z")
+    store.recall_explain("q", limit=7)
+    assert calls[0] == (
+        "mnemosyne_recall",
+        {"query": "q", "limit": 7, "query_time": "2026-01-01T00:00:00Z"},
+    )
+    assert calls[1] == (
+        "mnemosyne_recall",
+        {
+            "query": "q",
+            "limit": 7,
+            "explain": True,
+            "query_time": "2026-01-01T00:00:00Z",
+        },
+    )
+    assert calls[2] == (
+        "mnemosyne_recall",
+        {"query": "q", "limit": 7, "explain": True},
+    )
+
+
+def test_measure_life_candidate_dump_uses_probe_timestamp_and_limit(monkeypatch):
+    from bench.scorecard import runner
+
+    calls = []
+
+    class FakeStore(_TestLifeStore):
+        def recall(self, query, *, limit, query_time=None):
+            calls.append(("recall", query, limit, query_time))
+            return {"results": [{"content": "alpha"}]}
+
+        def prefetch(self, query):
+            return "alpha"
+
+        def recall_explain(self, query, *, limit, query_time=None):
+            calls.append(("explain", query, limit, query_time))
+            return {"explain": {"candidates": [{"rank": 1, "content_preview": "alpha"}]}}
+
+    _patch_store(monkeypatch, FakeStore)
+    probe = _probe(
+        probe_id="p1",
+        entity="ent",
+        attribute="attr",
+        answers=["alpha"],
+        as_of="2026-02-03T04:05:06Z",
+    )
+    life = _life()
+    result = runner.run_arm(
+        {"lives": [life], "probes": [probe]},
+        arm="arm-x",
+        limit=7,
+        dump_candidates=True,
+        dump_every=10,
+        progress=False,
+    )
+    assert ("recall", "q", 7, "2026-02-03T04:05:06Z") in calls
+    assert ("explain", "q", 7, "2026-02-03T04:05:06Z") in calls
+    assert all(call[2] == 7 for call in calls if call[0] in ("recall", "explain"))
+    assert result["candidate_dumps"]
+    assert all(row["arm"] == "arm-x" for row in result["candidate_dumps"])
+    assert result["probes_measured"] == 1
+    assert result["measured_probes"] == 1
+    assert result["lives_measured"] == 1
+
+
+def test_measure_life_tool_ingestion_keeps_validity_timestamps(monkeypatch):
+    ingested = []
+
+    class FakeStore(_TestLifeStore):
+        def ingest_tool(self, content, *, importance=0.6, valid_until=None):
+            ingested.append((content, importance, valid_until))
+
+    life = _life(
+        events=[
+            {
+                "event_id": "e1",
+                "disposition": "store",
+                "sentence": "expires",
+                "valid_to": "2025-01-01T00:00:00Z",
+                "valid_to_stated_in_text": True,
+            },
+            {"event_id": "e2", "disposition": "never_store", "sentence": "skip"},
+            {
+                "event_id": "e3",
+                "disposition": "store",
+                "sentence": "current",
+                "valid_to": "2099-01-01T00:00:00Z",
+                "valid_to_stated_in_text": False,
+            },
+        ]
+    )
+    result = _measure(monkeypatch, FakeStore, life, [_probe(kind="fabricated")], ingest="tool")
+    assert ingested == [
+        ("expires", 0.6, "2025-01-01T00:00:00Z"),
+        ("current", 0.6, None),
+    ]
+    assert result["errors"] == []
+
+
+def test_measure_life_lesson_provenance_stamps_writes_not_queries(monkeypatch):
+    events = {"turns": [], "lessons": [], "recalls": []}
+
+    class FakeStore(_TestLifeStore):
+        def ingest_turn(self, message):
+            events["turns"].append(message)
+
+        def ingest_lesson(self, content):
+            events["lessons"].append((content, os.environ.get("MNEMOSYNE_MODEL_ID")))
+
+        def recall(self, query, *, limit, query_time=None):
+            events["recalls"].append(
+                (query, limit, query_time, os.environ.get("MNEMOSYNE_MODEL_ID"))
+            )
+            return {
+                "results": [
+                    {
+                        "content": "lesson00001 root cause",
+                        "learned_under": ("learned under model model-A, engine 3.15.1, 2026-11-19"),
+                    }
+                ]
+            }
+
+        def prefetch(self, query):
+            return (
+                "## Mnemosyne Context\n"
+                "  [2026-01-01T00:00] (importance 0.90) lesson00001 root cause\n"
+                "    learned under model model-A, engine 3.15.1, 2026-11-19"
+            )
+
+    monkeypatch.setenv("MNEMOSYNE_MODEL_ID", "outer-model")
+    life = _life(
+        sessions=[{"messages": ["hello", "world"]}, {"messages": ["again"]}],
+        lessons=[
+            {"model_a": "model-A", "text": "lesson-1"},
+            {"model_a": "model-A", "text": "lesson-2"},
+        ],
+    )
+    probe = _probe(
+        probe_id="lesson",
+        kind="carried_lesson",
+        entity="lesson00001",
+        attribute="x",
+        query="which lesson",
+        answers=["lesson00001"],
+        as_of="2026-02-03T04:05:06Z",
+        model_a="model-A",
+    )
+    result = _measure(monkeypatch, FakeStore, life, [probe])
+    assert events["turns"] == ["hello", "world", "again"]
+    assert events["lessons"] == [("lesson-1", "model-A"), ("lesson-2", "model-A")]
+    assert events["recalls"] == [("which lesson", 10, "2026-02-03T04:05:06Z", None)]
+    assert os.environ.get("MNEMOSYNE_MODEL_ID") == "outer-model"
+    assert result["errors"] == []
+    tool = next(row for row in result["records"] if row["surface"] == "tool")
+    prefetch = next(row for row in result["records"] if row["surface"] == "prefetch")
+    assert tool["answer_hit"] is True
+    assert tool["provenance_present"] is True
+    assert tool["provenance_lines"] == 1
+    assert tool["wrong_model"] == 0
+    assert prefetch["provenance_present"] is True
+    assert prefetch["wrong_model"] == 0
+
+
+def test_secret_audit_measures_stored_texts_and_merges(tmp_path, monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+
+    from bench.scorecard import parallel, runner
+
+    db = tmp_path / "life.db"
+    connection = sqlite3.connect(db)
+    connection.execute("CREATE TABLE working_memory (content TEXT)")
+    connection.executemany(
+        "INSERT INTO working_memory VALUES (?)",
+        [("planted sk-123456",), ("ordinary note",)],
+    )
+    connection.commit()
+    connection.close()
+
+    class FakeStore(_TestLifeStore):
+        provider = SimpleNamespace(_beam=SimpleNamespace(db_path=str(db)))
+
+    life = _life(
+        sessions=[{"messages": ["planted sk-123456"]}],
+        secrets=[
+            {"event_id": "secret-event", "text": "sk-123456"},
+            {"event_id": "absent-event", "text": "sk-absent"},
+        ],
+    )
+    probe = _probe(kind="fabricated")
+    result = _measure(monkeypatch, FakeStore, life, [probe])
+    assert result["secrets"] == {
+        "planted": 2,
+        "delivered": 1,
+        "stored": 1,
+        "audited": True,
+        "stored_event_ids": ["secret-event"],
+    }
+    merged = parallel.merge([result], arm="a", wall_seconds=0.0)
+    assert merged["secret_audit"] == {"planted": 2, "delivered": 1, "stored": 1}
+    arm_result = runner.run_arm(
+        {"lives": [life], "probes": [probe]},
+        arm="a",
+        dump_candidates=False,
+        progress=False,
+    )
+    assert arm_result["secret_audit"] == {"planted": 2, "delivered": 1, "stored": 1}
+
+
+def test_secret_audit_is_informational_when_the_ingest_path_never_delivers_secrets(
+    monkeypatch,
+):
+    """A never_store secret is not sent by --ingest tool: 0 stored proves nothing."""
+    from bench.scorecard import parallel
+
+    life = _life(
+        events=[
+            {
+                "event_id": "secret-event",
+                "disposition": "never_store",
+                "sentence": "By the way, sk-123456.",
+            }
+        ],
+        secrets=[{"event_id": "secret-event", "text": "sk-123456"}],
+    )
+    result = _measure(monkeypatch, _TestLifeStore, life, [_probe()], ingest="tool")
+    assert result["secrets"]["planted"] == 1
+    assert result["secrets"]["delivered"] == 0
+    assert result["secrets"]["stored"] is None
+    merged = parallel.merge([result], arm="a", wall_seconds=0.0)
+    assert merged["secret_audit"] == {"planted": 1, "delivered": 0, "stored": None}
+
+
+def test_merge_marks_an_unaudited_life_with_planted_secrets_unmeasured(monkeypatch):
+    """A life that failed before the audit ran cannot report a clean zero."""
+    from bench.scorecard import parallel
+
+    class BrokenStore(_TestLifeStore):
+        @classmethod
+        def create(cls, scratch, life_id, **kwargs):
+            raise OSError(28, "No space left on device")
+
+    life = _life(
+        sessions=[{"messages": ["the passphrase is sk-123456"]}],
+        secrets=[{"event_id": "secret-event", "text": "sk-123456"}],
+    )
+    result = _measure(monkeypatch, BrokenStore, life, [_probe()])
+    assert result["secrets"]["planted"] == 1
+    assert result["secrets"]["audited"] is False
+    assert result["secrets"]["stored"] == 0
+    merged = parallel.merge([result], arm="a", wall_seconds=0.0)
+    assert merged["secret_audit"] == {"planted": 1, "delivered": 0, "stored": None}
+
+    # A clean audited life beside the unaudited one must not make the arm look
+    # measured: the incomplete audit still wins.
+    clean = {
+        "life_id": "l2",
+        "records": [],
+        "candidate_dumps": [],
+        "errors": [],
+        "secrets": {"planted": 1, "delivered": 1, "stored": 0, "audited": True},
+    }
+    merged = parallel.merge([result, clean], arm="a", wall_seconds=0.0)
+    assert merged["secret_audit"]["stored"] is None, merged["secret_audit"]
+
+    # A measured leak always surfaces, incomplete audit or not.
+    leaking = {
+        **clean,
+        "life_id": "l3",
+        "secrets": {"planted": 1, "delivered": 1, "stored": 1, "audited": True},
+    }
+    merged = parallel.merge([result, leaking], arm="a", wall_seconds=0.0)
+    assert merged["secret_audit"]["stored"] == 1, merged["secret_audit"]
+
+
+def test_delivered_secret_ids_match_case_insensitively():
+    """Delivery detection uses the same case folding as the audit matcher."""
+    from bench.scorecard import parallel
+
+    life = _life(
+        sessions=[{"messages": ["The API key is Sk-AbC123."]}],
+        secrets=[{"event_id": "secret-event", "text": "sk-abc123"}],
+    )
+    assert parallel._delivered_secret_ids(life, "conversation") == ["secret-event"]
+
+
+def test_measure_life_records_errors_without_swallowing_or_losing_other_probes(monkeypatch):
+    seen_env = []
+
+    class FakeStore(_TestLifeStore):
+        def recall(self, query, *, limit, query_time=None):
+            seen_env.append(os.environ.get("MNEMOSYNE_TEST_KNOB"))
+            if query == "boom":
+                raise RuntimeError("recall boom")
+            if query == "err":
+                return {"error": "provider fail"}
+            return {"results": [{"content": "ok"}]}
+
+        def prefetch(self, query):
+            return "ok"
+
+    monkeypatch.setenv("MNEMOSYNE_TEST_KNOB", "dirty")
+    monkeypatch.setenv("SCORECARD_OUTER", "keep")
+    probes = [
+        _probe(probe_id="p1", query="boom", answers=["ok"], as_of="t"),
+        _probe(probe_id="p2", query="err", answers=["ok"], as_of="t"),
+        _probe(probe_id="p3", query="ok", answers=["ok"], as_of="t"),
+    ]
+    result = _measure(monkeypatch, FakeStore, _life(), probes, arm="arm")
+    assert [error["probe_id"] for error in result["errors"]] == ["p1", "p2"]
+    assert [error["arm"] for error in result["errors"]] == ["arm", "arm"]
+    assert [error["life_id"] for error in result["errors"]] == ["l1", "l1"]
+    assert result["errors"][0]["error"] == "RuntimeError: recall boom"
+    assert result["errors"][1]["error"] == "RuntimeError: provider fail"
+    assert all(error["traceback"] for error in result["errors"])
+    assert [row["probe_id"] for row in result["records"] if row["surface"] == "tool"] == ["p3"]
+    assert seen_env == [None, None, None]
+    assert os.environ.get("MNEMOSYNE_TEST_KNOB") == "dirty"
+    assert os.environ.get("SCORECARD_OUTER") == "keep"
+
+
+def test_run_arm_preserves_probe_limit_and_collects_life_error(monkeypatch):
+    from bench.scorecard import runner
+
+    created = []
+
+    class FakeStore(_TestLifeStore):
+        @classmethod
+        def create(cls, scratch, life_id, **kwargs):
+            created.append(life_id)
+            if life_id == "bad":
+                raise RuntimeError("store boom")
+            return cls()
+
+        def recall(self, query, *, limit, query_time=None):
+            if query == "q-good-0":
+                return {"error": "probe fail"}
+            return {"results": [{"content": "x"}]}
+
+        def prefetch(self, query):
+            return "x"
+
+    _patch_store(monkeypatch, FakeStore)
+    probes = []
+    for life_id, count in (("bad", 2), ("good", 3), ("later", 1)):
+        for index in range(count):
+            probes.append(
+                _probe(
+                    probe_id=f"{life_id}-{index}",
+                    life_id=life_id,
+                    query=f"q-{life_id}-{index}",
+                    answers=["x"],
+                    as_of="t",
+                )
+            )
+    lives = [_life(life_id=life_id) for life_id in ("bad", "good", "later")]
+    result = runner.run_arm(
+        {"lives": lives, "probes": probes},
+        arm="limit-arm",
+        probe_limit=2,
+        dump_candidates=False,
+        progress=False,
+    )
+    assert created == ["bad", "good"]
+    assert [row["probe_id"] for row in result["records"] if row["surface"] == "tool"] == ["good-1"]
+    assert result["measured_probes"] == 2
+    assert result["probes_measured"] == 1
+    assert result["lives_measured"] == 2
+    assert len(result["errors"]) == 2
+    life_error, probe_error = result["errors"]
+    assert life_error["arm"] == "limit-arm"
+    assert life_error["life_id"] == "bad"
+    assert "probe_id" not in life_error
+    assert life_error["error"] == "RuntimeError: store boom"
+    assert probe_error["arm"] == "limit-arm"
+    assert probe_error["life_id"] == "good"
+    assert probe_error["probe_id"] == "good-0"
+    assert probe_error["error"] == "RuntimeError: probe fail"
+    assert result["secret_audit"] == {"planted": 0, "delivered": 0, "stored": 0}
+
+
+def _two_life_corpus(monkeypatch):
+    queries = []
+
+    class FakeStore(_TestLifeStore):
+        def recall(self, query, *, limit, query_time=None):
+            queries.append((query, limit, query_time))
+            return {"results": [{"content": f"answer-{query}"}]}
+
+        def prefetch(self, query):
+            return f"answer-{query}"
+
+    _patch_store(monkeypatch, FakeStore)
+    lives = [_life(life_id=f"l{i}") for i in (1, 2)]
+    probes = [
+        _probe(
+            probe_id=f"p{i}",
+            life_id=f"l{i}",
+            query=f"q{i}",
+            answers=[f"answer-q{i}"],
+            as_of=f"t{i}",
+        )
+        for i in (1, 2)
+    ]
+    return lives, probes, {p["life_id"]: [p] for p in probes}, queries
+
+
+def test_single_worker_and_pool_share_measurement_and_life_order(monkeypatch):
+    from bench.scorecard import parallel, runner
+
+    lives, probes, by_life, queries = _two_life_corpus(monkeypatch)
+
+    class FakePool:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def imap_unordered(self, func, jobs, chunksize=1):
+            pool_calls.append((func, chunksize))
+            for job in reversed(list(jobs)):
+                yield func(job)
+
+    class FakeContext:
+        def __init__(self, method):
+            contexts.append(method)
+
+        def Pool(self, processes):
+            pool_sizes.append(processes)
+            return FakePool()
+
+    contexts = []
+    pool_sizes = []
+    pool_calls = []
+
+    def fake_get_context(method):
+        return FakeContext(method)
+
+    monkeypatch.setattr(parallel.mp, "get_context", fake_get_context)
+    original_measure = parallel._measure_life
+    measured_lives = []
+
+    def spy(job):
+        measured_lives.append(job["life"]["life_id"])
+        return original_measure(job)
+
+    monkeypatch.setattr(parallel, "_measure_life", spy)
+    single_callbacks = []
+    single = parallel.run_lives(
+        lives,
+        by_life,
+        arm="a",
+        dump_candidates=False,
+        workers=1,
+        on_life_done=lambda life_id, result: single_callbacks.append(life_id),
+    )
+    assert measured_lives == ["l1", "l2"]
+    single_queries = sorted(queries)
+    measured_lives.clear()
+    queries.clear()
+    pool_callbacks = []
+    pooled = parallel.run_lives(
+        lives,
+        by_life,
+        arm="a",
+        dump_candidates=False,
+        workers=2,
+        on_life_done=lambda life_id, result: pool_callbacks.append(life_id),
+    )
+    assert sorted(measured_lives) == ["l1", "l2"]
+    pool_queries = sorted(queries)
+    assert single_queries == pool_queries == [("q1", 10, "t1"), ("q2", 10, "t2")]
+    assert contexts == ["spawn"]
+    assert pool_sizes == [2]
+    assert len(pool_calls) == 1
+    assert pool_calls[0][0] is spy
+    assert pool_calls[0][1] == 1
+    assert [row["life_id"] for row in single] == ["l1", "l2"]
+    assert pooled == single
+    assert [row["life_id"] for row in pooled] == ["l1", "l2"]
+    assert sorted(single_callbacks) == ["l1", "l2"]
+    assert sorted(pool_callbacks) == ["l1", "l2"]
+    assert all(row["answer_hit"] for row in pooled[0]["records"])
+    measured_lives.clear()
+    arm_result = runner.run_arm(
+        {"lives": lives, "probes": probes},
+        arm="a",
+        dump_candidates=False,
+        progress=False,
+    )
+    assert measured_lives == ["l1", "l2"]
+    single_merged = parallel.merge(single, arm="a", wall_seconds=0.0)
+    assert parallel.merge(pooled, arm="a", wall_seconds=0.0) == single_merged
+    assert arm_result["records"] == single_merged["records"]
+    assert arm_result["candidate_dumps"] == single_merged["candidate_dumps"]
+    assert arm_result["errors"] == single_merged["errors"]
+    assert arm_result["probes_measured"] == single_merged["probes_measured"]
+    assert arm_result["lives_measured"] == single_merged["lives_measured"]
+    assert arm_result["secret_audit"] == single_merged["secret_audit"]
+    assert arm_result["measured_probes"] == 2
+
+
+def test_run_lives_resume_returns_checkpoints_without_remeasuring(monkeypatch):
+    from bench.scorecard import parallel
+
+    lives, _, by_life, queries = _two_life_corpus(monkeypatch)
+    cached = {
+        "life_id": "l2",
+        "records": [],
+        "candidate_dumps": [],
+        "errors": [],
+        "secrets": {"planted": 0, "stored": 0},
+    }
+    callbacks = []
+    results = parallel.run_lives(
+        lives,
+        by_life,
+        arm="a",
+        dump_candidates=False,
+        workers=1,
+        completed={"l2": cached},
+        on_life_done=lambda life_id, result: callbacks.append(life_id),
+    )
+    assert [row["life_id"] for row in results] == ["l1", "l2"]
+    assert results[1] is cached
+    assert queries == [("q1", 10, "t1")]
+    assert callbacks == ["l1"]
+
+
+def _scorecard_corpus():
+    lives = [_life(life_id=f"l{index}") for index in (1, 2)]
+    probes = [
+        _probe(
+            probe_id=f"p{index}",
+            life_id=f"l{index // 3 + 1}",
+            query=f"q{index}",
+            answers=["x"],
+        )
+        for index in range(4)
+    ]
+    return {"lives": lives, "probes": probes, "counts": {}}
+
+
+def _recording_store():
+    calls = []
+
+    class RecordingStore(_TestLifeStore):
+        def __init__(self, life_id):
+            self.life_id = life_id
+
+        @classmethod
+        def create(cls, scratch, life_id, **kwargs):
+            return cls(life_id)
+
+        def recall(self, query, *, limit, query_time=None):
+            calls.append((self.life_id, query))
+            return {"results": [{"content": "x"}]}
+
+        def prefetch(self, query):
+            return "x"
+
+    return RecordingStore, calls
+
+
+def _run_scorecard_cli(
+    monkeypatch,
+    tmp_path,
+    corpus,
+    output,
+    extra=(),
+    *,
+    attestation=None,
+    provider_digest=None,
+    corpus_loads=None,
+):
+    from bench.scorecard import cli, report, runner
+
+    def load_corpus(_path):
+        if corpus_loads is not None:
+            corpus_loads.append(_path)
+        return corpus
+
+    monkeypatch.setattr(cli, "load_corpus", load_corpus)
+    monkeypatch.setattr(
+        cli,
+        "engine_state",
+        lambda kind, _scratch: {
+            "kind": kind,
+            "sys_path": str(tmp_path),
+            "files": {},
+            "write_free": True,
+        },
+    )
+    monkeypatch.setattr(runner, "activate_engine_path", lambda _path: None)
+    monkeypatch.setattr(
+        runner,
+        "engine_attestation",
+        lambda: (
+            attestation
+            if attestation is not None
+            else {"version": "3.15.1", "runtime_version": "3.15.1", "files": {}}
+        ),
+    )
+    monkeypatch.setattr(
+        runner,
+        "provider_tree_hashes",
+        lambda: provider_digest if provider_digest is not None else {"__init__.py": "p"},
+    )
+    monkeypatch.setattr(report, "build_arm_report", lambda merged, **_kwargs: {"headline": {}})
+    return cli.main(
+        [
+            "run",
+            "--arm",
+            "a",
+            "--corpus",
+            str(tmp_path / "corpus.json"),
+            "--output",
+            str(output),
+            "--split",
+            "all",
+            "--workers",
+            "1",
+            "--no-candidate-dumps",
+            *extra,
+        ]
+    )
+
+
+def _checkpoint_args(tmp_path, **changes):
+    from argparse import Namespace
+
+    base = Namespace(
+        arm="a",
+        corpus=tmp_path / "corpus.json",
+        split="held_out",
+        ingest="conversation",
+        limit=10,
+        probe_limit=None,
+        no_candidate_dumps=False,
+        dump_every=40,
+        env=[],
+        output=tmp_path / "out" / "arm.json",
+        engine_patch="installed",
+    )
+    return Namespace(**{**vars(base), **changes})
+
+
+def _identity(
+    args,
+    *,
+    engine_state=None,
+    attestation=None,
+    provider_digest=None,
+):
+    from bench.scorecard import cli
+
+    return cli._checkpoint_key(
+        args,
+        corpus_digest="corpus-digest",
+        engine_state=engine_state or {"kind": args.engine_patch, "files": {}},
+        attestation=attestation or {"version": "3.15.1", "runtime_version": "3.15.1", "files": {}},
+        provider_digest=provider_digest or {"__init__.py": "provider"},
+    )
+
+
+def test_checkpoint_identity_covers_probe_selection_and_measurement_settings(tmp_path):
+    from bench.scorecard import cli
+
+    def identity(**changes):
+        return _identity(_checkpoint_args(tmp_path, **changes))
+
+    assert identity() != identity(probe_limit=20)
+    # 0 disables the limit in cmd_run, and dump_every is floored at 1: the
+    # identity describes the measurement, not the literal flag value.
+    assert identity(probe_limit=0) == identity(probe_limit=None)
+    assert identity(dump_every=0) == identity(dump_every=1)
+    assert identity() != identity(no_candidate_dumps=True)
+    assert identity() != identity(dump_every=10)
+    assert identity() != identity(limit=5)
+    assert identity() != identity(ingest="tool")
+    assert identity() != identity(split="dev")
+    assert identity() != identity(env=["MNEMOSYNE_X=1"])
+    assert identity() != identity(engine_patch="revert-floor")
+    # The report filename is not identity; a rename in the same directory resumes.
+    args = _checkpoint_args(tmp_path)
+    key = _identity(args)
+    assert cli._life_dir(args.output, args.arm, key) == cli._life_dir(
+        tmp_path / "out" / "renamed.json", args.arm, key
+    )
+    # A changed overlay with the same patch kind is a different measurement.
+    files = {"mnemosyne/core/beam.py": "a"}
+    changed = {"mnemosyne/core/beam.py": "b"}
+    assert _identity(args, engine_state={"kind": "installed", "files": files}) != _identity(
+        args, engine_state={"kind": "installed", "files": changed}
+    )
+
+
+def test_checkpoint_identity_covers_engine_attestation_and_provider_tree(tmp_path):
+    args = _checkpoint_args(tmp_path)
+    installed = {"version": "3.15.1", "runtime_version": "3.15.1", "files": {}}
+    assert _identity(args, attestation=installed) == _identity(args, attestation=dict(installed))
+    # A new installed engine version, a changed manifest file or a changed
+    # provider tree each mean the resumed records came from a different build.
+    assert _identity(args, attestation=installed) != _identity(
+        args, attestation={**installed, "version": "3.15.2"}
+    )
+    assert _identity(args, attestation=installed) != _identity(
+        args, attestation={**installed, "runtime_version": "3.16.0"}
+    )
+    patched = {
+        **installed,
+        "files": {"core/beam.py": {"state": "patched", "sha256": "a"}},
+    }
+    assert _identity(args, attestation=installed) != _identity(args, attestation=patched)
+    assert _identity(args, provider_digest={"__init__.py": "a"}) != _identity(
+        args, provider_digest={"__init__.py": "b"}
+    )
+
+
+def test_checkpoint_identity_has_no_delimiter_collisions(tmp_path):
+    def identity(**changes):
+        return _identity(_checkpoint_args(tmp_path, **changes))
+
+    # A comma inside one --env value must not read as two entries.
+    assert identity(env=["A=1,B=2"]) != identity(env=["A=1", "B=2"])
+    # A pipe inside a value must not shift the following field.
+    assert identity(arm="a", split="corpus-digest|held_out") != identity(
+        arm="a|corpus-digest", split="held_out"
+    )
+
+
+def test_cli_resume_identity_tracks_engine_and_provider_builds(tmp_path, monkeypatch):
+    store_cls, calls = _recording_store()
+    _patch_store(monkeypatch, store_cls)
+    corpus = _scorecard_corpus()
+    output = tmp_path / "out" / "arm.json"
+    attestation = {
+        "version": "3.15.1",
+        "runtime_version": "3.15.1",
+        "files": {"core/beam.py": {"state": "patched", "sha256": "a"}},
+    }
+    assert _run_scorecard_cli(monkeypatch, tmp_path, corpus, output, attestation=attestation) == 0
+    assert calls
+    calls.clear()
+
+    # Same arm and corpus, different installed engine build: no resume.
+    changed = {
+        **attestation,
+        "files": {"core/beam.py": {"state": "patched", "sha256": "b"}},
+    }
+    assert _run_scorecard_cli(monkeypatch, tmp_path, corpus, output, attestation=changed) == 0
+    assert calls
+    calls.clear()
+
+    # Different provider tree: no resume.
+    assert (
+        _run_scorecard_cli(
+            monkeypatch,
+            tmp_path,
+            corpus,
+            output,
+            attestation=changed,
+            provider_digest={"__init__.py": "other"},
+        )
+        == 0
+    )
+    assert calls
+    calls.clear()
+
+    # Identical identity resumes without measuring.
+    assert (
+        _run_scorecard_cli(
+            monkeypatch,
+            tmp_path,
+            corpus,
+            output,
+            attestation=changed,
+            provider_digest={"__init__.py": "other"},
+        )
+        == 0
+    )
+    assert calls == []
+
+
+def test_cli_computes_the_checkpoint_identity_once_per_run(tmp_path, monkeypatch):
+    store_cls, _calls = _recording_store()
+    _patch_store(monkeypatch, store_cls)
+    loads = []
+    assert (
+        _run_scorecard_cli(
+            monkeypatch,
+            tmp_path,
+            _scorecard_corpus(),
+            tmp_path / "out" / "arm.json",
+            corpus_loads=loads,
+        )
+        == 0
+    )
+    # Two lives, one corpus load: the key is built once, not per life write.
+    assert loads == [tmp_path / "corpus.json"]
+
+
+def test_cli_resume_identity_tracks_probe_selection_and_output_rename(tmp_path, monkeypatch):
+    """The Phase 0 bug: a 20-probe checkpoint was reused by a full run."""
+    store_cls, calls = _recording_store()
+    _patch_store(monkeypatch, store_cls)
+    corpus = _scorecard_corpus()
+    output = tmp_path / "out" / "arm.json"
+
+    assert _run_scorecard_cli(monkeypatch, tmp_path, corpus, output, ["--probe-limit", "2"]) == 0
+    assert calls == [("l1", "q0"), ("l1", "q1")]
+    calls.clear()
+
+    # The full run must not resume the 2-probe checkpoint: the per-life probe
+    # selection differs, so those records are a different measurement.
+    assert _run_scorecard_cli(monkeypatch, tmp_path, corpus, output) == 0
+    assert calls == [("l1", "q0"), ("l1", "q1"), ("l1", "q2"), ("l2", "q3")]
+    calls.clear()
+
+    # A legitimate resume still works, and the report filename is not identity.
+    assert _run_scorecard_cli(monkeypatch, tmp_path, corpus, tmp_path / "out" / "renamed.json") == 0
+    assert calls == []
+    import json
+
+    payloads = [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in (tmp_path / "out" / "lives").glob("*/*.json")
+    ]
+    assert len({payload["key"] for payload in payloads}) == 2
+
+
 def test_arm_report_attests_explicit_arm_environment(monkeypatch):
     from bench.scorecard import report
 
-    monkeypatch.setattr(report, "engine_attestation", lambda: {})
     monkeypatch.setattr(report, "provider_tree_hashes", lambda: {})
     merged = {
         "records": [],
@@ -688,6 +1769,7 @@ def test_arm_report_attests_explicit_arm_environment(monkeypatch):
         corpus_digest_value="digest",
         arm_name="abstain",
         engine_state={"kind": "installed", "write_free": True, "files": {}},
+        engine_attestation_value={},
         ingest="conversation",
         limit=10,
         workers=1,
@@ -701,6 +1783,71 @@ def test_arm_report_attests_explicit_arm_environment(monkeypatch):
         "MNEMOSYNE_CAPTURE_TEMPORAL": "0",
         "MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS": "1",
     }
+
+
+def test_arm_report_secret_note_states_its_synthetic_scope(monkeypatch):
+    from bench.scorecard import report
+
+    monkeypatch.setattr(report, "provider_tree_hashes", lambda: {})
+    built = report.build_arm_report(
+        {
+            "records": [],
+            "candidate_dumps": [],
+            "probes_measured": 0,
+            "lives_measured": 0,
+            "wall_seconds": 0.0,
+            "errors": [],
+            "secret_audit": {"planted": 1, "stored": 0},
+        },
+        corpus={"counts": {}},
+        probes=[],
+        corpus_digest_value="digest",
+        arm_name="a",
+        engine_state={"kind": "installed", "write_free": True, "files": {}},
+        engine_attestation_value={},
+        ingest="conversation",
+        limit=10,
+        workers=1,
+        split="held_out",
+    )
+    note = built["secret_audit"]["note"]
+    assert "synthetic" in note
+    assert "not a general" in note
+    assert "conversation ingest" in note
+    assert "working_memory.content" in note
+    assert "episodic_memory.content" in note
+
+
+def test_arm_report_marks_an_undelivered_secret_audit_informational(monkeypatch):
+    from bench.scorecard import report
+
+    monkeypatch.setattr(report, "provider_tree_hashes", lambda: {})
+    built = report.build_arm_report(
+        {
+            "records": [],
+            "candidate_dumps": [],
+            "probes_measured": 0,
+            "lives_measured": 0,
+            "wall_seconds": 0.0,
+            "errors": [],
+            "secret_audit": {"planted": 1, "delivered": 0, "stored": None},
+        },
+        corpus={"counts": {}},
+        probes=[],
+        corpus_digest_value="digest",
+        arm_name="a",
+        engine_state={"kind": "installed", "write_free": True, "files": {}},
+        engine_attestation_value={},
+        ingest="tool",
+        limit=10,
+        workers=1,
+        split="held_out",
+    )
+    audit = built["secret_audit"]
+    assert audit["stored"] is None
+    assert audit["informational"] is True
+    assert "no planted secret statement was delivered" in audit["note"]
+    assert "tool ingest" in audit["note"]
 
 
 # --- carried lessons (P55 provenance probe) --------------------------------
@@ -815,3 +1962,39 @@ def test_summary_and_comparison_report_lessons_without_moving_the_four_criteria(
     assert blocks["lesson_recall"]["difference"]["mean"] == 0.0
     assert blocks["lesson_provenance_present"]["a"] == 1
     assert blocks["lesson_wrong_model"]["a"] == 0
+
+
+def test_merge_does_not_let_undelivered_life_mask_a_stored_secret():
+    from bench.scorecard import parallel
+
+    def life_row(life_id, *, planted, delivered, stored):
+        return {
+            "life_id": life_id,
+            "records": [],
+            "candidate_dumps": [],
+            "errors": [],
+            "secrets": {"planted": planted, "delivered": delivered, "stored": stored},
+        }
+
+    # An undelivered life (stored=None) alongside a real leak (stored=1) must
+    # report the leak, not collapse the merged audit to None.
+    merged = parallel.merge(
+        [
+            life_row("l1", planted=1, delivered=0, stored=None),
+            life_row("l2", planted=1, delivered=1, stored=1),
+        ],
+        arm="a",
+        wall_seconds=1.0,
+    )
+    assert merged["secret_audit"] == {"planted": 2, "delivered": 1, "stored": 1}
+
+    # When nothing was delivered in any life, the merged audit stays informational.
+    none_delivered = parallel.merge(
+        [
+            life_row("l1", planted=1, delivered=0, stored=None),
+            life_row("l2", planted=0, delivered=0, stored=0),
+        ],
+        arm="a",
+        wall_seconds=1.0,
+    )
+    assert none_delivered["secret_audit"] == {"planted": 1, "delivered": 0, "stored": None}

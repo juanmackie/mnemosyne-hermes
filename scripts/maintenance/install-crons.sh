@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # Register (or remove) the Mnemosyne scheduled jobs in Hermes cron.
 #
-# Seven jobs: the five maintenance jobs plus a daily, notify-only update check
+# The jobs: the maintenance jobs plus a daily, notify-only update check
 # (mnemosyne-update-check, 09:00) and a daily doctor check
 # (mnemosyne-doctor-check, 03:00). Idempotent: every job is looked up by name
 # before it is created, so re-running this after an update repairs missing
-# jobs and never duplicates the ones that are already there. Nothing is
-# created with --dry-run.
+# jobs and never duplicates the ones that are already there. Existing jobs are
+# never rescheduled or removed: a job found by name keeps its schedule (only its
+# wrapper is repaired). Nothing is created with --dry-run.
+#
+# Schedules can change between releases. docs/MAINTENANCE.md lists the current
+# ones and the by-hand procedure for moving an already-registered job.
 #
 # Usage:
 #   scripts/maintenance/install-crons.sh                 # install what is missing
@@ -85,15 +89,15 @@ if [[ -z "$PYTHON_BIN" ]]; then
 fi
 
 # name | schedule | maintenance subcommand | wrapper suffix
-# The sixth and seventh entries are not maintenance subcommands: `update-check`
-# is a sentinel meaning "run scripts/update.sh --check and report only when an
+# The last two entries are not maintenance subcommands: `update-check` is a
+# sentinel meaning "run scripts/update.sh --check and report only when an
 # update exists"; `doctor-check` is a sentinel meaning "run
 # `hermes mnemosyne doctor --no-fix` and fail the job on any non-zero exit".
 # See write_wrapper.
 JOBS=(
   "mnemosyne-backup|30 2 * * *|backup --keep 14|daily snapshot, verified, 14 retained"
   "mnemosyne-consolidate|20 21 * * *|consolidate|working -> episodic -> BEAM tiers"
-  "mnemosyne-sweep-orphans|0 3 * * 6|sweep-orphans|weekly orphan gist/embedding sweep before verify"
+  "mnemosyne-sweep-orphans|5 3 * * 6|sweep-orphans|weekly orphan gist/embedding sweep before verify"
   "mnemosyne-verify|10 3 * * 0|verify --full --fail-on-orphans|weekly full integrity check"
   "mnemosyne-hygiene|40 3 * * 0|hygiene|weekly noise audit, report only"
   "mnemosyne-compact|30 3 1 * *|compact|monthly VACUUM above freelist threshold"

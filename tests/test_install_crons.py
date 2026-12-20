@@ -24,6 +24,19 @@ pytestmark = pytest.mark.skipif(
 )
 SCRIPT = ROOT / "scripts" / "maintenance" / "install-crons.sh"
 
+# The exact registered identity of every job: name -> cron schedule.
+# install-crons.sh is the source of truth; this is the independent contract.
+EXPECTED_JOBS = {
+    "mnemosyne-backup": "30 2 * * *",
+    "mnemosyne-consolidate": "20 21 * * *",
+    "mnemosyne-sweep-orphans": "5 3 * * 6",
+    "mnemosyne-verify": "10 3 * * 0",
+    "mnemosyne-hygiene": "40 3 * * 0",
+    "mnemosyne-compact": "30 3 1 * *",
+    "mnemosyne-update-check": "0 9 * * *",
+    "mnemosyne-doctor-check": "0 3 * * *",
+}
+
 FAKE_HERMES = """#!/usr/bin/env bash
 # Minimal Hermes cron: cron list/create/remove/run over a state file.
 state="$FAKE_CRON_STATE"
@@ -135,24 +148,15 @@ def test_dry_run_creates_nothing(crons):
     assert not log.exists() or "cron create" not in log.read_text()
 
 
-def test_install_registers_seven_jobs_including_update_and_doctor_checks(crons):
+def test_install_registers_every_job_including_update_and_doctor_checks(crons):
     repo, home, state, log, env = crons
     result = _run(repo, env)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "7 job(s) created; all 7 present" in result.stdout
-    jobs = [line.split("|")[1] for line in state.read_text().splitlines()]
-    assert jobs == [
-        "mnemosyne-backup",
-        "mnemosyne-consolidate",
-        "mnemosyne-verify",
-        "mnemosyne-hygiene",
-        "mnemosyne-compact",
-        "mnemosyne-update-check",
-        "mnemosyne-doctor-check",
-    ]
-    schedules = {line.split("|")[1]: line.split("|")[2] for line in state.read_text().splitlines()}
-    assert schedules["mnemosyne-update-check"] == "0 9 * * *"
-    assert schedules["mnemosyne-doctor-check"] == "0 3 * * *"
+    count = len(EXPECTED_JOBS)
+    assert f"{count} job(s) created; all {count} present" in result.stdout
+    entries = [line.split("|") for line in state.read_text().splitlines()]
+    assert [name for _, name, _ in entries] == list(EXPECTED_JOBS)
+    assert {name: schedule for _, name, schedule in entries} == EXPECTED_JOBS
 
     wrapper = home / "scripts/mnemosyne-update-check.sh"
     assert wrapper.is_file()
@@ -174,30 +178,60 @@ def test_install_registers_seven_jobs_including_update_and_doctor_checks(crons):
         "the weekly verify job must gate on orphan rows, not just print them"
     )
 
+    sweep_wrapper = home / "scripts/mnemosyne-sweep-orphans.sh"
+    assert "sweep-orphans" in sweep_wrapper.read_text(), "the weekly sweep must run before verify"
+
 
 def test_list_and_rerun_are_idempotent(crons):
     repo, home, state, log, env = crons
+    count = len(EXPECTED_JOBS)
     assert _run(repo, env).returncode == 0
     listed = _run(repo, env, "--list")
     assert listed.returncode == 0
-    assert listed.stdout.count("present") == 7
+    assert listed.stdout.count("present") == count
     assert "MISSING" not in listed.stdout
 
     again = _run(repo, env)
     assert again.returncode == 0, again.stdout + again.stderr
-    assert "0 job(s) created; all 7 present" in again.stdout
-    assert len(state.read_text().splitlines()) == 7, "re-running must not duplicate jobs"
+    assert f"0 job(s) created; all {count} present" in again.stdout
+    assert len(state.read_text().splitlines()) == count, "re-running must not duplicate jobs"
 
 
 def test_uninstall_removes_all_jobs_and_wrappers(crons):
     repo, home, state, log, env = crons
+    count = len(EXPECTED_JOBS)
     assert _run(repo, env).returncode == 0
-    assert len(list((home / "scripts").glob("mnemosyne-*.sh"))) == 7
+    assert len(list((home / "scripts").glob("mnemosyne-*.sh"))) == count
     result = _run(repo, env, "--uninstall")
     assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.count("removed") == 7
+    assert result.stdout.count("removed") == count
     assert not state.read_text().strip()
     assert list((home / "scripts").glob("mnemosyne-*.sh")) == []
+
+
+def test_weekly_sweep_does_not_share_a_minute_with_the_daily_doctor_check():
+    """Both jobs are short and heavy on the same database; 03:05 vs 03:00."""
+    sweep_minute, sweep_hour, *_ = EXPECTED_JOBS["mnemosyne-sweep-orphans"].split()
+    doctor_minute, doctor_hour, *_ = EXPECTED_JOBS["mnemosyne-doctor-check"].split()
+    assert (sweep_minute, sweep_hour) != (doctor_minute, doctor_hour)
+
+
+def test_an_existing_job_keeps_its_schedule(crons):
+    """An installed job is never rescheduled: an old 03:00 sweep stays 03:00.
+
+    The installer updates schedules only for jobs it creates. Moving a live
+    job is a by-hand operation documented in docs/MAINTENANCE.md, so this
+    test pins the non-destructive half of that contract.
+    """
+    repo, home, state, log, env = crons
+    old = "0000000000aa|mnemosyne-sweep-orphans|0 3 * * 6\n"
+    state.write_text(old)
+    result = _run(repo, env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert old.strip() in state.read_text().splitlines()
+    assert "0 3 * * 6" in state.read_text()
+    assert "5 3 * * 6" not in state.read_text()
+    assert "cron remove" not in log.read_text()
 
 
 def test_update_check_wrapper_normalizes_exit_10(crons, tmp_path):

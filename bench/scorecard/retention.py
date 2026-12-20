@@ -197,7 +197,12 @@ def measure_life(
         try:
             attestation = engine_attestation()
             spec = importlib.util.find_spec("mnemosyne")
-            expected = Path(attestation["package_root"]) / "__init__.py"
+            # The attestation's package_root is the engine this process imported,
+            # so comparing the spec against it can never catch a shadow engine
+            # that won the import. The distribution root is where the pinned
+            # engine is installed; compare against that when it is known.
+            attested_root = attestation.get("distribution_root") or attestation["package_root"]
+            expected = Path(attested_root) / "__init__.py"
             if (
                 spec is None
                 or spec.origin is None

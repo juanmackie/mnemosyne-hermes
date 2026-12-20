@@ -111,6 +111,49 @@ class PendingApplyTests(unittest.TestCase):
             self.assertFalse((pending_dir / f"{pending_id}.json").exists())
             self.assertFalse((pending_dir / f"{pending_id}.json.applying").exists())
 
+    def test_pending_replay_releases_the_claim_for_non_string_content(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            tmp_path = Path(temp_dir)
+            pending_dir = tmp_path / "pending" / "memory"
+            pending_dir.mkdir(parents=True)
+            pending_id = "badc0de"
+            record_path = pending_dir / f"{pending_id}.json"
+            record_path.write_text(
+                json.dumps({"id": pending_id, "payload": {"content": {"nested": "value"}}})
+            )
+            constants = types.ModuleType("hermes_constants")
+            constants.get_hermes_home = lambda: tmp_path
+            veracity = types.ModuleType("mnemosyne.core.veracity_consolidation")
+            veracity.clamp_veracity = lambda value, **_kwargs: value
+            calls = []
+            provider = provider_module.MnemosyneMemoryProvider()
+            provider._beam = SimpleNamespace(
+                remember=lambda **kwargs: calls.append(kwargs) or "memory-id"
+            )
+            provider._default_scope = "default"
+            provider._asserted_caller_metadata = lambda value: value
+            with patch.dict(
+                sys.modules,
+                {
+                    "hermes_constants": constants,
+                    "mnemosyne.core.veracity_consolidation": veracity,
+                },
+            ):
+                first = json.loads(provider._handle_apply_pending({"pending_ids": [pending_id]}))
+                self.assertEqual(first["applied_count"], 0)
+                self.assertIn("expected a string", first["failed"][0]["error"])
+                self.assertEqual(calls, [])
+                self.assertFalse(record_path.with_suffix(record_path.suffix + ".applying").exists())
+                self.assertTrue(record_path.exists())
+                # The released claim makes a corrected record retryable.
+                record_path.write_text(
+                    json.dumps({"id": pending_id, "payload": {"content": "approved"}})
+                )
+                second = json.loads(provider._handle_apply_pending({"pending_ids": [pending_id]}))
+            self.assertEqual(second["applied_count"], 1, second)
+            self.assertEqual(len(calls), 1)
+            self.assertFalse(record_path.exists())
+
     def test_prefetch_cache_payload_keeps_recall_ids_per_call(self):
         provider = provider_module.MnemosyneMemoryProvider()
         provider._beam = object()
@@ -270,6 +313,176 @@ class PendingApplyTests(unittest.TestCase):
                 "[ASSISTANT] second answer long enough",
             },
         )
+
+
+class CapturePolicyTests(unittest.TestCase):
+    """An absent capture helper must not become a plaintext write."""
+
+    def test_absent_helper_without_detector_fails_closed(self):
+        with (
+            patch.object(provider_module, "_capture_helpers", return_value=None),
+            patch.object(provider_module, "_engine_secret_detector", return_value=None),
+        ):
+            self.assertEqual(provider_module._redact_capture_text("opaque value"), "[REDACTED]")
+            self.assertEqual(provider_module._redact_capture_text(""), "")
+            self.assertEqual(
+                provider_module._redact_capture_metadata({"id": "abc123", "count": 2}),
+                {"id": "[REDACTED]", "count": 2},
+            )
+            self.assertTrue(provider_module._capture_has_credential("opaque value"))
+
+    def test_absent_helper_uses_the_upstream_detector(self):
+        def detector(value):
+            return ["github_token"] if "ghp_" in value else []
+
+        with (
+            patch.object(provider_module, "_capture_helpers", return_value=None),
+            patch.object(provider_module, "_engine_secret_detector", return_value=detector),
+        ):
+            self.assertEqual(provider_module._redact_capture_text("ghp_token"), "[REDACTED]")
+            self.assertEqual(
+                provider_module._redact_capture_text("ordinary id 12345"),
+                "ordinary id 12345",
+            )
+            self.assertTrue(provider_module._capture_has_credential("ghp_token"))
+            self.assertFalse(provider_module._capture_has_credential("MariaDB"))
+            # Two distinct credential-bearing keys must both survive.
+            self.assertEqual(
+                provider_module._redact_capture_metadata({"ghp_one": "first", "ghp_two": "second"}),
+                {"[REDACTED]": "first", "[REDACTED_2]": "second"},
+            )
+
+    def test_staged_record_keeps_action_and_target(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            tmp_path = Path(temp_dir)
+            constants = types.ModuleType("hermes_constants")
+            constants.get_hermes_home = lambda: tmp_path
+            with patch.dict(sys.modules, {"hermes_constants": constants}):
+                pid = provider_module._stage_pending_write(
+                    {
+                        "tool": "mnemosyne_batch",
+                        "action": "forget",
+                        "memory_id": "a1b2c3d4",
+                        "content": "staged text",
+                    }
+                )
+            record = json.loads((tmp_path / "pending" / "memory" / f"{pid}.json").read_text())
+            self.assertEqual(record["payload"]["action"], "forget")
+            self.assertEqual(record["payload"]["memory_id"], "a1b2c3d4")
+
+    def test_pending_operation_keeps_the_declared_operation(self):
+        action, operation, error = provider_module.MnemosyneMemoryProvider._pending_operation(
+            {
+                "action": "update",
+                "memory_id": "m1",
+                "content": "new text",
+            }
+        )
+        self.assertIsNone(error)
+        self.assertEqual(action, "update")
+        self.assertEqual(operation["memory_id"], "m1")
+
+    def test_pending_operation_rejects_an_ambiguous_legacy_target(self):
+        action, operation, error = provider_module.MnemosyneMemoryProvider._pending_operation(
+            {
+                "content": "replacement",
+                "memory_id": "m1",
+            }
+        )
+        self.assertIsNone(action)
+        self.assertIsNone(operation)
+        self.assertIn("ambiguous", error)
+
+    def test_pending_operation_redacts_a_spoofed_payload(self):
+        token = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0"
+        _, operation, error = provider_module.MnemosyneMemoryProvider._pending_operation(
+            {
+                "action": "remember",
+                "content": f"keep {token} me",
+                "metadata": {"note": token, "count": 2},
+            }
+        )
+        self.assertIsNone(error)
+        self.assertNotIn(token, operation["content"])
+        self.assertNotIn(token, operation["metadata"]["note"])
+        self.assertEqual(operation["metadata"]["count"], 2)
+
+
+class BatchStagingTests(unittest.TestCase):
+    """A batch stages nothing when one of its records cannot be built."""
+
+    def test_batch_builds_every_record_before_writing(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            tmp_path = Path(temp_dir)
+            constants = types.ModuleType("hermes_constants")
+            constants.get_hermes_home = lambda: tmp_path
+            with (
+                patch.dict(sys.modules, {"hermes_constants": constants}),
+                self.assertRaises(TypeError),
+            ):
+                provider_module._stage_pending_batch(
+                    [
+                        {"action": "remember", "payload": {"content": "fine"}},
+                        {
+                            "action": "update",
+                            "payload": {
+                                "memory_id": "m1",
+                                "metadata": {"bad": object()},
+                            },
+                        },
+                    ]
+                )
+            self.assertEqual(list((tmp_path / "pending" / "memory").glob("*.json")), [])
+
+    def test_batch_write_failure_leaves_no_staged_records(self):
+        """A mid-batch ENOSPC unlinks the records already written."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            tmp_path = Path(temp_dir)
+            constants = types.ModuleType("hermes_constants")
+            constants.get_hermes_home = lambda: tmp_path
+            real_write = provider_module._write_pending_record
+            calls = []
+
+            def flaky_write(record):
+                calls.append(record["id"])
+                if len(calls) == 2:
+                    raise OSError(28, "No space left on device")
+                return real_write(record)
+
+            with (
+                patch.dict(sys.modules, {"hermes_constants": constants}),
+                patch.object(provider_module, "_write_pending_record", side_effect=flaky_write),
+                self.assertRaises(OSError),
+            ):
+                provider_module._stage_pending_batch(
+                    [
+                        {"action": "remember", "payload": {"content": "first"}},
+                        {"action": "remember", "payload": {"content": "second"}},
+                    ]
+                )
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(list((tmp_path / "pending" / "memory").glob("*.json")), [])
+
+    def test_update_without_content_stages_an_empty_summary(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            tmp_path = Path(temp_dir)
+            constants = types.ModuleType("hermes_constants")
+            constants.get_hermes_home = lambda: tmp_path
+            with patch.dict(sys.modules, {"hermes_constants": constants}):
+                staged = provider_module._stage_pending_batch(
+                    [
+                        {
+                            "action": "update",
+                            "payload": {"memory_id": "m1", "importance": 0.7},
+                        }
+                    ]
+                )
+            record = json.loads(
+                (tmp_path / "pending" / "memory" / f"{staged[0]['pending_id']}.json").read_text()
+            )
+            self.assertEqual(record["summary"], "")
+            self.assertNotIn("content", record["payload"])
+            self.assertEqual(record["payload"]["memory_id"], "m1")
 
 
 if __name__ == "__main__":

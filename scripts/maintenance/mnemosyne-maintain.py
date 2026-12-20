@@ -73,6 +73,8 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote
@@ -82,6 +84,25 @@ FREELIST_COMPACT_THRESHOLD = 0.20
 FREELIST_WARN_THRESHOLD = 0.35
 WAL_WARN_BYTES = 512 * 1024 * 1024
 BACKUP_PREFIX = "mnemosyne-"
+
+# Snapshots are plain SQLite files. Retention deletes files, so it counts only
+# a file it can prove is a finished, self-contained snapshot: an empty
+# reservation, a header without pages, a symlink or a database with a hot
+# sidecar is left where it is.
+SQLITE_HEADER = b"SQLite format 3\x00"
+SQLITE_HEADER_BYTES = 100
+MIN_SQLITE_PAGE_BYTES = 512  # the smallest legal SQLite page
+HOT_SIDECARS = ("-wal", "-journal")
+
+# compact's checkpoint snapshots a live database: a writer can hold it for a
+# moment, so retry for a bounded time before treating it as a busy skip.
+CHECKPOINT_BUSY_WAIT = 30.0
+CHECKPOINT_BUSY_TIMEOUT = 5.0
+
+# Cap on the wait between SQLite backup attempts. Connection.backup retries a
+# busy source on its own; only the progress callback can stop it, and this is
+# the longest sleep it can insert between two attempts.
+BACKUP_RETRY_SLEEP = 0.25
 
 # Embedding coverage is only worth a warning when vectors are expected: some
 # rows carry one, the store is big enough to be a real sample, and the rest do
@@ -272,10 +293,16 @@ def ro_uri(path: Path) -> str:
     return f"file:{quote(resolved, safe='/:')}?mode=ro"
 
 
-def connect_readonly(db: Path) -> sqlite3.Connection:
+def connect_readonly(db: Path, timeout: float = 30) -> sqlite3.Connection:
     if not db.exists():
         raise FileNotFoundError(db)
-    return sqlite3.connect(ro_uri(db), uri=True, timeout=30)
+    return sqlite3.connect(ro_uri(db), uri=True, timeout=timeout)
+
+
+def is_lock_error(exc: sqlite3.OperationalError) -> bool:
+    """True when SQLite refused because another connection held the database."""
+    message = str(exc).lower()
+    return "locked" in message or "busy" in message
 
 
 def integrity(con: sqlite3.Connection, full: bool = False) -> tuple[bool, str]:
@@ -324,16 +351,31 @@ def embedding_gap_error() -> int | None:
 
 def _tables(con: sqlite3.Connection) -> set[str]:
     try:
-        return {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        return _tables_strict(con)
     except sqlite3.Error:
         return set()
 
 
+def _tables_strict(con: sqlite3.Connection) -> set[str]:
+    """The store's table names, letting a read failure surface.
+
+    ``_tables`` answers "best effort" for reporting; callers that delete rows
+    must be able to tell an unreadable schema (a held lock, a foreign file)
+    from a store that genuinely has no tables.
+    """
+    return {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
 def _count(con: sqlite3.Connection, sql: str, params: tuple = ()) -> int | None:
     try:
-        return int(con.execute(sql, params).fetchone()[0])
+        return _count_strict(con, sql, params)
     except sqlite3.Error:
         return None
+
+
+def _count_strict(con: sqlite3.Connection, sql: str, params: tuple = ()) -> int:
+    """A count that surfaces a read error instead of answering ``None``."""
+    return int(con.execute(sql, params).fetchone()[0])
 
 
 def load_sqlite_vec(con: sqlite3.Connection, tables: set[str]) -> bool:
@@ -617,12 +659,12 @@ def memory_telemetry(con: sqlite3.Connection) -> dict:
     return telemetry
 
 
-def file_stats(db: Path) -> dict:
+def file_stats(db: Path, timeout: float = 30) -> dict:
     """Read-only database facts. Never creates sidecars (URI mode=ro)."""
     stats: dict = {"db": str(db), "size_bytes": db.stat().st_size}
     wal = db.with_name(db.name + "-wal")
     stats["wal_bytes"] = wal.stat().st_size if wal.exists() else 0
-    con = connect_readonly(db)
+    con = connect_readonly(db, timeout=timeout)
     try:
         page_count = con.execute("PRAGMA page_count").fetchone()[0]
         freelist = con.execute("PRAGMA freelist_count").fetchone()[0]
@@ -816,36 +858,178 @@ def unique_path(target: Path) -> Path:
         except FileExistsError:
             continue
         else:
+            _owner_only(fd)
             os.close(fd)
             return candidate
     raise FileExistsError(f"no free snapshot name near {target}")
 
 
-def snapshot(db: Path, dest: Path) -> tuple[bool, str]:
+def _owner_only(fd: int) -> None:
+    """Best-effort 0600 on a freshly created file descriptor.
+
+    The creation modes already ask for 0600; this only removes the effect of a
+    permissive umask. Windows has no POSIX mode bits, so the call is optional.
+    """
+    with contextlib.suppress(AttributeError, OSError):
+        os.fchmod(fd, 0o600)
+
+
+def _unlink_snapshot_sidecars(path: Path) -> None:
+    """Remove the transient SQLite sidecars of a snapshot we own."""
+    for suffix in ("-wal", "-shm", "-journal"):
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
+
+
+def _busy_deadline(deadline: float):
+    """Progress callback that ends SQLite's unbounded backup retry at ``deadline``.
+
+    ``Connection.backup`` loops on ``SQLITE_BUSY``/``SQLITE_LOCKED`` forever: the
+    source connection's busy timeout does not apply to backup steps, and the
+    callback's return value is ignored. Raising is the only lever, so a source
+    still locked at the deadline raises the same error a busy connect would.
+    Any other status is progress and returns silently.
+    """
+
+    def progress(status: int, remaining: int, total: int) -> None:
+        if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) and time.monotonic() >= deadline:
+            raise sqlite3.OperationalError("database is locked")
+
+    return progress
+
+
+def snapshot(
+    db: Path,
+    dest: Path,
+    *,
+    timeout: float = 30,
+    deadline: float | None = None,
+) -> tuple[bool, str]:
     """Self-contained, verified copy of ``db`` at ``dest``.
 
     The copy inherits WAL mode from page 1; flattening it to ``DELETE`` makes
     the file usable on its own, which matters because a renamed ``.db`` without
     its ``-wal`` is a silently truncated snapshot.
+
+    A locked source is retried by SQLite itself until ``deadline`` (default:
+    ``timeout`` seconds from now), then raises ``OperationalError``. Without the
+    deadline bound the retry never ends, however small the connect timeout is.
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
-    src = connect_readonly(db)
+    busy_deadline = time.monotonic() + timeout if deadline is None else deadline
+    # The first backup step can sit in the source's busy handler for the whole
+    # connect timeout before it ever reports SQLITE_BUSY, so that timeout must
+    # fit inside the deadline too. Otherwise busy_wait=0 still waits 30s.
+    connect_timeout = min(timeout, max(0.0, busy_deadline - time.monotonic()))
     try:
-        dst = sqlite3.connect(dest)
+        src = connect_readonly(db, timeout=connect_timeout)
         try:
-            src.backup(dst)
-            dst.execute("PRAGMA journal_mode=DELETE")
+            dst = sqlite3.connect(dest)
+            try:
+                src.backup(
+                    dst,
+                    progress=_busy_deadline(busy_deadline),
+                    sleep=BACKUP_RETRY_SLEEP,
+                )
+                dst.execute("PRAGMA journal_mode=DELETE")
+            finally:
+                dst.close()
         finally:
-            dst.close()
+            src.close()
+        check = sqlite3.connect(ro_uri(dest), uri=True)
+        try:
+            return integrity(check, full=True)
+        finally:
+            check.close()
     finally:
-        src.close()
-    for sidecar in (dest.with_name(dest.name + "-wal"), dest.with_name(dest.name + "-shm")):
-        sidecar.unlink(missing_ok=True)
-    check = sqlite3.connect(ro_uri(dest), uri=True)
+        # A failed or interrupted copy can leave a WAL behind; a later attempt
+        # opening the same name must never inherit it.
+        _unlink_snapshot_sidecars(dest)
+
+
+def _reserve_partial(final: Path) -> Path:
+    """Exclusive, randomized, same-directory temp file for one snapshot attempt.
+
+    ``mkstemp`` opens with ``O_CREAT | O_EXCL`` under a name no other run can
+    predict, so a retry never reuses a name and this process never touches
+    another run's file. The same directory keeps the final rename atomic.
+    """
+    fd, name = tempfile.mkstemp(prefix=f".{final.name}.", suffix=".partial", dir=final.parent)
     try:
-        return integrity(check, full=True)
+        _owner_only(fd)
     finally:
-        check.close()
+        os.close(fd)
+    return Path(name)
+
+
+def _discard_partial(partial: Path) -> None:
+    """Remove the temp snapshot this run created, and nothing else."""
+    _unlink_snapshot_sidecars(partial)
+    partial.unlink(missing_ok=True)
+
+
+def _drop_reservation(final: Path) -> None:
+    """Remove ``final`` only while it is still our empty reservation.
+
+    The name was reserved with ``O_EXCL`` before the snapshot was written; a
+    file that now has content is not ours to delete. Sidecars next to it are
+    never touched: this tool creates none there.
+    """
+    try:
+        if final.is_file() and not final.is_symlink() and final.stat().st_size == 0:
+            final.unlink()
+    except OSError:
+        pass
+
+
+def write_snapshot(
+    db: Path,
+    final: Path,
+    *,
+    busy_wait: float = 0.0,
+    timeout: float = 30,
+) -> tuple[bool, str]:
+    """Write a verified snapshot to a reserved ``final`` path, atomically.
+
+    ``final`` must come from :func:`unique_path`: the empty file it creates is
+    an ``O_EXCL`` reservation that stops concurrent runs from choosing the
+    same name. Each attempt writes to its own randomized temp file (mode 0600)
+    and is renamed over the reservation only after its full integrity check
+    passed, so an interrupted run never leaves a truncated file under a real
+    backup name and never reuses another run's temp name.
+
+    A writer holding the database keeps the SQLite backup step busy; the retry
+    is bounded by ``busy_wait`` seconds, after which the error is re-raised.
+    Any other error is re-raised at once: whether that is a skip or a failure
+    is the caller's decision.
+    """
+    deadline = time.monotonic() + max(0.0, busy_wait)
+    delay = 1.0
+    finished = False
+    partial: Path | None = None
+    try:
+        while True:
+            partial = _reserve_partial(final)
+            try:
+                ok, result = snapshot(db, partial, timeout=timeout, deadline=deadline)
+            except sqlite3.OperationalError as exc:
+                _discard_partial(partial)
+                partial = None
+                if not is_lock_error(exc) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+                delay = min(delay * 2, 5.0)
+                continue
+            if not ok:
+                return False, result
+            partial.replace(final)
+            finished = True
+            partial = None
+            return True, result
+    finally:
+        if partial is not None:
+            _discard_partial(partial)
+        if not finished:
+            _drop_reservation(final)
 
 
 def cmd_backup(args) -> int:
@@ -859,19 +1043,10 @@ def cmd_backup(args) -> int:
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     label = f"-{args.label}" if args.label else ""
     final = unique_path(target_dir / f"{BACKUP_PREFIX}{stamp}{label}.db")
-    partial = final.with_suffix(".partial")
-    try:
-        ok, result = snapshot(db, partial)
-    except Exception:
-        final.unlink(missing_ok=True)
-        partial.unlink(missing_ok=True)
-        raise
+    ok, result = write_snapshot(db, final)
     if not ok:
-        final.unlink(missing_ok=True)
-        partial.unlink(missing_ok=True)
         warn(f"backup FAILED: snapshot integrity check returned {result}")
         return 1
-    partial.replace(final)
     pruned = _prune(target_dir, args.keep) if not args.no_prune else []
     if args.verbose:
         say(
@@ -881,17 +1056,75 @@ def cmd_backup(args) -> int:
     return 0
 
 
+def _is_complete_snapshot(path: Path) -> bool:
+    """True only for a regular, self-contained SQLite file this tool finished.
+
+    Retention deletes files, so the test is deliberately conservative: a
+    false positive destroys a real backup, a false negative only keeps a
+    stray. Rejected, and therefore never deleted: a symlink (unlinking it is
+    not the same as deleting the file it names), an empty reservation left by
+    an interrupted ``unique_path``, a header without any page behind it, and
+    a database with a hot ``-wal`` or ``-journal`` (its .db alone is not the
+    snapshot).
+    """
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        size = path.stat().st_size
+        if size < MIN_SQLITE_PAGE_BYTES:
+            return False
+        for suffix in HOT_SIDECARS:
+            sidecar = path.with_name(path.name + suffix)
+            if sidecar.exists() and sidecar.stat().st_size > 0:
+                return False
+        with path.open("rb") as handle:
+            header = handle.read(SQLITE_HEADER_BYTES)
+    except OSError:
+        return False
+    if len(header) < SQLITE_HEADER_BYTES or not header.startswith(SQLITE_HEADER):
+        return False
+    page_size = int.from_bytes(header[16:18], "big")
+    if page_size == 1:  # 65536 does not fit in two bytes; 1 is its encoding
+        page_size = 65536
+    if page_size < MIN_SQLITE_PAGE_BYTES or page_size & (page_size - 1):
+        return False
+    # SQLite only trusts the in-header page count when the change counter
+    # (offset 24) matches the version-valid-for number (offset 92); a file
+    # copied mid-write may carry neither. A truncated copy keeps the original
+    # header, so it declares more pages than it actually has: requiring the
+    # real length to match the declared count is what rejects it. A file that
+    # fails this is left alone, never deleted.
+    page_count = int.from_bytes(header[28:32], "big")
+    if page_count == 0 or header[24:28] != header[92:96]:
+        return False
+    return size == page_count * page_size
+
+
 def _prune(target_dir: Path, keep: int) -> list[Path]:
     """Delete only snapshots this tool wrote, newest ``keep`` retained."""
     if keep <= 0:
         return []
+
+    def mtime(path: Path) -> float:
+        # A concurrent run may prune between the filter and the sort; a
+        # vanished file must not turn a successful backup into a failure.
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return float("-inf")
+
     owned = sorted(
-        (p for p in target_dir.glob(f"{BACKUP_PREFIX}*.db") if p.is_file()),
-        key=lambda p: p.stat().st_mtime,
+        (p for p in target_dir.glob(f"{BACKUP_PREFIX}*.db") if _is_complete_snapshot(p)),
+        key=mtime,
         reverse=True,
     )
     removed = []
     for path in owned[keep:]:
+        # Re-check: the file may have been swapped or gained a sidecar since
+        # the listing. Skipping an unproven file keeps one more than asked;
+        # deleting it could destroy the only copy.
+        if not _is_complete_snapshot(path):
+            continue
         path.unlink(missing_ok=True)
         removed.append(path)
     return removed
@@ -1065,7 +1298,17 @@ def cmd_compact(args) -> int:
     if not db.exists():
         warn(f"compact FAILED: no database at {db}")
         return 1
-    stats = file_stats(db)
+    # A writer can hold an exclusive lock that even a read-only connection
+    # cannot pass. Probe without a busy timeout: a locked database is a
+    # documented skip, not a 30-second wait followed by a failure. Nothing has
+    # been written yet (no checkpoint), so skipping here is safe.
+    try:
+        stats = file_stats(db, timeout=0)
+    except sqlite3.OperationalError as exc:
+        if is_lock_error(exc):
+            say("compact: skipped, database busy (a writer held it); will retry next run")
+            return 0
+        raise
     ratio = stats["freelist_ratio"]
     if ratio < args.threshold and not args.force:
         if args.verbose:
@@ -1085,13 +1328,22 @@ def cmd_compact(args) -> int:
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     snapshot_path = unique_path(checkpoint / f"{BACKUP_PREFIX}{stamp}-precompact.db")
     try:
-        ok, result = snapshot(db, snapshot_path)
+        ok, result = write_snapshot(
+            db,
+            snapshot_path,
+            busy_wait=CHECKPOINT_BUSY_WAIT,
+            timeout=CHECKPOINT_BUSY_TIMEOUT,
+        )
+    except sqlite3.OperationalError as exc:
+        if is_lock_error(exc):
+            say("compact: skipped, database busy (a writer held it); will retry next run")
+            return 0
+        warn(f"compact ABORTED: checkpoint failed ({exc})")
+        return 1
     except Exception as exc:
-        snapshot_path.unlink(missing_ok=True)
         warn(f"compact ABORTED: checkpoint failed ({exc})")
         return 1
     if not ok:
-        snapshot_path.unlink(missing_ok=True)
         warn(f"compact ABORTED: checkpoint failed integrity ({result})")
         return 1
 
@@ -1106,7 +1358,7 @@ def cmd_compact(args) -> int:
         finally:
             con.close()
     except sqlite3.OperationalError as exc:
-        if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+        if is_lock_error(exc):
             say("compact: skipped, database busy (a writer held it); will retry next run")
             return 0
         warn(f"compact FAILED: {exc}")
@@ -1124,9 +1376,20 @@ def cmd_compact(args) -> int:
     return 0
 
 
-def orphan_counts(con: sqlite3.Connection) -> dict[str, int]:
-    """Count vector rows whose memory row no longer exists (read-only)."""
-    tables = _tables(con)
+def orphan_counts(
+    con: sqlite3.Connection,
+    tables: set[str] | None = None,
+    *,
+    strict: bool = False,
+) -> dict[str, int]:
+    """Count vector rows whose memory row no longer exists (read-only).
+
+    Best effort by default (telemetry must not crash a report). ``strict`` is
+    for the sweep path: there, a failed read must surface instead of shrinking
+    the counts to "clean".
+    """
+    tables = _tables(con) if tables is None else tables
+    count = _count_strict if strict else _count
     counts: dict[str, int] = {}
     if "memory_embeddings" in tables:
         owners = [table for table in ("working_memory", "episodic_memory") if table in tables]
@@ -1136,7 +1399,7 @@ def orphan_counts(con: sqlite3.Connection) -> dict[str, int]:
                 "WHERE live.id = memory_embeddings.memory_id)"
                 for table in owners
             )
-            value = _count(con, f"SELECT COUNT(*) FROM memory_embeddings WHERE {clauses}")
+            value = count(con, f"SELECT COUNT(*) FROM memory_embeddings WHERE {clauses}")
             if value:
                 counts["memory_embeddings"] = value
     if "gists" in tables:
@@ -1148,7 +1411,7 @@ def orphan_counts(con: sqlite3.Connection) -> dict[str, int]:
                 f"NOT EXISTS (SELECT 1 FROM {table} AS live WHERE live.id = gists.memory_id)"
                 for table in gist_owners
             )
-            value = _count(
+            value = count(
                 con,
                 f"SELECT COUNT(*) FROM gists WHERE memory_id IS NOT NULL AND {clauses}",
             )
@@ -1158,31 +1421,37 @@ def orphan_counts(con: sqlite3.Connection) -> dict[str, int]:
         for table, owner in ORPHAN_SWEEP_TABLES:
             if table not in tables or owner not in tables:
                 continue
-            rowids = _orphan_rowids(con, table, owner)
+            rowids = _orphan_rowids(con, table, owner, strict=strict)
             if rowids:
                 counts[table] = len(rowids)
     return counts
 
 
-def _orphan_rowids(con: sqlite3.Connection, table: str, owner: str) -> list[int]:
-    """Rowids in ``table`` with no matching ``owner.rowid``. Never raises."""
+def _orphan_rowids(
+    con: sqlite3.Connection, table: str, owner: str, *, strict: bool = False
+) -> list[int]:
+    """Rowids in ``table`` with no matching ``owner.rowid``.
+
+    Best effort by default; ``strict`` lets the sweep path tell an unreadable
+    table from one with no orphans.
+    """
+    sql = (
+        f"SELECT v.rowid FROM {table} AS v "
+        f"LEFT JOIN {owner} AS o ON o.rowid = v.rowid "
+        "WHERE o.rowid IS NULL"
+    )
+    if strict:
+        return [int(row[0]) for row in con.execute(sql)]
     try:
-        return [
-            int(row[0])
-            for row in con.execute(
-                f"SELECT v.rowid FROM {table} AS v "
-                f"LEFT JOIN {owner} AS o ON o.rowid = v.rowid "
-                "WHERE o.rowid IS NULL"
-            )
-        ]
+        return [int(row[0]) for row in con.execute(sql)]
     except sqlite3.Error:
         return []
 
 
-def _delete_orphans(con: sqlite3.Connection) -> dict[str, int]:
+def _delete_orphans(con: sqlite3.Connection, tables: set[str] | None = None) -> dict[str, int]:
     """Delete orphan rows only. Caller owns the transaction."""
     deleted: dict[str, int] = {}
-    tables = _tables(con)
+    tables = _tables(con) if tables is None else tables
     owners = [table for table in ("working_memory", "episodic_memory") if table in tables]
     if "memory_embeddings" in tables and owners:
         clauses = " AND ".join(
@@ -1215,7 +1484,9 @@ def _delete_orphans(con: sqlite3.Connection) -> dict[str, int]:
             if table not in tables or owner not in tables:
                 continue
             # vec0 deletes by rowid; the list is bounded by the orphan count.
-            rowids = _orphan_rowids(con, table, owner)
+            # Strict: this runs inside the delete transaction, where a failed
+            # read must roll back instead of looking like "nothing to do".
+            rowids = _orphan_rowids(con, table, owner, strict=True)
             for rowid in rowids:
                 con.execute(f"DELETE FROM {table} WHERE rowid = ?", (rowid,))
             if rowids:
@@ -1227,15 +1498,35 @@ def _counts_line(counts: dict[str, int]) -> str:
     return " ".join(f"{key}={value}" for key, value in sorted(counts.items()))
 
 
-def _unreadable_vec_tables(con: sqlite3.Connection) -> list[str]:
+def _unreadable_vec_tables(con: sqlite3.Connection, tables: set[str] | None = None) -> list[str]:
     """Return vec0 tables present in the store when sqlite-vec cannot load."""
-    tables = _tables(con)
+    tables = _tables(con) if tables is None else tables
     present = sorted(
         table for table, owner in ORPHAN_SWEEP_TABLES if table in tables and owner in tables
     )
     if not present or load_sqlite_vec(con, tables):
         return []
     return present
+
+
+def _sweep_busy(args, db: Path, counts: dict[str, int] | None = None) -> int:
+    """A held database is a documented skip, not a failure (exit 0)."""
+    if args.json:
+        payload: dict = {"db": str(db), "skipped": "busy"}
+        if counts is not None:
+            payload["orphans"] = counts
+        say(json.dumps(payload, indent=2))
+    else:
+        say("sweep-orphans: skipped, database busy (a writer held it); will retry next run")
+    return 0
+
+
+def _sweep_failed(args, db: Path, message: str) -> int:
+    """A real failure: stderr for humans, a JSON error for --json callers."""
+    warn(f"sweep-orphans FAILED: {message}")
+    if args.json:
+        say(json.dumps({"db": str(db), "error": message}, indent=2))
+    return 1
 
 
 def cmd_sweep_orphans(args) -> int:
@@ -1251,10 +1542,34 @@ def cmd_sweep_orphans(args) -> int:
     if not db.exists():
         warn(f"sweep-orphans FAILED: no database at {db}")
         return 1
-    con = connect_readonly(db)
     try:
-        counts = orphan_counts(con)
-        skipped_vec = _unreadable_vec_tables(con)
+        # A short probe: a write lock that blocks even a read cannot be waited
+        # out usefully here, and nothing has been written yet. Busy is a skip.
+        con = connect_readonly(db, timeout=0)
+    except sqlite3.Error as exc:
+        if isinstance(exc, sqlite3.OperationalError) and is_lock_error(exc):
+            return _sweep_busy(args, db)
+        return _sweep_failed(args, db, str(exc))
+    tables: set[str] = set()
+    counts: dict[str, int] = {}
+    skipped_vec: list[str] = []
+    try:
+        try:
+            # One read transaction: the schema probe, the counts and the vec
+            # check must see the same snapshot, or a migration in between
+            # turns "table vanished" into a silently clean report.
+            con.execute("BEGIN")
+            # Strict on purpose: ``_tables`` answers an empty set for a
+            # schema it could not read, which made an exclusively locked
+            # store look clean. "No tables" and "unreadable" differ.
+            tables = _tables_strict(con)
+            counts = orphan_counts(con, tables, strict=True)
+            skipped_vec = _unreadable_vec_tables(con, tables)
+            con.execute("COMMIT")
+        except sqlite3.Error as exc:
+            if isinstance(exc, sqlite3.OperationalError) and is_lock_error(exc):
+                return _sweep_busy(args, db)
+            return _sweep_failed(args, db, str(exc))
     finally:
         con.close()
     if skipped_vec and not os.environ.get("MNEMOSYNE_SWEEP_REEXEC"):
@@ -1275,16 +1590,17 @@ def cmd_sweep_orphans(args) -> int:
             try:
                 con.execute("PRAGMA busy_timeout=30000")
                 con.execute("BEGIN IMMEDIATE")
-                deleted = _delete_orphans(con)
+                # Fresh schema inside the transaction: the read above may be
+                # stale if the engine migrated meanwhile, and a failed read
+                # here must surface instead of looking like "no tables".
+                deleted = _delete_orphans(con, _tables_strict(con))
                 con.execute("COMMIT")
             finally:
                 con.close()
-        except sqlite3.OperationalError as exc:
-            if "locked" in str(exc).lower() or "busy" in str(exc).lower():
-                say("sweep-orphans: skipped, database busy (a writer held it); will retry next run")
-                return 0
-            warn(f"sweep-orphans FAILED: {exc}")
-            return 1
+        except sqlite3.Error as exc:
+            if isinstance(exc, sqlite3.OperationalError) and is_lock_error(exc):
+                return _sweep_busy(args, db, counts)
+            return _sweep_failed(args, db, str(exc))
     if skipped_vec:
         warn(
             "sweep-orphans FAILED: cannot inspect or clean vec0 table(s) "

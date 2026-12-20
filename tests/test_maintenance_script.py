@@ -12,8 +12,11 @@ import os
 import pathlib
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
+import textwrap
+import time
 
 import pytest
 import support
@@ -42,6 +45,43 @@ def run(*args: str, env: dict | None = None) -> subprocess.CompletedProcess:
         check=False,
         env={**os.environ, **(env or {})},
     )
+
+
+def load_module():
+    """Import the maintenance script in-process for helper-level tests."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("mnemosyne_maintain", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def hold_exclusive(db: pathlib.Path) -> subprocess.Popen:
+    """Take a real EXCLUSIVE lock in another process; return once it holds it."""
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sqlite3, sys, time\n"
+            "con = sqlite3.connect(sys.argv[1], isolation_level=None, timeout=30)\n"
+            "con.execute('BEGIN EXCLUSIVE')\n"
+            "print('locked', flush=True)\n"
+            "time.sleep(60)\n",
+            str(db),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert holder.stdout is not None
+    assert holder.stdout.readline().strip() == "locked"
+    return holder
+
+
+def stop(holder: subprocess.Popen) -> None:
+    holder.kill()
+    holder.wait(timeout=10)
 
 
 def test_verify_ok_is_silent(tmp_path):
@@ -103,6 +143,84 @@ def test_backup_retention_keeps_newest_and_touches_nothing_else(tmp_path):
     remaining = [p for p in backups.iterdir() if p.name.startswith("mnemosyne-")]
     assert len(remaining) == 2
     assert keep.exists(), "pruning must only ever remove snapshots this tool wrote"
+    for path in remaining:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            assert con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            assert con.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 5
+        finally:
+            con.close()
+
+
+def test_backup_prune_does_not_count_an_interrupted_placeholder(tmp_path):
+    """A killed backup leaves an empty .db reservation and a .partial.
+
+    Retention must not treat the empty reservation as a real snapshot: doing
+    so would evict a complete backup to keep a file with no data in it.
+    """
+    db = make_db(tmp_path / "mnemosyne.db", rows=5)
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    real = backups / "mnemosyne-20200101T000000Z.db"
+    make_db(real, rows=1)
+    os.utime(real, (1_000_000_000, 1_000_000_000))
+    placeholder = backups / "mnemosyne-20990101T000000Z.db"
+    placeholder.touch()
+    partial = backups / "mnemosyne-20990101T000000Z.db.partial"
+    partial.write_bytes(b"interrupted snapshot")
+
+    result = run("backup", "--db-path", str(db), "--backup-dir", str(backups), "--keep", "2")
+    assert result.returncode == 0, result.stderr
+    assert real.exists(), "an interrupted placeholder must not evict a real snapshot"
+    assert placeholder.exists(), "pruning must not delete a file it did not complete"
+    assert partial.exists(), "pruning must never touch partial files"
+
+
+def test_backup_prune_skips_unproven_files_and_keeps_real_snapshots(tmp_path):
+    """Retention deletes only files it can prove are finished snapshots.
+
+    Every unproven file is newer than the real backups, so counting any of
+    them would evict a real snapshot. None of them may be deleted either:
+    an empty reservation, a header-only fragment, a symlink and a database
+    with a hot sidecar are all "unknown", not "ours to remove".
+    """
+    db = make_db(tmp_path / "mnemosyne.db", rows=5)
+    backups = tmp_path / "backups"
+    backups.mkdir()
+
+    real = []
+    for stamp in ("20200101T000000Z", "20200102T000000Z"):
+        path = backups / f"mnemosyne-{stamp}.db"
+        make_db(path, rows=1)
+        os.utime(path, (1_000_000_000, 1_000_000_000))
+        real.append(path)
+
+    empty = backups / "mnemosyne-20990101T000000Z.db"
+    empty.touch()
+    header_only = backups / "mnemosyne-20990102T000000Z.db"
+    header_only.write_bytes(b"SQLite format 3\x00")
+    truncated = backups / "mnemosyne-20990103T000000Z.db"
+    header = bytearray(b"SQLite format 3\x00" + b"\x00" * 84)
+    header[16:18] = (4096).to_bytes(2, "big")  # one page is declared, none is present
+    truncated.write_bytes(bytes(header) + b"\x00" * 924)
+    outside = tmp_path / "outside.db"
+    make_db(outside, rows=1)
+    symlink = backups / "mnemosyne-20990104T000000Z.db"
+    symlink.symlink_to(outside)
+    hot_wal = backups / "mnemosyne-20990105T000000Z.db"
+    make_db(hot_wal, rows=1)
+    (backups / "mnemosyne-20990105T000000Z.db-wal").write_bytes(b"uncheckpointed frames")
+    hot_journal = backups / "mnemosyne-20990106T000000Z.db"
+    make_db(hot_journal, rows=1)
+    (backups / "mnemosyne-20990106T000000Z.db-journal").write_bytes(b"hot journal")
+
+    result = run("backup", "--db-path", str(db), "--backup-dir", str(backups), "--keep", "3")
+    assert result.returncode == 0, result.stderr
+    for path in real:
+        assert path.exists(), f"a real snapshot was pruned to keep an unproven file: {path}"
+    assert outside.exists(), "pruning a symlink must never reach its target"
+    for path in (empty, header_only, truncated, symlink, hot_wal, hot_journal):
+        assert path.exists(), f"retention must leave unproven leftovers alone: {path.name}"
 
 
 def test_same_second_snapshots_do_not_overwrite(tmp_path):
@@ -117,6 +235,161 @@ def test_same_second_snapshots_do_not_overwrite(tmp_path):
     assert len(set(made)) == 3
     for name in made:
         assert name.endswith(".db") and ".partial" not in name
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file permissions only")
+def test_backup_snapshot_is_owner_only(tmp_path):
+    """A snapshot can hold memory contents: mode 0600 from creation to rename."""
+    db = make_db(tmp_path / "mnemosyne.db", rows=5)
+    backups = tmp_path / "backups"
+    result = run("backup", "--db-path", str(db), "--backup-dir", str(backups))
+    assert result.returncode == 0, result.stderr
+    (snapshot,) = list(backups.glob("mnemosyne-*.db"))
+    assert stat.S_IMODE(snapshot.stat().st_mode) == 0o600
+
+
+def test_backup_fails_loudly_and_fast_under_an_exclusive_lock(tmp_path):
+    """A real writer lock is a failure for backup, not an unbounded wait.
+
+    ``Connection.backup`` retries SQLITE_BUSY forever on its own; the run is
+    wrapped in a subprocess timeout so a regression fails instead of hanging.
+    """
+    db = make_db(tmp_path / "mnemosyne.db", rows=50)
+    backups = tmp_path / "bk"
+    holder = hold_exclusive(db)
+    try:
+        started = time.monotonic()
+        result = run("backup", "--db-path", str(db), "--backup-dir", str(backups))
+        elapsed = time.monotonic() - started
+    finally:
+        stop(holder)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "database is locked" in result.stderr
+    assert elapsed < 15, f"backup waited {elapsed:.1f}s under a lock instead of failing"
+    assert not list(backups.glob("mnemosyne-*.db")), "a failed backup leaves no reservation"
+
+
+def test_write_snapshot_real_lock_is_bounded_by_the_busy_budget(tmp_path):
+    """The internal backup retry must end at the deadline, not hang forever."""
+    db = make_db(tmp_path / "mnemosyne.db", rows=50)
+    backups = tmp_path / "bk"
+    holder = hold_exclusive(db)
+    code = textwrap.dedent(
+        f"""
+        import importlib.util, pathlib, sqlite3, time
+        spec = importlib.util.spec_from_file_location("mm", {str(SCRIPT)!r})
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        final = module.unique_path(pathlib.Path({str(backups)!r}) / "mnemosyne-x.db")
+        started = time.monotonic()
+        try:
+            module.write_snapshot(
+                pathlib.Path({str(db)!r}), final, busy_wait=1.0, timeout=1.0
+            )
+        except sqlite3.OperationalError as exc:
+            print("raised", exc, f"{{time.monotonic() - started:.2f}}")
+        else:
+            print("NO ERROR")
+        """
+    )
+    try:
+        out = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=15
+        )
+    finally:
+        stop(holder)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.startswith("raised database is locked"), out.stdout
+    assert float(out.stdout.split()[-1]) < 10
+
+
+def test_backup_prune_keeps_a_genuine_snapshot_over_a_whole_page_truncation(tmp_path):
+    """A copy cut at a page boundary still has a valid header.
+
+    Retention must compare the declared page count with the real length: a
+    truncated file that claims to be complete used to count as a snapshot and
+    evict the only genuine backup when keep=1.
+    """
+    db = make_db(tmp_path / "mnemosyne.db", rows=5)
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    source = make_db(tmp_path / "source.db", rows=300)
+    blob = source.read_bytes()
+    page_size = int.from_bytes(blob[16:18], "big")
+    page_size = 65536 if page_size == 1 else page_size
+    truncated = backups / "mnemosyne-20990101T000000Z.db"
+    truncated.write_bytes(blob[: 2 * page_size])
+    future = time.time() + 3600
+    os.utime(truncated, (future, future))
+
+    result = run("backup", "--db-path", str(db), "--backup-dir", str(backups), "--keep", "1")
+    assert result.returncode == 0, result.stderr
+    made = [path for path in backups.glob("mnemosyne-*.db") if path != truncated]
+    assert len(made) == 1, "the truncated file evicted the genuine backup"
+    con = sqlite3.connect(f"file:{made[0]}?mode=ro", uri=True)
+    try:
+        assert con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        con.close()
+    assert truncated.exists(), "an unproven file is left alone, never deleted"
+
+
+def test_complete_snapshot_requires_a_trustworthy_header(tmp_path):
+    module = load_module()
+    source = make_db(tmp_path / "source.db", rows=300)
+    data = bytearray(source.read_bytes())
+    page_size = int.from_bytes(data[16:18], "big")
+    page_size = 65536 if page_size == 1 else page_size
+    assert module._is_complete_snapshot(source)
+
+    truncated = tmp_path / "truncated.db"
+    truncated.write_bytes(bytes(data[: 2 * page_size]))
+    assert not module._is_complete_snapshot(truncated), "whole pages are not a whole database"
+
+    stale = bytearray(data)
+    stale[92:96] = (int.from_bytes(stale[92:96], "big") + 1).to_bytes(4, "big")
+    (tmp_path / "stale.db").write_bytes(bytes(stale))
+    assert not module._is_complete_snapshot(tmp_path / "stale.db"), (
+        "an in-header page count is only valid when its counters agree"
+    )
+
+
+def test_write_snapshot_leaves_third_party_partial_and_sidecars_alone(tmp_path, monkeypatch):
+    """Cleanup is scoped to this run's randomized temp file."""
+    module = load_module()
+    db = make_db(tmp_path / "mnemosyne.db", rows=5)
+    final = module.unique_path(tmp_path / "bk" / "mnemosyne-20200101T000000Z.db")
+    legacy_partial = final.with_name(final.name + ".partial")
+    legacy_partial.write_bytes(b"another run's partial")
+    sidecars = [final.with_name(final.name + suffix) for suffix in ("-wal", "-shm", "-journal")]
+    for sidecar in sidecars:
+        sidecar.write_bytes(b"not this tool's")
+
+    def broken(source, dest, *, timeout=30, deadline=None):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(module, "snapshot", broken)
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        module.write_snapshot(db, final)
+    assert legacy_partial.read_bytes() == b"another run's partial"
+    for sidecar in sidecars:
+        assert sidecar.exists(), f"cleanup must not remove an unrelated {sidecar.name}"
+    assert not final.exists(), "only this run's empty reservation is removed"
+    assert not list(final.parent.glob(".*.partial"))
+
+
+def test_write_snapshot_ignores_a_third_party_partial_on_success(tmp_path):
+    module = load_module()
+    db = make_db(tmp_path / "mnemosyne.db", rows=5)
+    final = module.unique_path(tmp_path / "bk" / "mnemosyne-20200101T000000Z.db")
+    legacy_partial = final.with_name(final.name + ".partial")
+    legacy_partial.write_bytes(b"another run's partial")
+
+    ok, result = module.write_snapshot(db, final)
+    assert (ok, result) == (True, "ok")
+    assert legacy_partial.read_bytes() == b"another run's partial"
+    assert final.stat().st_size > 0
+    assert not list(final.parent.glob(".*.partial"))
 
 
 def test_compact_skips_below_threshold_silently(tmp_path):
@@ -149,6 +422,133 @@ def test_compact_force_reclaims_space_and_keeps_integrity(tmp_path):
         assert con.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 1000
     finally:
         con.close()
+
+
+def test_compact_skips_an_exclusively_locked_database(tmp_path):
+    """Busy is a documented skip (exit 0), including the first stats read.
+
+    The holder takes a real EXCLUSIVE lock in another process. compact must
+    not wait out a busy timeout and must not write a checkpoint while the
+    database is unreadable.
+    """
+    db = make_db(tmp_path / "mnemosyne.db", rows=50)
+    backups = tmp_path / "bk"
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sqlite3, sys, time\n"
+            "con = sqlite3.connect(sys.argv[1], isolation_level=None, timeout=30)\n"
+            "con.execute('BEGIN EXCLUSIVE')\n"
+            "print('locked', flush=True)\n"
+            "time.sleep(60)\n",
+            str(db),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "locked"
+        started = time.monotonic()
+        result = run("compact", "--db-path", str(db), "--backup-dir", str(backups), "--force")
+        elapsed = time.monotonic() - started
+    finally:
+        holder.kill()
+        holder.wait(timeout=10)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "skipped, database busy" in result.stdout
+    assert elapsed < 15, f"busy detection waited {elapsed:.1f}s instead of skipping"
+    assert not list(backups.glob("*-precompact.db")), "a busy database must not get a checkpoint"
+
+
+def test_checkpoint_snapshot_retries_a_busy_database(tmp_path, monkeypatch):
+    """A writer can grab the database between the stats probe and the backup."""
+    module = load_module()
+    db = make_db(tmp_path / "mnemosyne.db", rows=5)
+    final = module.unique_path(tmp_path / "bk" / "mnemosyne-20200101T000000Z-precompact.db")
+    real_snapshot = module.snapshot
+    attempts = []
+
+    def busy_then_ok(source, dest, *, timeout=30, deadline=None):
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise sqlite3.OperationalError("database is locked")
+        return real_snapshot(source, dest, timeout=timeout)
+
+    monkeypatch.setattr(module, "snapshot", busy_then_ok)
+    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    ok, result = module.write_snapshot(db, final, busy_wait=10)
+    assert (ok, result) == (True, "ok")
+    assert len(attempts) == 3
+    assert final.stat().st_size > 0
+    assert not list(final.parent.glob(".*.partial")), "temp snapshots are cleaned up"
+
+
+def test_checkpoint_snapshot_gives_up_busy_at_the_deadline(tmp_path, monkeypatch):
+    module = load_module()
+    db = make_db(tmp_path / "mnemosyne.db", rows=5)
+    final = module.unique_path(tmp_path / "bk" / "mnemosyne-20200101T000000Z-precompact.db")
+
+    def always_busy(source, dest, *, timeout=30, deadline=None):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(module, "snapshot", always_busy)
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        module.write_snapshot(db, final, busy_wait=0)
+    assert not final.exists(), "a busy checkpoint must not leave a .db placeholder"
+    assert not list(final.parent.glob(".*.partial"))
+
+
+def test_checkpoint_snapshot_does_not_retry_a_real_error(tmp_path, monkeypatch):
+    module = load_module()
+    db = make_db(tmp_path / "mnemosyne.db", rows=5)
+    final = module.unique_path(tmp_path / "bk" / "mnemosyne-20200101T000000Z-precompact.db")
+    attempts = []
+
+    def broken(source, dest, *, timeout=30, deadline=None):
+        attempts.append(1)
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(module, "snapshot", broken)
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        module.write_snapshot(db, final, busy_wait=10)
+    assert len(attempts) == 1, "only a lock/busy error is worth retrying"
+    assert not final.exists()
+
+
+def test_compact_skips_when_the_checkpoint_is_busy(tmp_path, monkeypatch):
+    module = load_module()
+    db = make_db(tmp_path / "mnemosyne.db", rows=50)
+    backups = tmp_path / "bk"
+    args = module.build_parser().parse_args(
+        ["compact", "--db-path", str(db), "--backup-dir", str(backups), "--force"]
+    )
+
+    def always_busy(source, dest, *, timeout=30, deadline=None):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(module, "snapshot", always_busy)
+    monkeypatch.setattr(module, "CHECKPOINT_BUSY_WAIT", 0.0)
+    assert module.cmd_compact(args) == 0
+    assert not list(backups.glob("*-precompact.db"))
+
+
+def test_compact_reports_a_checkpoint_error_loudly(tmp_path, monkeypatch, capsys):
+    module = load_module()
+    db = make_db(tmp_path / "mnemosyne.db", rows=50)
+    backups = tmp_path / "bk"
+    args = module.build_parser().parse_args(
+        ["compact", "--db-path", str(db), "--backup-dir", str(backups), "--force"]
+    )
+
+    def broken(source, dest, *, timeout=30, deadline=None):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(module, "snapshot", broken)
+    assert module.cmd_compact(args) == 1
+    assert "ABORTED" in capsys.readouterr().err
+    assert not list(backups.glob("*-precompact.db"))
 
 
 def test_engine_commands_refuse_a_non_standard_filename(tmp_path):
@@ -711,6 +1111,150 @@ def test_sweep_orphans_refuses_a_missing_database(tmp_path):
     assert result.returncode == 1
     assert "no database" in result.stderr
     assert not missing.exists()
+
+
+def test_sweep_orphans_skips_an_exclusively_locked_database(tmp_path):
+    """A held lock is a skip with JSON, never a clean-looking report.
+
+    The schema read used to swallow SQLite errors, so an exclusively locked
+    store produced ``orphans: {}`` and exit 0. It must be distinguishable
+    from a store with no orphans, fast, and must not claim zero orphans.
+    """
+    db = make_db(tmp_path / "mnemosyne.db", rows=5)
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sqlite3, sys, time\n"
+            "con = sqlite3.connect(sys.argv[1], isolation_level=None, timeout=30)\n"
+            "con.execute('BEGIN EXCLUSIVE')\n"
+            "print('locked', flush=True)\n"
+            "time.sleep(60)\n",
+            str(db),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "locked"
+        started = time.monotonic()
+        result = run("sweep-orphans", "--db-path", str(db), "--json")
+        elapsed = time.monotonic() - started
+    finally:
+        holder.kill()
+        holder.wait(timeout=10)
+    assert result.returncode == 0, result.stdout + result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["skipped"] == "busy"
+    assert "orphans" not in payload, "a read that never ran must not claim zero orphans"
+    assert "FAILED" not in result.stderr
+    assert elapsed < 15, f"busy detection waited {elapsed:.1f}s instead of skipping"
+
+
+def test_sweep_orphans_reports_an_unreadable_store_in_json(tmp_path):
+    """A real error is loud and machine-readable, unlike an empty store."""
+    db = tmp_path / "mnemosyne.db"
+    db.write_bytes(b"this file is not a SQLite database" * 10)
+    result = run("sweep-orphans", "--db-path", str(db), "--json")
+    assert result.returncode == 1
+    payload = json.loads(result.stdout)
+    assert payload["error"]
+    assert "FAILED" in result.stderr
+
+
+def _corrupt_store_pages(path: pathlib.Path) -> None:
+    """Corrupt every page after the schema page: tables unreadable, schema intact."""
+    con = sqlite3.connect(path)
+    try:
+        page_size = con.execute("PRAGMA page_size").fetchone()[0]
+    finally:
+        con.close()
+    data = bytearray(path.read_bytes())
+    data[page_size:] = b"\xff" * (len(data) - page_size)
+    path.write_bytes(bytes(data))
+
+
+def test_sweep_orphans_fails_loudly_when_a_count_cannot_run(tmp_path):
+    """A readable schema with an unreadable table is not "no orphans".
+
+    ``_count``/``_orphan_rowids`` answer None/[] on error so telemetry can
+    degrade; the sweep path used the same calls and reported a corrupt store
+    as clean with exit 0. It must fail instead.
+    """
+    db = make_engine_db(tmp_path / "mnemosyne.db", embedded=200, consolidated=200)
+    _corrupt_store_pages(db)
+
+    result = run("sweep-orphans", "--db-path", str(db), "--dry-run", "--json")
+    assert result.returncode == 1, result.stdout + result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["error"]
+    assert "orphans" not in payload, "a read that failed must not claim zero orphans"
+    assert "FAILED" in result.stderr
+
+    plain = run("sweep-orphans", "--db-path", str(db), "--dry-run")
+    assert plain.returncode == 1
+    assert "FAILED" in plain.stderr
+
+
+@pytest.mark.parametrize(
+    ("message", "error", "expected_rc", "expected_key"),
+    [
+        ("database is locked", sqlite3.OperationalError, 0, "skipped"),
+        ("database disk image is malformed", sqlite3.DatabaseError, 1, "error"),
+    ],
+)
+def test_sweep_count_errors_map_to_busy_or_failure(
+    tmp_path, monkeypatch, capsys, message, error, expected_rc, expected_key
+):
+    module = load_module()
+    db = make_engine_db(tmp_path / "mnemosyne.db", embedded=2, consolidated=2)
+
+    def broken_count(con, sql, params=()):
+        raise error(message)
+
+    monkeypatch.setattr(module, "_count_strict", broken_count)
+    args = module.build_parser().parse_args(
+        ["sweep-orphans", "--db-path", str(db), "--dry-run", "--json"]
+    )
+    assert module.cmd_sweep_orphans(args) == expected_rc
+    payload = json.loads(capsys.readouterr().out)
+    assert payload[expected_key], payload
+
+
+def test_sweep_reads_schema_and_counts_in_one_transaction(tmp_path, monkeypatch):
+    """A migration between the probe and the counts must not split the view."""
+    module = load_module()
+    db = make_engine_db(tmp_path / "mnemosyne.db", embedded=2, consolidated=2)
+    args = module.build_parser().parse_args(["sweep-orphans", "--db-path", str(db), "--dry-run"])
+    real_tables = module._tables_strict
+    real_count = module._count_strict
+    seen: list[bool] = []
+
+    def tables(con):
+        seen.append(con.in_transaction)
+        return real_tables(con)
+
+    def count(con, sql, params=()):
+        seen.append(con.in_transaction)
+        return real_count(con, sql, params)
+
+    monkeypatch.setattr(module, "_tables_strict", tables)
+    monkeypatch.setattr(module, "_count_strict", count)
+    assert module.cmd_sweep_orphans(args) == 0
+    assert seen and all(seen), "schema probe and counts must share one read transaction"
+
+
+def test_orphan_rowids_swallows_by_default_and_raises_when_strict():
+    module = load_module()
+    con = sqlite3.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE working_memory (id TEXT)")
+        assert module._orphan_rowids(con, "vec_absent", "working_memory") == []
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            module._orphan_rowids(con, "vec_absent", "working_memory", strict=True)
+    finally:
+        con.close()
 
 
 def test_episodic_coverage_comes_from_vec_episodes_when_loadable(tmp_path):

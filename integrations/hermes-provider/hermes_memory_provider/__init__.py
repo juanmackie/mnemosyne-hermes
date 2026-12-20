@@ -148,28 +148,93 @@ def _write_approval_enabled() -> bool:
         return False
 
 
-def _stage_pending_write(payload: Dict[str, Any]) -> str:
-    """Stage a write to the pending store and return the record ID."""
-    from hermes_constants import get_hermes_home
+def _pending_record(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Build one pending record without writing it.
+
+    Split from the write so a batch can build every record first: a bad
+    payload then stages nothing instead of leaving orphaned files behind.
+    """
     pid = uuid.uuid4().hex[:8]
-    pending_dir = get_hermes_home() / "pending" / "memory"
-    # LOCAL PATCH: P74 memory content is staged owner-only, like the P17
-    # checkpoint; the default umask made these records world-readable.
-    pending_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # LOCAL PATCH: P80 a staged record is persistent storage on disk, so the
+    # same capture policy applies before it is written; the caller's payload
+    # dict is copied, not changed.
+    staged_payload = dict(payload)
+    if isinstance(staged_payload.get("content"), str):
+        staged_payload["content"] = _redact_capture_text(staged_payload["content"])
+    if staged_payload.get("metadata") is not None:
+        staged_payload["metadata"] = _redact_capture_metadata(staged_payload["metadata"])
+    content = staged_payload.get("content")
     record = {
         "id": pid,
         "subsystem": "memory",
         "provider": "mnemosyne",
-        "tool": payload.get("tool", "mnemosyne_remember"),
-        "payload": payload,
-        "summary": payload.get("content", "")[:200],
+        "tool": staged_payload.get("tool", "mnemosyne_remember"),
+        "payload": staged_payload,
+        # A non-string content (an update with only importance) has no preview.
+        "summary": content[:200] if isinstance(content, str) else "",
         "created_at": time.time(),
     }
-    record_path = pending_dir / f"{pid}.json"
+    # Validate serializability now: a batch builds every record before writing
+    # any, so an unserializable payload must fail here, not after half a write.
+    json.dumps(record, indent=2)
+    return record
+
+
+# LOCAL PATCH: P81 one path derivation for staging and its rollback.
+def _pending_record_path(record_id: str) -> Path:
+    """Path of one staged pending record."""
+    from hermes_constants import get_hermes_home
+    return get_hermes_home() / "pending" / "memory" / f"{record_id}.json"
+
+
+def _write_pending_record(record: Dict[str, Any]) -> str:
+    """Write one already-built record owner-only and return its id."""
+    from hermes_constants import get_hermes_home
+    pending_dir = get_hermes_home() / "pending" / "memory"
+    # LOCAL PATCH: P74 memory content is staged owner-only, like the P17
+    # checkpoint; the default umask made these records world-readable.
+    pending_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    record_path = pending_dir / f"{record['id']}.json"
+    # Serialize before opening the file: an unserializable payload must not
+    # leave a partial record behind.
+    text = json.dumps(record, indent=2)
     fd = os.open(record_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, indent=2))
-    return pid
+        handle.write(text)
+    return record["id"]
+
+
+def _stage_pending_batch(operations: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Stage a validated batch; build every record before writing any."""
+    records = [
+        _pending_record({
+            **dict(op.get("payload") or {}),
+            "tool": "mnemosyne_batch",
+            "action": op.get("action", ""),
+        })
+        for op in operations
+    ]
+    staged = []
+    try:
+        for record in records:
+            payload = record["payload"]
+            staged.append({
+                "pending_id": _write_pending_record(record),
+                "action": payload.get("action", ""),
+                "memory_id": payload.get("memory_id"),
+            })
+    except BaseException:
+        # LOCAL PATCH: P81 a batch is all-or-nothing. A mid-batch failure must
+        # not leave the earlier records staged for an approval nobody sees.
+        for item in staged:
+            _pending_record_path(item["pending_id"]).unlink(missing_ok=True)
+        raise
+    return staged
+
+
+def _stage_pending_write(payload: Dict[str, Any]) -> str:
+    """Stage a write to the pending store and return the record ID."""
+    return _write_pending_record(_pending_record(payload))
 # LOCAL PATCH (T7): only expose the repo sibling directory on sys.path when it
 # actually holds the sibling package. When this provider is COPIED (not
 # symlinked) into $HERMES_HOME/plugins/mnemosyne, `.parent.parent` is the
@@ -665,6 +730,155 @@ def _parse_metadata(metadata: Any) -> Optional[Any]:
             return None
         return decoded
     return None
+
+
+# LOCAL PATCH: P80 reuse the engine's capture policy at the provider-owned
+# write boundaries instead of defining a second credential pattern set.
+def _capture_helpers() -> Optional[Tuple[Any, Any, Any]]:
+    """Return the engine's capture policy, or None when it is unavailable.
+
+    The policy is the engine's own module-level functions (the lowest shared
+    ingest boundary already redacts there), not a second copy, so the
+    provider and the store cannot drift. Absence is not cached: an engine can
+    become importable later in the same process.
+    """
+    try:
+        from mnemosyne.core import beam as beam_module
+        return (
+            beam_module._redact_capture_secrets,
+            beam_module._redact_capture_metadata,
+            beam_module._capture_has_credential,
+        )
+    except (ImportError, AttributeError):
+        return None
+
+
+def _engine_secret_detector() -> Optional[Callable[[str], List[str]]]:
+    """Return the engine's upstream credential detector, or None.
+
+    ``mnemosyne.core.filters`` ships with the engine itself, so an unpatched
+    engine still has a recognizable-credential policy even when the capture
+    helper is absent.
+    """
+    try:
+        from mnemosyne.core.filters import detect_secrets
+    except ImportError:
+        return None
+    return detect_secrets
+
+
+def _fallback_capture_text(value: str) -> str:
+    """Fail-closed policy when the engine's capture helper is unavailable.
+
+    An unpatched engine still ships its own credential detector, so a match
+    replaces the value: this path has no span policy to keep the prose around
+    it. With no engine at all nothing can recognize a credential, so non-empty
+    text is replaced rather than persisted verbatim. An absent helper must not
+    become a silent plaintext write.
+    """
+    detector = _engine_secret_detector()
+    if detector is None:
+        return "[REDACTED]" if value else value
+    return "[REDACTED]" if detector(value) else value
+
+
+def _redact_capture_text(value: str) -> str:
+    """Apply the engine's capture policy at one provider write boundary."""
+    helpers = _capture_helpers()
+    if helpers is None:
+        return _fallback_capture_text(value)
+    return helpers[0](value)
+
+
+def _redact_capture_metadata(value: Any) -> Any:
+    """Redact credential-shaped strings inside metadata without mutating it.
+
+    Non-string keys and non-string values are preserved; a string key that
+    carries a credential is redacted rather than persisted. Containers are
+    rebuilt.
+    """
+    helpers = _capture_helpers()
+    if helpers is not None:
+        return helpers[1](value)
+    if isinstance(value, str):
+        return _fallback_capture_text(value)
+    if isinstance(value, dict):
+        # LOCAL PATCH: P81 two distinct credential-bearing keys redact to the
+        # same text; a plain comprehension silently dropped one entry.
+        # Disambiguate with a suffix that is not already a key of the source or
+        # the result.
+        redacted: Dict[Any, Any] = {}
+        for key, item in value.items():
+            new_key = _redact_capture_key(key) if isinstance(key, str) else key
+            if new_key in redacted:
+                suffix = 2
+                while True:
+                    candidate = (
+                        f"{new_key[:-1]}_{suffix}]"
+                        if new_key.endswith("]")
+                        else f"{new_key}_{suffix}"
+                    )
+                    if candidate not in redacted and candidate not in value:
+                        break
+                    suffix += 1
+                new_key = candidate
+            # A string key is an identifier, but it is still persisted: a
+            # credential-bearing key is replaced, never written raw. Without a
+            # detector nothing can be recognized, so structural keys stay while
+            # every value is still handled below (a bare venv keeps its schema).
+            redacted[new_key] = _redact_capture_metadata(item)
+        return redacted
+    if isinstance(value, list):
+        return [_redact_capture_metadata(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_capture_metadata(item) for item in value)
+    return value
+
+
+def _capture_has_credential(value: str) -> bool:
+    """True when *value* carries a recognizable credential.
+
+    Structural fields use this to refuse a write: replacing the value would
+    collapse different identifiers onto the same stored text.
+    """
+    helpers = _capture_helpers()
+    if helpers is not None:
+        return bool(helpers[2](value))
+    detector = _engine_secret_detector()
+    if detector is None:
+        # No policy is available, so nothing can be proven safe. Refuse.
+        return bool(value)
+    return bool(detector(value))
+
+
+def _redact_capture_key(key: str) -> str:
+    """Redact a metadata key that carries a recognizable credential.
+
+    Keys are structural, so they are kept unless the engine's own detector
+    names them. With no detector there is no evidence to act on; the values
+    are still redacted by the caller.
+    """
+    detector = _engine_secret_detector()
+    if detector is None:
+        return key
+    return "[REDACTED]" if detector(key) else key
+
+
+def _redact_batch_results(results: Any) -> Any:
+    """Redact the content the engine echoes back in batch operation results.
+
+    The engine stores redacted text but its result preview is built from the
+    caller's input, so returning it unchanged would hand the credential back
+    in the tool reply of a write that was safely stored.
+    """
+    if not isinstance(results, list):
+        return results
+    redacted = []
+    for item in results:
+        if isinstance(item, dict) and isinstance(item.get("content_preview"), str):
+            item = {**item, "content_preview": _redact_capture_text(item["content_preview"])}
+        redacted.append(item)
+    return redacted
 
 
 def _lesson_provenance(metadata: Any) -> Optional[Dict[str, Any]]:
@@ -4660,7 +4874,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             return json.dumps({
                 "status": "staged",
                 "pending_id": pid,
-                "content_preview": content[:100],
+                "content_preview": _redact_capture_text(content)[:100],
                 "message": "Write staged for approval. Use mnemosyne_apply_pending to commit.",
             })
 
@@ -4684,17 +4898,23 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             bank="global" if scope == "global" else "private",
             scope=scope, source_tool="mnemosyne_remember",
             metadata={
-                "source_type": str(source)[:128],
-                **({"source_id": _source_ref["message_id"]} if _source_ref else {}),
+                # LOCAL PATCH: P81 the audit log is persistent too: a credential
+                # in the source or the source reference is not written raw.
+                "source_type": _redact_capture_metadata(str(source))[:128],
+                **(
+                    {"source_id": _redact_capture_metadata(_source_ref["message_id"])}
+                    if _source_ref
+                    else {}
+                ),
             },
         )
         return json.dumps({
             "status": "stored",
             "memory_id": memory_id,
-            "content_preview": content[:100],
+            "content_preview": _redact_capture_text(content)[:100],
             "extract_entities": extract_entities,
             "extract": extract,
-            "metadata": metadata,
+            "metadata": _redact_capture_metadata(metadata),
             "veracity": veracity,
         })
 
@@ -4728,28 +4948,16 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
 
         # Write-approval gate: stage each operation individually.
         if _write_approval_enabled():
-            staged = []
-            for op in normalized:
-                payload = op.get("payload", {})
-                pid = _stage_pending_write({
-                    "tool": "mnemosyne_batch",
-                    "action": op.get("action", ""),
-                    "content": payload.get("content", ""),
-                    "importance": payload.get("importance", 0.5),
-                    "source": payload.get("source", "user"),
-                    "scope": payload.get("scope", self._default_scope),
-                    "metadata": payload.get("metadata"),
-                    "veracity": payload.get("veracity"),
-                })
-                staged.append(pid)
+            staged = _stage_pending_batch(normalized)
             return json.dumps({
                 "status": "staged",
-                "pending_ids": staged,
+                "pending_ids": [item["pending_id"] for item in staged],
+                "operations": staged,
                 "count": len(staged),
                 "message": f"{len(staged)} writes staged for approval. Use mnemosyne_apply_pending to commit.",
             })
 
-        return json.dumps(apply_beam_batch(
+        result = apply_beam_batch(
             self._beam,
             normalized,
             default_scope=self._default_scope,
@@ -4757,7 +4965,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
             remember_source_tool="mnemosyne_batch",
             audit_event=self._audit_event,
             extract_defaults_global=False,
-        ))
+        )
+        # The engine stored redacted text; its preview echoes the input.
+        result["results"] = _redact_batch_results(result.get("results"))
+        return json.dumps(result)
 
     def _handle_recall(self, args: Dict[str, Any]) -> str:
         query = args.get("query", "")
@@ -5060,7 +5271,57 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 for label in labels
             )
         ]
+        # LOCAL PATCH: P79 label evidence can match only the statement a
+        # correction replaced (its canonical name, not the correction's). The
+        # engine still ranks the newest correction first and publishes its
+        # group/rank, so keep that row in the slot the group already matched.
+        # History queries publish no correction metadata, and a group with no
+        # matched member is left to the P51 abstention.
+        if matched:
+            matched = self._keep_newest_matched_corrections(matched, results)
         return matched, True
+
+    # LOCAL PATCH: P79 keep the engine's newest correction inside a matched
+    # label group.
+    @staticmethod
+    def _keep_newest_matched_corrections(
+        matched: List[Dict[str, Any]], results: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Swap a matched group member for the group's rank-0 correction.
+
+        One slot per group changes: the oldest matched member (a predecessor
+        has no rank and sorts last). The result count, unrelated rows and the
+        rows of groups without a matched member are untouched.
+        """
+        newest: Dict[str, Dict[str, Any]] = {}
+        for row in results:
+            group = row.get("correction_group")
+            if group and row.get("correction_rank") == 0:
+                newest.setdefault(str(group), row)
+        if not newest:
+            return matched
+        kept = list(matched)
+        for group, rank_zero in newest.items():
+            # Match by row id, not object identity: the same engine row can be
+            # rebuilt into another dict between the two lists.
+            rank_zero_id = rank_zero.get("id")
+            if rank_zero_id is not None:
+                already_kept = any(row.get("id") == rank_zero_id for row in kept)
+            else:
+                already_kept = any(row is rank_zero for row in kept)
+            if already_kept:
+                continue
+            positions = [
+                index for index, row in enumerate(kept)
+                if str(row.get("correction_group") or "") == group
+            ]
+            if not positions:
+                continue
+            victim = max(
+                positions, key=lambda index: _correction_rank_key(kept[index])
+            )
+            kept[victim] = rank_zero
+        return _preserve_correction_order(kept)
 
     @staticmethod
     def _metadata_search_labels(metadata: Any) -> List[str]:
@@ -5287,7 +5548,7 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         return json.dumps({
             "status": "existing_shared" if existing_id else "stored_shared",
             "memory_id": memory_id,
-            "content_preview": surface_content[:120],
+            "content_preview": _redact_capture_text(surface_content)[:120],
             "shared_db": str(self._shared_surface_path or ""),
             "kind": kind,
             "veracity": veracity,
@@ -5386,8 +5647,15 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         action = args.get("action", "")
         bank = args.get("bank", "private")
         validator = args.get("validator") or self._agent_identity or "unknown"
+        # LOCAL PATCH: P80 both fields are persisted verbatim (row content,
+        # validation ring buffer); validator stays an identifier. Only strings
+        # are rewritten, so a non-string argument keeps its previous behavior.
         new_content = args.get("new_content", "")
+        if isinstance(new_content, str):
+            new_content = _redact_capture_text(new_content)
         note = args.get("note", "")
+        if isinstance(note, str):
+            note = _redact_capture_text(note)
 
         if not memory_id:
             return json.dumps({"error": "memory_id is required"})
@@ -5542,6 +5810,15 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         valid_from = args.get("valid_from", None) or None
         if not all([subject, predicate, obj]):
             return json.dumps({"error": "subject, predicate, and object are required"})
+        # LOCAL PATCH: P80 subject/predicate/object are identity fields, not
+        # prose. A recognizable credential is refused instead of rewritten:
+        # "[REDACTED]" would make two different identifiers the same value.
+        for field, value in (("subject", subject), ("predicate", predicate), ("object", obj)):
+            if isinstance(value, str) and _capture_has_credential(value):
+                return json.dumps({
+                    "error": f"{field} must not contain a credential",
+                    "field": field,
+                })
         valid_until = args.get("valid_until", None) or None
         source = args.get("source", "") or "inferred"
         confidence = args.get("confidence", 1.0)
@@ -5587,7 +5864,8 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
     def _handle_remember_canonical(self, args: Dict[str, Any]) -> str:
         category = (args.get("category") or "").strip()
         name = (args.get("name") or "").strip()
-        body = (args.get("body") or "").strip()
+        # LOCAL PATCH: P80 canonical slots are persistent free text.
+        body = _redact_capture_text((args.get("body") or "").strip())
         if not category or not name:
             return json.dumps({"error": "category and name are required"})
         if not body:
@@ -5687,11 +5965,50 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         card = store.model_card(owner_id, category, title=title, names=names or None)
         return json.dumps(card)
 
-    def _handle_apply_pending(self, args: Dict[str, Any]) -> str:
-        """Replay staged pending writes through the BEAM write path.
+    _PENDING_ACTIONS = ("remember", "update", "forget", "invalidate")
 
-        Calls beam.remember() directly, bypassing the write_approval
-        gate so approved records are committed without re-staging.
+    @classmethod
+    def _pending_operation(
+        cls, payload: Dict[str, Any]
+    ) -> Tuple[Optional[str], Optional[Dict[str, Any]], Optional[str]]:
+        """Return ``(action, operation, error)`` for one staged record.
+
+        A record without an action is the original remember-only format. It is
+        replayed only when it names no target: a ``memory_id`` without an
+        action is ambiguous (an old update?) and guessing would mutate a memory
+        the record does not clearly identify.
+
+        The operation is re-redacted here. The pending file is a plain file the
+        caller can rewrite, so approval must not persist text the live tool
+        would refuse, and a spoofed metadata blob gets the same treatment as a
+        live one.
+        """
+        action = payload.get("action")
+        # LOCAL PATCH: P80 replay the operation the record declares. A target
+        # without an action is ambiguous and is refused, never guessed.
+        if action is None:
+            if payload.get("memory_id") not in (None, ""):
+                return None, None, "ambiguous legacy record: memory_id without action"
+            action = "remember"
+        elif not isinstance(action, str) or action not in cls._PENDING_ACTIONS:
+            return None, None, f"unknown action: {action!r}"
+        operation = {key: value for key, value in payload.items() if key != "tool"}
+        operation["action"] = action
+        if isinstance(operation.get("content"), str):
+            operation["content"] = _redact_capture_text(operation["content"])
+        if operation.get("metadata") is not None:
+            operation["metadata"] = _redact_capture_metadata(operation["metadata"])
+        return action, operation, None
+
+    def _handle_apply_pending(self, args: Dict[str, Any]) -> str:
+        """Replay staged pending writes through their original operation.
+
+        Remember records keep the direct BEAM write path (bypassing the
+        write_approval gate so approved records are not re-staged). Update,
+        forget and invalidate records are re-validated and dispatched through
+        the same ``mnemosyne_batch`` path a direct call uses, so the staged
+        action and target survive approval instead of always becoming a new
+        memory.
         """
         from hermes_constants import get_hermes_home
         from mnemosyne.core.veracity_consolidation import clamp_veracity
@@ -5747,38 +6064,124 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
                 else:
                     os.close(claim_fd)
                 if not record_path.is_file():
-                    failed.append({"id": pid, "error": "pending record already claimed"})
+                    # LOCAL PATCH: P81 we own the claim just created, and nothing
+                    # ran: release it. The record itself is gone, so another
+                    # process already applied or removed it; not a claim conflict.
+                    applying_path.unlink(missing_ok=True)
+                    failed.append({
+                        "id": pid,
+                        "error": "pending record was already handled or removed",
+                    })
                     continue
-                record = json.loads(record_path.read_text())
-                if record.get("id") != pid:
+                try:
+                    record = json.loads(record_path.read_text())
+                except (OSError, ValueError) as exc:
+                    # No operation ran, so the claim cannot protect a commit:
+                    # release it or every retry of this approval is wedged.
+                    applying_path.unlink(missing_ok=True)
+                    failed.append({"id": pid, "error": f"unreadable pending record: {exc}"})
+                    continue
+                if not isinstance(record, dict) or record.get("id") != pid:
+                    # Nothing ran: release the claim but keep the file so the
+                    # operator can inspect it. A stuck claim would silently
+                    # block every retry of the same approval.
+                    applying_path.unlink(missing_ok=True)
                     failed.append({"id": pid, "error": "id mismatch"})
                     continue
                 payload = record.get("payload", {})
-                content = payload.get("content", "")
-                if not content:
-                    failed.append({"id": pid, "error": "empty content"})
-                    record_path.unlink(missing_ok=True)
+                if not isinstance(payload, dict):
                     applying_path.unlink(missing_ok=True)
+                    failed.append({"id": pid, "error": "invalid payload"})
+                    continue
+                action, operation, operation_error = self._pending_operation(payload)
+                if operation_error:
+                    applying_path.unlink(missing_ok=True)
+                    failed.append({"id": pid, "error": operation_error})
                     continue
 
-                memory_id = self._beam.remember(
-                    content=content,
-                    importance=float(payload.get("importance", 0.5)),
-                    source=payload.get("source", "user"),
-                    scope=payload.get("scope", self._default_scope),
-                    valid_until=payload.get("valid_until"),
-                    extract_entities=bool(payload.get("extract_entities", False)),
-                    extract=bool(payload.get("extract", False)),
-                    # LOCAL PATCH: P28 pending files are caller assertions at
-                    # replay time too; approval does not authenticate a source.
-                    metadata=self._asserted_caller_metadata(payload.get("metadata")),
-                    veracity=clamp_veracity(
-                        payload.get("veracity"), context="mnemosyne_apply_pending"
-                    ),
+                if action == "remember":
+                    content = operation.get("content", "")
+                    if not isinstance(content, str):
+                        # LOCAL PATCH: P81 the claim protected nothing: no write
+                        # started. Keep the record so the operator can inspect
+                        # it, but drop the claim so a corrected retry is not
+                        # wedged.
+                        applying_path.unlink(missing_ok=True)
+                        failed.append({
+                            "id": pid,
+                            "error": "invalid content: expected a string",
+                        })
+                        continue
+                    if not content:
+                        failed.append({"id": pid, "error": "empty content"})
+                        record_path.unlink(missing_ok=True)
+                        applying_path.unlink(missing_ok=True)
+                        continue
+
+                    memory_id = self._beam.remember(
+                        content=content,
+                        importance=float(operation.get("importance", 0.5)),
+                        source=operation.get("source", "user"),
+                        scope=operation.get("scope", self._default_scope),
+                        valid_until=operation.get("valid_until"),
+                        extract_entities=bool(operation.get("extract_entities", False)),
+                        extract=bool(operation.get("extract", False)),
+                        # LOCAL PATCH: P28 pending files are caller assertions at
+                        # replay time too; approval does not authenticate a source.
+                        metadata=self._asserted_caller_metadata(operation.get("metadata")),
+                        veracity=clamp_veracity(
+                            operation.get("veracity"), context="mnemosyne_apply_pending"
+                        ),
+                    )
+                    record_path.unlink(missing_ok=True)
+                    applying_path.unlink(missing_ok=True)
+                    applied.append({"id": pid, "action": action, "memory_id": memory_id})
+                    continue
+
+                # LOCAL PATCH: P80 update/forget/invalidate: the record
+                # declares its target, so re-validate it exactly like a direct
+                # batch call and use the same dispatcher. A malformed record is
+                # refused before any mutation; the target is never inferred.
+                try:
+                    from mnemosyne.batch_tool import (
+                        BatchValidationError,
+                        apply_beam_batch,
+                        validate_batch_operations,
+                    )
+                    normalized_operation = validate_batch_operations([operation])
+                except BatchValidationError as exc:
+                    applying_path.unlink(missing_ok=True)
+                    failed.append({
+                        "id": pid, "action": action,
+                        "error": f"invalid staged operation: {exc}",
+                    })
+                    continue
+                result = apply_beam_batch(
+                    self._beam,
+                    normalized_operation,
+                    default_scope=self._default_scope,
+                    remember_source_default="user",
+                    remember_source_tool="mnemosyne_batch",
+                    audit_event=getattr(self, "_audit_event", None),
+                    extract_defaults_global=False,
                 )
+                if result.get("status") != "ok":
+                    # The engine rolls a failed batch back, so nothing committed:
+                    # release the claim and keep the record for a corrected retry.
+                    applying_path.unlink(missing_ok=True)
+                    failed.append({
+                        "id": pid, "action": action,
+                        "error": result.get("error", "operation failed"),
+                    })
+                    continue
                 record_path.unlink(missing_ok=True)
                 applying_path.unlink(missing_ok=True)
-                applied.append({"id": pid, "memory_id": memory_id})
+                applied.append({
+                    "id": pid,
+                    "action": action,
+                    "memory_id": operation.get("memory_id"),
+                    "results": _redact_batch_results(result.get("results", [])),
+                })
             except Exception as exc:
                 failed.append({"id": pid, "error": str(exc)})
 
@@ -5858,8 +6261,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         """
         action = args.get("action", "get").strip().lower()
         task = args.get("task", "").strip()
-        state = args.get("state", "").strip()
-        metadata = args.get("metadata", {}) or {}
+        # LOCAL PATCH: P80 the state and its metadata line are canonical free
+        # text; the task id stays verbatim because it is the slot key.
+        state = _redact_capture_text(args.get("state", "").strip())
+        metadata = _redact_capture_metadata(args.get("metadata", {}) or {})
 
         owner_id = self._canonical_owner()
         store = getattr(self._beam, "canonical", None)
@@ -5957,6 +6362,10 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if not memory_id:
             return json.dumps({"error": "memory_id is required"})
         content = args.get("content")
+        # LOCAL PATCH: P80 redact once here so both the engine update and the
+        # provider's direct-SQL fallback store the same safe text.
+        if isinstance(content, str):
+            content = _redact_capture_text(content)
         importance = args.get("importance")
         # LOCAL PATCH: P20 the engine returns False both for "no such row" and
         # for "nothing to change"; only the first one is a not_found.
@@ -6249,6 +6658,14 @@ class MnemosyneMemoryProvider(HermesPersonaPromptMixin, MemoryProvider):
         if not all([source_id, target_id, relationship]):
             return json.dumps({
                 "error": "source_id, target_id, and relationship are required",
+            })
+        # LOCAL PATCH: P80 edge_type is a structural identity, not prose. A
+        # recognizable credential is refused instead of collapsed to
+        # "[REDACTED]", which would merge unrelated edges under one type.
+        if _capture_has_credential(relationship):
+            return json.dumps({
+                "error": "relationship must not contain a credential",
+                "field": "relationship",
             })
         if self._beam.episodic_graph is None:
             return json.dumps({"error": "Episodic graph not available"})

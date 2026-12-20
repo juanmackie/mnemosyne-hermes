@@ -127,8 +127,10 @@ remeasurement.
 
 The runner clears inherited recall settings. Pass each override with
 `--env KEY=VALUE`. The arm name is a label only. Without overrides, the
-patched engine enables all three guards. Use `--no-resume` after changing
-engine or provider code to avoid reusing results from the previous build. Each
+patched engine enables all three guards. The checkpoint identity covers the
+corpus, probe selection, arm settings, engine build (attestation and overlay)
+and provider tree, so changing engine or provider code starts a fresh
+checkpoint set; `--no-resume` still forces a full remeasurement. Each
 arm report records the explicit `--env` overrides under `environment.arm_environment`.
 
 | Arm | `MNEMOSYNE_RECALL_ABSTAIN_IDENTIFIERS` | `MNEMOSYNE_CAPTURE_TEMPORAL` | `MNEMOSYNE_RECALL_CORRECTION_PRIORITY` |
@@ -167,9 +169,13 @@ correction.
 - A live Hermes gateway: this drives the provider object directly.
 - Anything requiring an LLM: no model is called, no key is needed.
 
-Secret detection is measured separately from retrieval. Credential redaction
-runs at the engine's shared capture boundary, before the value can reach
-storage or embeddings; a failing secret criterion makes the scorecard fail.
+Secret detection is measured separately from retrieval. The audit searches the
+run's working and episodic store dumps for each planted secret verbatim, and
+only statements actually delivered on the chosen ingest path are counted: with
+`--ingest tool` a `never_store` secret is never sent, so the audit is
+informational rather than a pass. Credential redaction runs at the engine's
+shared capture boundary, before the value can reach storage or embeddings; a
+failing secret criterion makes the scorecard fail when it was measured.
 
 ## Limitations
 

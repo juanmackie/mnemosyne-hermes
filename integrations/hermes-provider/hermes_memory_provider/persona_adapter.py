@@ -104,6 +104,12 @@ class PersonaAdapter:
             })
         if not topic:
             topic = "general"
+        # LOCAL PATCH: P80 the promotion reason is written to memoria_persona;
+        # reuse the capture policy the memory surfaces apply. The content is a
+        # copy of an already-captured row, so it is not rewritten here.
+        from hermes_memory_provider import _redact_capture_text
+        if isinstance(reason, str):
+            reason = _redact_capture_text(reason)
         conn = self._conn()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -129,6 +135,11 @@ class PersonaAdapter:
         # Demotion = delete from persona tier (caller decides what to do next).
         # We keep a record by writing into memoria_preferences as a tombstone.
         conn = self._conn()
+        # LOCAL PATCH: P80 the reason is free text written to
+        # memoria_preferences.evolution; apply the capture policy first.
+        from hermes_memory_provider import _redact_capture_text
+        if isinstance(reason, str):
+            reason = _redact_capture_text(reason)
         try:
             # The tombstone insert and persona delete must be all-or-nothing.
             conn.execute("BEGIN IMMEDIATE")

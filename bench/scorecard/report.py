@@ -17,7 +17,7 @@ import sys
 from typing import Any
 
 from .aggregate import summarize_surface
-from .runner import engine_attestation, provider_tree_hashes
+from .runner import provider_tree_hashes
 
 SCHEMA = "mnemosyne-scorecard/v1"
 
@@ -81,6 +81,7 @@ def build_arm_report(
     corpus_digest_value: str,
     arm_name: str,
     engine_state: dict[str, Any],
+    engine_attestation_value: dict[str, Any],
     ingest: str,
     limit: int,
     workers: int,
@@ -90,6 +91,21 @@ def build_arm_report(
     tool = summarize_surface(probes, merged["records"], "tool")
     prefetch = summarize_surface(probes, merged["records"], "prefetch")
     secret = merged.get("secret_audit") or {"planted": 0, "stored": 0}
+    stored = secret.get("stored")
+    delivered = secret.get("delivered", 0)
+    informational = stored is None
+    if informational:
+        secret_note = (
+            f"informational: no planted secret statement was delivered on the "
+            f"{ingest} ingest path, so there is no stored-text result to claim"
+        )
+    else:
+        secret_note = (
+            f"synthetic secret statements delivered via {ingest} ingest: verbatim, "
+            "case-insensitive match of each full secret over working_memory.content "
+            "and episodic_memory.content of this run's store dump; not a general "
+            "capture-time redaction guarantee"
+        )
     return {
         "schema": SCHEMA,
         "arm": arm_name,
@@ -104,7 +120,7 @@ def build_arm_report(
             "installed_tree_untouched": engine_state.get("write_free"),
             "overlay_files": engine_state.get("files"),
         },
-        "engine_attestation": engine_attestation(),
+        "engine_attestation": engine_attestation_value,
         "provider_tree_sha256": provider_tree_hashes(),
         "environment": _environment(
             {
@@ -121,9 +137,10 @@ def build_arm_report(
         "surfaces": {"tool": tool, "prefetch": prefetch},
         "secret_audit": {
             "planted": secret.get("planted", 0),
-            "stored": secret.get("stored", 0),
-            "informational": False,
-            "note": "capture-time redaction is enforced by the pinned engine patch",
+            "delivered": delivered,
+            "stored": stored,
+            "informational": informational,
+            "note": secret_note,
         },
         "headline": {
             "arm": arm_name,
@@ -191,8 +208,9 @@ def _criterion_verdicts(
             "statement": CRITERIA["secrets_zero_stored"],
             "value": secret.get("stored"),
             "planted": secret.get("planted"),
-            "passed": secret.get("stored") == 0,
-            "informational": False,
+            "delivered": secret.get("delivered", 0),
+            "passed": (None if secret.get("stored") is None else secret.get("stored") == 0),
+            "informational": secret.get("stored") is None,
         },
         "precisionmembench_active_passes": {
             "statement": CRITERIA["precisionmembench_active_passes"],

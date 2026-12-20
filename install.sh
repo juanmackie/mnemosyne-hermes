@@ -80,7 +80,7 @@ Options:
   --hermes-home DIR    Hermes home (default: $HERMES_HOME or ~/.hermes)
   --db-path PATH       memory database path to report (default: env/MNEMOSYNE)
   --no-crons           skip step 8: do not register the scheduled jobs
-                       (backup, consolidation, update check). Re-run
+                       (maintenance, update check and doctor check). Re-run
                        scripts/maintenance/install-crons.sh to add them later.
                        The MCP wrapper directory can be overridden with
                        MNEMOSYNE_MCP_WRAPPER_DIR when the MCP server runs
@@ -300,7 +300,7 @@ install_scheduled_jobs() {
   # memory from working, so a failure here warns loudly with the manual
   # command instead of failing the install.
   if [[ "$NO_CRONS" == true ]]; then
-    note "scheduled jobs skipped (--no-crons); run scripts/maintenance/install-crons.sh yourself for backup, consolidation and the daily update check."
+    note "scheduled jobs skipped (--no-crons); run scripts/maintenance/install-crons.sh yourself to add the maintenance, update and doctor jobs."
     CRONS_STATUS="skipped (--no-crons)"
     return 0
   fi
@@ -316,7 +316,7 @@ install_scheduled_jobs() {
     export HERMES_BIN
   fi
   if HERMES_HOME="$HERMES_HOME" bash "$ROOT/scripts/maintenance/install-crons.sh"; then
-    CRONS_STATUS="7 jobs registered (backup, consolidate, verify, hygiene, compact, update-check, doctor-check)"
+    CRONS_STATUS="registered (scripts/maintenance/install-crons.sh --list)"
   else
     note "WARNING: scheduled jobs could not be installed (see above)."
     note "      Run it yourself: bash $ROOT/scripts/maintenance/install-crons.sh"
@@ -775,7 +775,7 @@ fi
 if [[ "$NO_CRONS" == true ]]; then
   JOBS_PLAN="skipped (--no-crons)"
 else
-  JOBS_PLAN="7 jobs (backup, consolidate, verify, hygiene, compact, update-check, doctor-check)"
+  JOBS_PLAN="maintenance, update and doctor checks (scripts/maintenance/install-crons.sh)"
 fi
 
 cat <<EOF

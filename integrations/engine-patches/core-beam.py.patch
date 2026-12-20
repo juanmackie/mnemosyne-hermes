@@ -8,7 +8,7 @@
  import logging
  import sqlite3
  import json
-@@ -31,7 +32,105 @@
+@@ -31,8 +32,106 @@
  from pathlib import Path
  
  
@@ -27,7 +27,7 @@
 +
 +
  logger = logging.getLogger(__name__)
-+
+ 
 +
 +# LOCAL PATCH: recall counters are diagnostic, not memory content. Commit their
 +# WAL updates without a per-recall fsync, then restore the caller's durability
@@ -111,14 +111,22 @@
 +                kept_ids.add(id(row))
 +    return kept
 +
- 
++
  # Typed memory classification (Phase 1 -- zero overhead, pattern-based)
  try:
-@@ -221,6 +320,70 @@
- DEFAULT_DB_PATH = DEFAULT_DATA_DIR / "mnemosyne.db"
+     from mnemosyne.core.typed_memory import classify_memory, MemoryType
+@@ -194,6 +293,7 @@
+     np = None
+ 
+ from mnemosyne.core import embeddings as _embeddings
++from mnemosyne.core import filters as _filters
+ from mnemosyne.core import plugins as _plugins
+ 
+ # sqlite-vec optional dependency
+@@ -222,6 +322,70 @@
  
  _thread_local = threading.local()
-+
+ 
 +# LOCAL PATCH: deterministic key-token check for one degradation step.
 +_DEGRADE_KEY_TOKEN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_@-]|[./:](?=[A-Za-z0-9]))*")
 +
@@ -182,10 +190,11 @@
 +            keys.add(low)
 +    return keys
 +
- 
++
  def _env_truthy(name: str) -> bool:
      """Parse an env var as truthy. Accepts `1`/`true`/`yes`/`on`
-@@ -1103,6 +1266,18 @@
+     (case-insensitive, whitespace-stripped). Everything else
+@@ -1103,6 +1267,18 @@
      cursor.execute("""CREATE INDEX IF NOT EXISTS idx_wm_context_global
          ON working_memory(scope, importance DESC, timestamp DESC)
          WHERE superseded_by IS NULL""")
@@ -204,7 +213,7 @@
      cursor.execute("""CREATE INDEX IF NOT EXISTS idx_mem_emb_type
          ON memory_embeddings(memory_id, model)""")
      if not vec_dim_mismatch:
-@@ -1275,6 +1450,40 @@
+@@ -1275,6 +1451,70 @@
  
  
  @contextlib.contextmanager
@@ -238,6 +247,36 @@
 +        conn.execute(f"PRAGMA synchronous={previous}")
 +
 +
++def _working_memory_id_index(conn) -> Optional[str]:
++    """Name of the unique index on ``working_memory(id)``, or None.
++
++    LOCAL PATCH: the candidate fetch looks rows up by id, but with a scope or
++    channel index present SQLite can prefer a MULTI-INDEX OR and scan a whole
++    session branch for every recall (27 ms against 0.25 ms at the default
++    cap). ``INDEXED BY`` forces the id probe, so the name is resolved from the
++    schema instead of hardcoded: another UNIQUE column declared before the
++    primary key shifts ``sqlite_autoindex_working_memory_1`` to a different
++    index. A partial index cannot serve rows outside its predicate and is
++    skipped; no usable index returns None and the caller runs unhinted.
++    """
++    try:
++        indexes = conn.execute("PRAGMA index_list('working_memory')").fetchall()
++    except sqlite3.Error:
++        return None
++    for index in indexes:
++        fields = tuple(index)
++        if len(fields) < 3 or not fields[2]:
++            continue
++        if len(fields) > 4 and fields[4]:
++            continue
++        name = str(fields[1])
++        escaped = name.replace("'", "''")
++        columns = conn.execute(f"PRAGMA index_info('{escaped}')").fetchall()
++        if [tuple(column)[2] for column in columns] == ["id"]:
++            return name
++    return None
++
++
 +# LOCAL PATCH: recall counters are diagnostic, not memory content. Commit their
 +# WAL updates without a per-recall fsync, then restore the caller's durability
 +# mode. An existing caller transaction keeps its original commit behavior.
@@ -245,7 +284,7 @@
  def _guarded_transaction(conn: sqlite3.Connection):
      """Run the enclosed statements as one transaction, rolling back on ANY
      failure before re-raising.
-@@ -1332,6 +1541,10 @@
+@@ -1332,6 +1572,10 @@
          yield
          return
  
@@ -256,7 +295,7 @@
      conn._defer_commit = True
      try:
          yield
-@@ -1676,21 +1889,49 @@
+@@ -1676,21 +1920,49 @@
      now all surface (silent-destruction bug fixed) -- the pre-E6 path
      against TripleStore returned only the last-written mention per memory
      because of auto-invalidation on (subject, predicate).
@@ -310,7 +349,7 @@
              results = beam.annotations.query_by_kind("mentions", value=matched_entity)
              for row in results:
                  memory_ids.add(row["memory_id"])
-@@ -1702,7 +1943,11 @@
+@@ -1702,7 +1974,11 @@
  
  _FACT_MATCH_STOPWORDS: Set[str] = {
      "a", "an", "and", "are", "as", "at", "be", "by", "can", "could",
@@ -323,7 +362,7 @@
      "in", "is", "it", "its", "me", "my", "of", "on", "or", "our", "related",
      "should", "that", "the", "their", "there", "this", "to", "totally", "unrelated",
      "use", "uses", "was", "we", "what", "when", "where", "which", "who", "why",
-@@ -1734,6 +1979,7 @@
+@@ -1734,6 +2010,7 @@
  # only when followed by another Unicode alphanumeric char so trailing
  # punctuation such as "Bürgeramt:" is not absorbed.
  _RECALL_TOKEN_RE = re.compile(r"(?u)[^\W_][\w]*(?:[_.:/+-]+[^\W_][\w]*)*")
@@ -331,7 +370,7 @@
  
  _RECALL_SYNONYMS: Dict[str, tuple[str, ...]] = {
      # Small, conservative query expansion for common user-facing wording.
-@@ -1750,18 +1996,22 @@
+@@ -1750,18 +2027,22 @@
  }
  
  
@@ -357,16 +396,15 @@
  
  
  def _hyphen_components(token: str) -> List[str]:
-@@ -1818,23 +2068,176 @@
+@@ -1818,23 +2099,361 @@
  
  
  def _minimum_recall_relevance(query_tokens: List[str]) -> float:
 -    """Raise the lexical gate for broad natural-language queries.
--
++    """Lexical admission floor for a recall candidate.
+ 
 -    One matching real word is enough for short lookup-style queries, but not
 -    for broad nonsense strings like "purple bicycle quantum oatmeal".
-+    """Lexical admission floor for a recall candidate.
-+
 +    A candidate must match at least one meaningful query token. Beyond that,
 +    coverage is expressed by the score, not by a hard cutoff.
 +
@@ -385,8 +423,8 @@
 -    if len(query_tokens) == 3:
 -        return 0.5
      return 0.15
-+
-+
+ 
+ 
 +# LOCAL PATCH: abstention and temporal-truth capture, both on unless opted out.
 +# An identifier carries both a digit and a letter. A digit alone is not enough:
 +# a bare year or a numeric date ("2031", "2031-06-01") is ordinary query
@@ -475,39 +513,224 @@
 +        rf"(?<![0-9a-z]){re.escape(token)}(?![0-9a-z])", haystack
 +    ) is not None
 +
-+_SECRET_TOKEN_RE = re.compile(
-+    r"\b(?:gh[pous]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
-+    r"sk-[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16,})\b"
-+)
 +_HIGH_ENTROPY_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9+/=]{32,}(?![A-Za-z0-9])")
-+_SECRET_LABEL_RE = re.compile(
-+    r"\b(?:api[_ -]?key|secret|token|credential|password)\s*[:=]\s*['\"]?"
-+    r"([A-Za-z0-9_./+=-]{16,})", re.IGNORECASE
++# LOCAL PATCH: structured identifier shapes that stay even at high entropy.
++# UUIDs, ULIDs, numeric ids, short hex and separator-carrying slugs are ids,
++# not credentials. A bare long hex value is deliberately absent: it is
++# shape-identical to a raw key, so a 64-hex commit SHA is redacted too.
++_SAFE_IDENTITY_TOKEN_RE = re.compile(
++    r"^(?:"
++    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
++    r"|[0-9A-HJKMNP-TV-Z]{26}"
++    r"|\d{1,20}"
++    r"|[0-9a-fA-F]{1,31}"
++    r"|[a-z0-9]+(?:[-_.:][a-z0-9]+)+"
++    r")$"
 +)
++
++
++def _capture_entropy(token: str) -> float:
++    return -sum(
++        (count / len(token)) * math.log2(count / len(token))
++        for count in (token.count(char) for char in set(token))
++    )
++
++
++def _capture_pattern_spans(content: str) -> List[Tuple[int, int]]:
++    """Spans matched by the engine's own credential table.
++
++    LOCAL PATCH: ``mnemosyne.core.filters`` is the one pattern table shared by
++    every engine entry point; beam only adds span handling on top of it. The
++    private getter is preferred, but a rename inside 3.15.x must not disable
++    capture: the declared label table is compiled directly as a fallback.
++    """
++    getter = getattr(_filters, "_get_compiled_secrets", None)
++    if getter is not None:
++        patterns = getter()
++    else:
++        patterns = [
++            (label, re.compile(pattern, re.IGNORECASE))
++            for label, pattern in getattr(_filters, "SECRET_LABELED_PATTERNS", [])
++        ]
++    return [
++        (match.start(), match.end())
++        for _, pattern in patterns
++        for match in pattern.finditer(content)
++    ]
++
++
++# LOCAL PATCH: the engine table matches only part of a labeled assignment (the
++# label and "=" for an env name, at most eight unquoted characters for the
++# generic label). This scanner extends the match over the whole value.
++_ASSIGNMENT_LABEL_RE = re.compile(
++    r"(?i)(?<![A-Za-z0-9])"
++    r"(?:[A-Za-z0-9]+[_-])?"
++    r"(?:db[_-]?pass|secret[_-]?key|auth[_-]?token|api[_-]?secret|api[_-]?key|"
++    r"access[_-]?key|private[_-]?key|password|passwd|passphrase|pwd|secret|token)"
++    r"(?![A-Za-z0-9])[ \t]*=[ \t]*"
++)
++# A URL with userinfo is a credential whatever the scheme; the engine table
++# knows only four schemes and requires a non-empty user name.
++_URL_CREDENTIAL_RE = re.compile(
++    r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/@:]*:[^\s/@]+@"
++)
++
++
++def _capture_assignment_spans(content: str) -> List[Tuple[int, int]]:
++    """Whole-value spans for ``LABEL=value`` assignments.
++
++    LOCAL PATCH: a short unquoted value, a quoted value with spaces, and an
++    inline or ``export``-prefixed label are assignments the engine table either
++    truncates or misses. The value ends at the closing quote or at the first
++    whitespace, so the scan never swallows the surrounding prose. A quoted
++    value may span lines.
++    """
++    spans = []
++    for match in _ASSIGNMENT_LABEL_RE.finditer(content):
++        start = match.start()
++        index = match.end()
++        if index >= len(content):
++            spans.append((start, index))
++            continue
++        quote = content[index]
++        if quote in "'\"":
++            index += 1
++            while index < len(content):
++                char = content[index]
++                if char == "\\":
++                    index += 2
++                    continue
++                index += 1
++                if char == quote:
++                    break
++            spans.append((start, min(index, len(content))))
++            continue
++        value = re.match(r"[^\s'\"]+", content[index:])
++        if value:
++            spans.append((start, index + value.end()))
++    return spans
++
++
++def _capture_entropy_spans(
++    content: str, *, keep_identity: bool
++) -> List[Tuple[int, int]]:
++    spans = []
++    for match in _HIGH_ENTROPY_TOKEN_RE.finditer(content):
++        token = match.group()
++        if keep_identity and _SAFE_IDENTITY_TOKEN_RE.match(token):
++            continue
++        if _capture_entropy(token) >= 4.0:
++            spans.append((match.start(), match.end()))
++    return spans
++
++
++def _capture_spans(
++    content: str, *, entropy: bool, keep_identity: bool = False
++) -> List[Tuple[int, int]]:
++    spans = _capture_pattern_spans(content)
++    spans.extend(_capture_assignment_spans(content))
++    spans.extend(
++        (match.start(), match.end())
++        for match in _URL_CREDENTIAL_RE.finditer(content)
++    )
++    if entropy:
++        spans.extend(_capture_entropy_spans(content, keep_identity=keep_identity))
++    return spans
++
++
++def _redact_capture_spans(content: str, spans: List[Tuple[int, int]]) -> str:
++    # LOCAL PATCH: merge overlapping spans first. Replacing the longest
++    # match and dropping its overlap left the shorter one's tail exposed.
++    merged: List[Tuple[int, int]] = []
++    for start, stop in sorted(spans):
++        if stop <= start:
++            continue
++        if merged and start <= merged[-1][1]:
++            merged[-1] = (merged[-1][0], max(merged[-1][1], stop))
++        else:
++            merged.append((start, stop))
++    for start, stop in reversed(merged):
++        content = content[:start] + "[REDACTED]" + content[stop:]
++    return content
 +
 +
 +def _redact_capture_secrets(content: str) -> str:
-+    """Remove recognizable credentials before text reaches persistent storage."""
-+    spans = [(match.start(), match.end()) for pattern in (_SECRET_TOKEN_RE, _SECRET_LABEL_RE)
-+             for match in pattern.finditer(content)]
-+    for match in _HIGH_ENTROPY_TOKEN_RE.finditer(content):
-+        token = match.group()
-+        entropy = -sum(
-+            (count / len(token)) * math.log2(count / len(token))
-+            for count in (token.count(char) for char in set(token))
-+        )
-+        if entropy >= 4.0:
-+            spans.append((match.start(), match.end()))
-+    spans.sort(key=lambda span: (span[0], -(span[1] - span[0])))
-+    selected = []
-+    end = -1
-+    for start, stop in spans:
-+        if start >= end:
-+            selected.append((start, stop))
-+            end = stop
-+    for start, stop in reversed(selected):
-+        content = content[:start] + "[REDACTED]" + content[stop:]
-+    return content
++    """Remove recognizable credentials before free text reaches storage."""
++    return _redact_capture_spans(content, _capture_spans(content, entropy=True))
++
++
++def _redact_capture_identity(value: str) -> str:
++    """Rewrite only recognizable credentials in one token-shaped value.
++
++    LOCAL PATCH: a structured identity value (a platform message id, a
++    label, a run id) is not prose. Every credential pattern the engine knows
++    still applies; entropy applies only to tokens that are not a declared
++    identifier shape. A bare base64 or mixed-case blob is shape-identical to
++    an AWS secret access key, so it is replaced rather than kept.
++    """
++    return _redact_capture_spans(
++        value, _capture_spans(value, entropy=True, keep_identity=True)
++    )
++
++
++def _capture_has_credential(content: str) -> bool:
++    """True when *content* carries a recognizable credential.
++
++    Identity and structural fields use this to refuse a write instead of
++    replacing the value: a refusal keeps two different identifiers distinct,
++    while a redaction would collapse them to the same text. Same policy as
++    ``_redact_capture_identity``, including entropy for undeclared shapes.
++    """
++    return bool(_capture_spans(content, entropy=True, keep_identity=True))
++
++
++def _redact_capture_metadata(value: Any) -> Any:
++    """Apply the capture policy to every string inside caller metadata.
++
++    LOCAL PATCH: metadata reaches the same persistent column as content, so a
++    token nested in it must not survive. The walk returns new containers and
++    leaves non-string keys and non-string values (numbers, booleans, null)
++    untouched. A string key is an identifier, so it keeps its value unless it
++    carries a credential; a credential-bearing key is redacted instead of
++    persisting raw.
++
++    Free text (a string containing whitespace) takes the full policy. A
++    single-token value is structured identity data: opaque platform ids and
++    labels keep their value, while recognizable credentials still match.
++    The distinction is the value's shape, never its key, so renaming a
++    field cannot exempt a credential.
++    """
++    if isinstance(value, str):
++        if any(character.isspace() for character in value):
++            return _redact_capture_secrets(value)
++        return _redact_capture_identity(value)
++    if isinstance(value, dict):
++        # LOCAL PATCH: two distinct credential-bearing keys redact to the
++        # same text; a plain comprehension silently dropped one entry.
++        # Disambiguate with a suffix that is not already a key of the source
++        # or the result.
++        redacted: Dict[Any, Any] = {}
++        for key, item in value.items():
++            new_key = _redact_capture_identity(key) if isinstance(key, str) else key
++            if new_key in redacted:
++                suffix = 2
++                while True:
++                    candidate = (
++                        f"{new_key[:-1]}_{suffix}]"
++                        if new_key.endswith("]")
++                        else f"{new_key}_{suffix}"
++                    )
++                    if candidate not in redacted and candidate not in value:
++                        break
++                    suffix += 1
++                new_key = candidate
++            redacted[new_key] = _redact_capture_metadata(item)
++        return redacted
++    if isinstance(value, list):
++        return [_redact_capture_metadata(item) for item in value]
++    if isinstance(value, tuple):
++        return tuple(_redact_capture_metadata(item) for item in value)
++    return value
 +
 +
 +def _capture_temporal_truth(
@@ -532,8 +755,8 @@
 +    except Exception:
 +        return None
 +    return f"{iso}T00:00:00" if iso else None
- 
- 
++
++
  _CURRENT_STATE_QUERY_TOKENS = {"current", "currently", "latest", "now", "newer"}
  _CURRENT_STATE_CONTENT_TOKENS = {"current", "currently", "latest", "newer", "updated"}
  
@@ -543,12 +766,10 @@
      """Small tie-breaker for "what is true now/currently" queries.
  
      Hybrid lexical scoring can leave stale and corrected facts nearly tied when
-@@ -1848,6 +2251,147 @@
-     if _CURRENT_STATE_CONTENT_TOKENS & content_tokens:
-         return 0.04
+@@ -1850,6 +2469,147 @@
      return 0.0
-+
-+
+ 
+ 
 +# The subject ends at the first copula or clause delimiter. Exact normalized
 +# equality only: no edit distance, stemming or synonym step.
 +_CORRECTION_SUBJECT_END_RE = re.compile(
@@ -688,10 +909,12 @@
 +
 +_CORRECTION_PRIORITY_BONUS = 0.05
 +_CORRECTION_PRIORITY_STEP = 0.01
- 
- 
++
++
  def _fact_match_tokens(text: str) -> Set[str]:
-@@ -1923,7 +2467,7 @@
+     """Return meaningful tokens for strict fact matching."""
+     return set(_recall_tokens(text))
+@@ -1923,7 +2683,7 @@
      expanded_content_tokens = set(content_tokens)
      for token in list(content_tokens):
          expanded_content_tokens.update(
@@ -700,7 +923,7 @@
              if _is_meaningful_recall_token(part)
          )
      content_tokens = expanded_content_tokens
-@@ -2213,6 +2757,26 @@
+@@ -2213,6 +2973,26 @@
      conn.execute("DELETE FROM vec_working WHERE rowid = ?", (rowid,))
  
  
@@ -727,7 +950,7 @@
  def _store_working_embedding(conn: sqlite3.Connection, memory_id: str, embedding: List[float], *, commit_vec: bool = True) -> None:
      """Store working-memory embedding in fallback and sqlite-vec stores.
  
-@@ -2241,41 +2805,63 @@
+@@ -2241,41 +3021,63 @@
          )
  
  
@@ -813,7 +1036,7 @@
      """
      coverage: Dict[str, Any] = {
          "sqlite_vec_package_available": bool(_SQLITE_VEC_AVAILABLE),
-@@ -2286,6 +2872,11 @@
+@@ -2286,6 +3088,11 @@
          "vec_working_rows": 0,
          "missing_vec_working_rows": 0,
          "orphan_vec_working_rows": 0,
@@ -825,7 +1048,7 @@
          "status": "unavailable",
      }
      try:
-@@ -2306,6 +2897,98 @@
+@@ -2306,6 +3113,98 @@
      except Exception as exc:
          coverage["memory_embeddings_error"] = f"{type(exc).__name__}: {exc}"
  
@@ -924,16 +1147,17 @@
      try:
          coverage["vec_working_available"] = bool(_wm_vec_available(conn))
      except Exception as exc:
-@@ -2353,13 +3036,25 @@
+@@ -2353,13 +3252,25 @@
          """).fetchone()[0])
      except Exception as exc:
          coverage["orphan_vec_working_rows_error"] = f"{type(exc).__name__}: {exc}"
--
++    coverage["orphan"] = coverage["orphan_vec_working_rows"]
+ 
 -    if coverage["working_embedding_rows"] == 0:
 -        coverage["status"] = "no_vectors" if coverage["working_memory_rows"] else "empty"
 -    elif coverage["missing_vec_working_rows"] == 0:
-+    coverage["orphan"] = coverage["orphan_vec_working_rows"]
-+
+-        coverage["status"] = "complete"
+-    else:
 +    try:
 +        coverage["embedded"] = int(conn.execute("""
 +            SELECT COUNT(*)
@@ -948,15 +1172,13 @@
 +    elif coverage["working_embedding_rows"] == 0:
 +        coverage["status"] = "no_vectors"
 +    elif coverage["unembedded"] > 0 or coverage["missing_vec_working_rows"] > 0:
-+        coverage["status"] = "partial"
+         coverage["status"] = "partial"
 +    else:
-         coverage["status"] = "complete"
--    else:
--        coverage["status"] = "partial"
++        coverage["status"] = "complete"
      return coverage
  
  
-@@ -2374,11 +3069,13 @@
+@@ -2374,11 +3285,13 @@
      if dry_run:
          result["status"] = "dry_run"
          result["after"] = before
@@ -970,15 +1192,15 @@
          return result
      try:
          result["inserted"] = _backfill_vec_working_from_memory_embeddings(conn)
-@@ -2388,7 +3085,283 @@
+@@ -2388,9 +3301,285 @@
          result["status"] = "error"
          result["error"] = f"{type(exc).__name__}: {exc}"
      result["after"] = vec_working_coverage(conn)
 +    # Mirroring cannot invent a vector: report what stays without one.
 +    result["unbackfillable"] = int(result["after"].get("unembedded", 0))
      return result
-+
-+
+ 
+ 
 +def _open_existing_store(db_path: Optional[Union[str, Path]]) -> sqlite3.Connection:
 +    """Open the store a maintenance call was pointed at; never create one.
 +
@@ -1251,10 +1473,12 @@
 +                f"DELETE FROM {table} WHERE {predicate}"
 +            ).rowcount
 +    return {**counts, "dry_run": False, "status": "swept"}
- 
- 
++
++
  def reindex_vectors(conn: sqlite3.Connection, *, batch_size: int = 64,
-@@ -2529,7 +3502,15 @@
+                     dry_run: bool = False, progress=None) -> Dict[str, Any]:
+     """Rebuild every vector representation from source text with the ACTIVE
+@@ -2529,7 +3718,15 @@
      # Parameter binding (LIMIT ?) fails on some versions because xBestIndex
      # can't resolve the parameter value. We inline k safely since it's
      # always an integer computed internally.
@@ -1271,7 +1495,7 @@
      if vec_type == "bit":
          rows = conn.execute(
              f"SELECT rowid, distance FROM vec_episodes WHERE embedding MATCH vec_quantize_binary(?) AND k={k} ORDER BY distance",
-@@ -2548,13 +3529,24 @@
+@@ -2548,13 +3745,24 @@
      return [{"rowid": r["rowid"], "distance": r["distance"]} for r in rows]
  
  
@@ -1298,7 +1522,7 @@
      return terms
  
  
-@@ -2866,6 +3858,62 @@
+@@ -2866,6 +4074,62 @@
                                     where_params=where_params)
  
  
@@ -1361,7 +1585,7 @@
  def _wm_vec_search_sqlite(conn: sqlite3.Connection, query_embedding, k: int = 20,
                            *, where_sql: str,
                            where_params: Tuple[Any, ...] = ()) -> List[Dict]:
-@@ -2875,6 +3923,45 @@
+@@ -2875,6 +4139,45 @@
      query_norm = np.linalg.norm(query_embedding)
      if query_norm == 0:
          return []
@@ -1407,7 +1631,7 @@
      vec_type = _effective_vec_type(conn, "vec_working")
      emb_arr = np.array(query_embedding, dtype=np.float32)
      if query_norm > 0:
-@@ -2888,41 +3975,39 @@
+@@ -2888,41 +4191,39 @@
                  FROM vec_working vw
                  JOIN working_memory wm ON wm.rowid = vw.rowid
                  WHERE vw.embedding MATCH vec_quantize_binary(?)
@@ -1459,7 +1683,7 @@
          results.append({"id": row["id"], "sim": sim})
      return results[:k]
  
-@@ -2969,6 +4054,19 @@
+@@ -2969,6 +4270,19 @@
      return results[:k]
  
  
@@ -1479,7 +1703,7 @@
  class BeamMemory:
      """
      BEAM memory interface.
-@@ -2977,10 +4075,13 @@
+@@ -2977,10 +4291,13 @@
      def __init__(self, session_id: str = "default", db_path: Path = None,
                   author_id: str = None, author_type: str = None,
                   channel_id: str = None, use_cloud: bool = False,
@@ -1495,7 +1719,7 @@
  
          self.session_id = session_id
          self.author_id = author_id
-@@ -3216,7 +4317,8 @@
+@@ -3216,7 +4533,8 @@
                   extract_entities: bool = False,
                   extract: bool = False,
                   veracity: str = "unknown",
@@ -1505,7 +1729,7 @@
          """Store into working_memory. Deduplicates exact content matches.
  
          When called from the legacy-compatible Mnemosyne.remember() path,
-@@ -3239,6 +4341,11 @@
+@@ -3239,6 +4557,16 @@
                  Non-canonical labels are clamped to 'unknown' with a WARNING
                  (mirrors the C12.b clamp at the hermes_memory_provider boundary).
          """
@@ -1513,11 +1737,16 @@
 +        # known token formats and high-entropy token-shaped values at the lowest
 +        # shared ingest boundary, before sanitization, indexing, or embedding.
 +        content = _redact_capture_secrets(content)
++        metadata = _redact_capture_metadata(metadata)
++        # LOCAL PATCH: ``source`` is persisted in working_memory too, so it
++        # takes the same identity policy as a metadata value.
++        if isinstance(source, str):
++            source = _redact_capture_identity(source)
 +
          # Clamp veracity at the BeamMemory.remember entry too -- the
          # method is the lowest-level public ingest path under BeamMemory,
          # so consistency with remember_batch and the provider
-@@ -3247,6 +4354,12 @@
+@@ -3247,6 +4575,12 @@
          # silently fall through to UNKNOWN_WEIGHT at scoring time.
          veracity = clamp_veracity(veracity, context="remember")
  
@@ -1530,7 +1759,7 @@
      # --- Content sanitization: extract binary payloads to blob storage ---
          from mnemosyne.core.content_sanitizer import sanitize_content as _sanitize
          sanitized_content, blob_meta = _sanitize(content)
-@@ -3254,6 +4367,7 @@
+@@ -3254,6 +4588,7 @@
              metadata = (metadata or {}).copy()
              metadata["_blob"] = blob_meta
              content = sanitized_content
@@ -1538,7 +1767,7 @@
  
          # --- Auto-derive trust_tier from source if not explicitly set ---
          if trust_tier is None:
-@@ -3290,6 +4404,9 @@
+@@ -3290,6 +4625,9 @@
              # Conservative policy: only upgrade if the new call passes a
              # non-'unknown' veracity (preserves per-row trust on
              # backfills that don't carry a meaningful veracity arg).
@@ -1548,7 +1777,7 @@
              cursor.execute("""
                  UPDATE working_memory
                  SET importance = MAX(importance, ?), timestamp = ?, source = ?,
-@@ -3352,6 +4469,10 @@
+@@ -3352,6 +4690,10 @@
          """, (memory_id, content, source, timestamp, self.session_id, importance,
                json.dumps(metadata or {}), valid_until, scope,
                self.author_id, self.author_type, self.channel_id, veracity, memory_type, trust_tier))
@@ -1559,7 +1788,7 @@
          self.conn.commit()
          self._trim_working_memory()
  
-@@ -3361,11 +4482,31 @@
+@@ -3361,11 +4703,31 @@
          # never populated memory_embeddings. This left _detect_conflicts
          # with zero embeddings to compare, making Phase 1 conflict
          # detection a no-op despite 3762+ working memories.
@@ -1594,7 +1823,26 @@
              except Exception as exc:
                  logger.warning(
                      "remember: embedding storage failed for '%s' (%s): %s",
-@@ -3580,6 +4721,9 @@
+@@ -3503,6 +4865,18 @@
+         BEAM benchmark's 250k-message ingest, ~minutes. Documented in
+         CHANGELOG.
+         """
++        # LOCAL PATCH: the bulk ingest path bypasses remember(), so apply the
++        # same capture policy here. Copy the item dicts first: the caller's
++        # objects are not mutated, and blob sanitization below still works on
++        # the copy.
++        items = [
++            {
++                **item,
++                "content": _redact_capture_secrets(item["content"]),
++                "metadata": _redact_capture_metadata(item.get("metadata")),
++            }
++            for item in items
++        ]
+         cursor = self.conn.cursor()
+         ids = []
+         # Carry per-row source + veracity through to enrichment so we
+@@ -3580,6 +4954,9 @@
                  item_veracity,
                  trust_tier,
              ))
@@ -1604,7 +1852,7 @@
          self.conn.commit()
          
          # Generate vector embeddings for working memory hybrid search.
-@@ -3883,21 +5027,45 @@
+@@ -3883,21 +5260,45 @@
          the experiment Arm B's "ADD-only" guarantee collapses at 24h.
          """
          cutoff = (datetime.now() - timedelta(hours=WORKING_MEMORY_TTL_HOURS)).isoformat()
@@ -1664,7 +1912,7 @@
  
      def get_context(self, limit: int = 10) -> List[Dict]:
          """Get working_memory for prompt injection.
-@@ -3924,7 +5092,24 @@
+@@ -3924,7 +5325,24 @@
              "superseded_by IS NULL",
          ]
          if not include_consolidated:
@@ -1690,7 +1938,7 @@
          common_predicate = " AND ".join(predicates)
  
          cursor.execute(f"""
-@@ -4017,24 +5202,28 @@
+@@ -4017,24 +5435,28 @@
          If replacement_id is provided, sets superseded_by.
          Otherwise sets valid_until to now (immediate expiry).
          """
@@ -1725,7 +1973,18 @@
          invalidated = cursor.rowcount > 0
          self.conn.commit()
          if invalidated:
-@@ -4237,9 +5426,13 @@
+@@ -4229,6 +5651,10 @@
+         params = []
+         content_changed = False
+         if content is not None:
++            # LOCAL PATCH: an edit is a capture boundary too; the same policy
++            # that guards remember() keeps a credential out of the row, its FTS
++            # index and its refreshed embedding.
++            content = _redact_capture_secrets(content)
+             updates.append("content = ?")
+             params.append(content)
+             content_changed = True
+@@ -4237,9 +5663,13 @@
              params.append(importance)
          if not updates:
              return False
@@ -1741,7 +2000,7 @@
              params
          )
          affected = cursor.rowcount
-@@ -4260,6 +5453,8 @@
+@@ -4260,6 +5690,8 @@
                  )
  
          self.conn.commit()
@@ -1750,7 +2009,7 @@
          return affected > 0
  
      def get(self, memory_id: str) -> Optional[Dict]:
-@@ -4272,15 +5467,19 @@
+@@ -4272,15 +5704,19 @@
  
          Returns None if not found in either table.
          """
@@ -1773,7 +2032,7 @@
          row = cursor.fetchone()
          if row:
              return {
-@@ -4297,12 +5496,12 @@
+@@ -4297,12 +5733,12 @@
              }
  
          # Episodic memory (fallback)
@@ -1789,7 +2048,7 @@
          row = cursor.fetchone()
          if row:
              return {
-@@ -4338,17 +5537,21 @@
+@@ -4338,17 +5774,21 @@
          # rolls back the working_memory DELETE rather than leaving it
          # uncommitted on the connection for a later unrelated commit to
          # silently include.
@@ -1815,7 +2074,7 @@
              )
              wm_rows = cursor.rowcount
              if wm_rows > 0:
-@@ -4365,7 +5568,9 @@
+@@ -4365,7 +5805,9 @@
                                  source: str = "consolidation", importance: float = 0.6,
                                  metadata: Dict = None, valid_until: str = None,
                                  scope: str = "session",
@@ -1826,7 +2085,7 @@
          """
          Store a consolidated summary into episodic_memory with optional embedding.
  
-@@ -4410,7 +5615,8 @@
+@@ -4410,7 +5852,8 @@
          vec = None
          if _embeddings.available():
              try:
@@ -1836,7 +2095,7 @@
              except Exception as exc:
                  logger.warning(
                      "consolidate_to_episodic: embedding failed, storing "
-@@ -4418,6 +5624,19 @@
+@@ -4418,6 +5861,19 @@
                      type(exc).__name__, exc,
                  )
          cursor = self.conn.cursor()
@@ -1856,7 +2115,7 @@
          cursor.execute("""
              INSERT INTO episodic_memory
              (id, content, source, timestamp, session_id, importance, metadata_json, summary_of, valid_until, scope,
-@@ -4465,11 +5684,13 @@
+@@ -4465,11 +5921,13 @@
          # the consolidator's `consolidate_fact` then used as the veracity
          # weight in its confidence update -- undermining the very signal
          # we just preserved in the episodic INSERT.
@@ -1875,7 +2134,7 @@
          return memory_id
  
      # ------------------------------------------------------------------
-@@ -5463,7 +6684,8 @@
+@@ -5463,7 +6921,8 @@
                 fts_weight: float = None,
                 importance_weight: float = None,
                 explain: bool = False,
@@ -1885,7 +2144,7 @@
          """
          Hybrid recall across working_memory + episodic_memory.
          Uses sqlite-vec + FTS5 for episodic, FTS5 for working.
-@@ -5526,6 +6748,7 @@
+@@ -5526,6 +6985,7 @@
          if os.environ.get("MNEMOSYNE_POLYPHONIC_RECALL", "0") == "1":
              poly_results = self._recall_polyphonic(
                  query, top_k,
@@ -1893,7 +2152,7 @@
                  from_date=from_date, to_date=to_date,
                  source=source, topic=topic,
                  author_id=author_id, author_type=author_type,
-@@ -5549,6 +6772,7 @@
+@@ -5549,6 +7009,7 @@
          results = []
          query_lower = query.lower()
          query_words = _recall_tokens(query_lower)
@@ -1901,7 +2160,7 @@
  
          # ---- Configurable hybrid scoring setup (Phase 4) ----
          vw, fw, iw = _normalize_weights(vec_weight, fts_weight, importance_weight)
-@@ -5603,6 +6827,26 @@
+@@ -5603,6 +7064,26 @@
          embeddings_available = _embeddings.available()
          query_embedding = None
          query_embedding_computed = False
@@ -1928,7 +2187,7 @@
  
          def _get_query_embedding():
              nonlocal query_embedding, query_embedding_computed
-@@ -5610,11 +6854,25 @@
+@@ -5610,11 +7091,25 @@
                  return None
              if not query_embedding_computed:
                  query_embedding_computed = True
@@ -1959,7 +2218,7 @@
              return query_embedding
  
          # ---- Temporal scoring setup ----
-@@ -5645,9 +6903,14 @@
+@@ -5645,9 +7140,14 @@
          _wm_had_candidates = False
          _em_had_candidates = False
  
@@ -1975,8 +2234,43 @@
          except Exception:
              wm_fts = []
          _wm_fts_raw_count = len(wm_fts)
-@@ -5707,6 +6970,34 @@
+@@ -5705,8 +7205,61 @@
+             wm_params.append(channel_id)
+         
          wm_where = " AND ".join(wm_where_clauses)
++        # LOCAL PATCH: resolve the id index once per recall. With a scope or
++        # channel index present the planner scans a session branch per id
++        # (27 ms); INDEXED BY makes it a primary-key probe (0.25 ms).
++        wm_id_index = _working_memory_id_index(self.conn)
++
++        def _fetch_working_candidates(candidate_ids) -> List:
++            """Fetch candidate rows by id, forcing the id index when present."""
++            placeholders = ",".join("?" * len(candidate_ids))
++            select = (
++                "SELECT id, content, source, timestamp, importance, recall_count, last_recalled, "
++                "valid_until, superseded_by, scope, author_id, author_type, channel_id, veracity, memory_type "
++                "FROM working_memory{hint} WHERE id IN ({placeholders}) AND {where}"
++            )
++            params = (*tuple(candidate_ids), *wm_params)
++            hinted = select.format(
++                hint=f' INDEXED BY "{wm_id_index}"' if wm_id_index else "",
++                placeholders=placeholders,
++                where=wm_where,
++            )
++            if not wm_id_index:
++                return self.conn.execute(hinted, params).fetchall()
++            try:
++                return self.conn.execute(hinted, params).fetchall()
++            except sqlite3.OperationalError:
++                # A schema the resolver misread (or an index the planner
++                # rejects) must still answer, just without the hint.
++                logger.debug(
++                    "working-memory id index hint %r rejected; retrying unhinted",
++                    wm_id_index, exc_info=True,
++                )
++                return self.conn.execute(
++                    hinted.replace(f' INDEXED BY "{wm_id_index}"', ""), params
++                ).fetchall()
  
          # ---- Working memory (vector search) ----
 +        # Prefetch and score FTS rows while the embedding worker runs. Reuse
@@ -1987,15 +2281,7 @@
 +        content_token_by_id: Dict[str, Set[str]] = {}
 +        if wm_ids:
 +            try:
-+                placeholders = ",".join("?" * len(wm_ids))
-+                cursor = self.conn.cursor()
-+                cursor.execute(f"""
-+                    SELECT id, content, source, timestamp, importance, recall_count, last_recalled, valid_until, superseded_by, scope, author_id, author_type, channel_id, veracity, memory_type
-+                    FROM working_memory
-+                    WHERE id IN ({placeholders})
-+                      AND {wm_where}
-+                """, (*tuple(wm_ids), *wm_params))
-+                rows = cursor.fetchall()
++                rows = _fetch_working_candidates(wm_ids)
 +                for candidate_row in rows:
 +                    content_lower = candidate_row["content"].lower()
 +                    content_token_by_id[candidate_row["id"]] = set(_recall_tokens(content_lower))
@@ -2010,7 +2296,7 @@
          wm_vec_sims = {}
          if embeddings_available:
              try:
-@@ -5727,22 +7018,30 @@
+@@ -5727,22 +7280,22 @@
              _wm_had_candidates = True
          # If both FTS and vec produced nothing, the WM fallback at
          # the else-branch below fires. Recording the fallback signal
@@ -2033,15 +2319,7 @@
 -            """, (*tuple(wm_ids), *wm_params))
 -            rows = cursor.fetchall()
 +            if rows is None or wm_ids != wm_fts_ids:
-+                placeholders = ",".join("?" * len(wm_ids))
-+                cursor = self.conn.cursor()
-+                cursor.execute(f"""
-+                    SELECT id, content, source, timestamp, importance, recall_count, last_recalled, valid_until, superseded_by, scope, author_id, author_type, channel_id, veracity, memory_type
-+                    FROM working_memory
-+                    WHERE id IN ({placeholders})
-+                      AND {wm_where}
-+                """, (*tuple(wm_ids), *wm_params))
-+                rows = cursor.fetchall()
++                rows = _fetch_working_candidates(wm_ids)
 +                for candidate_row in rows:
 +                    if candidate_row["id"] not in lexical_by_id:
 +                        content_lower = candidate_row["content"].lower()
@@ -2052,7 +2330,7 @@
          else:
              # Fallback: fetch recent items and score in Python (old path)
              cursor = self.conn.cursor()
-@@ -5756,7 +7055,7 @@
+@@ -5756,7 +7309,7 @@
              rows = cursor.fetchall()
              # [C4] _wm_fallback_kept incremented per-row inside the
              # scoring loop above. record_fallback_used was already
@@ -2061,7 +2339,7 @@
  
          _wm_after_filter_count = len(rows)
  
-@@ -5770,46 +7069,86 @@
+@@ -5770,46 +7323,86 @@
              rng = 1.0
  
          min_relevance = _minimum_recall_relevance(query_words)
@@ -2163,7 +2441,7 @@
                  # Temporal boost (Phase 3)
                  if temporal_weight > 0.0:
                      t_boost = _temporal_boost(row["timestamp"], parsed_query_time, th_halflife)
-@@ -5836,7 +7175,7 @@
+@@ -5836,7 +7429,7 @@
                      "tier": "working",
                      "score": round(score, 4),
                      "keyword_score": round(relevance, 4),
@@ -2172,7 +2450,7 @@
                      "fts_score": round(relevance, 4) if wm_ranks else 0.0,
                      "importance": row["importance"],
                      "recall_count": row["recall_count"] or 0,
-@@ -5893,7 +7232,7 @@
+@@ -5893,7 +7486,7 @@
                  else:
                      decay = _recency_decay(row["timestamp"])
                      score = (0.6 + row["importance"] * 0.2) * (0.7 + 0.3 * decay)
@@ -2181,7 +2459,7 @@
                      # Temporal boost (Phase 3)
                      if temporal_weight > 0.0:
                          t_boost = _temporal_boost(row["timestamp"], parsed_query_time, th_halflife)
-@@ -5906,7 +7245,10 @@
+@@ -5906,7 +7499,10 @@
                          "tier": "working",
                          "score": round(score, 4),
                          "keyword_score": 0.0,
@@ -2193,7 +2471,7 @@
                          "fts_score": 0.0,
                          "importance": row["importance"],
                          "recall_count": row["recall_count"] or 0,
-@@ -5955,7 +7297,7 @@
+@@ -5955,7 +7551,7 @@
                  else:
                      decay = _recency_decay(row["timestamp"])
                      score = (0.6 + row["importance"] * 0.2) * (0.7 + 0.3 * decay)
@@ -2202,7 +2480,7 @@
                      # Temporal boost (Phase 3)
                      if temporal_weight > 0.0:
                          t_boost = _temporal_boost(row["timestamp"], parsed_query_time, th_halflife)
-@@ -5968,14 +7310,12 @@
+@@ -5968,14 +7564,12 @@
                          "tier": "episodic",
                          "score": round(score, 4),
                          "keyword_score": 0.0,
@@ -2223,7 +2501,7 @@
                          "fts_score": 0.0,
                          "importance": row["importance"],
                          "recall_count": row["recall_count"] or 0,
-@@ -6016,7 +7356,7 @@
+@@ -6016,7 +7610,7 @@
                  else:
                      decay = _recency_decay(row["timestamp"])
                      score = (0.5 + row["importance"] * 0.2) * (0.7 + 0.3 * decay)
@@ -2232,7 +2510,7 @@
                      # Temporal boost (Phase 3)
                      if temporal_weight > 0.0:
                          t_boost = _temporal_boost(row["timestamp"], parsed_query_time, th_halflife)
-@@ -6029,7 +7369,10 @@
+@@ -6029,7 +7623,10 @@
                          "tier": "working",
                          "score": round(score, 4),
                          "keyword_score": 0.0,
@@ -2244,7 +2522,7 @@
                          "fts_score": 0.0,
                          "importance": row["importance"],
                          "recall_count": row["recall_count"] or 0,
-@@ -6077,7 +7420,7 @@
+@@ -6077,7 +7674,7 @@
                  else:
                      decay = _recency_decay(row["timestamp"])
                      score = (0.5 + row["importance"] * 0.2) * (0.7 + 0.3 * decay)
@@ -2253,7 +2531,7 @@
                      # Temporal boost (Phase 3)
                      if temporal_weight > 0.0:
                          t_boost = _temporal_boost(row["timestamp"], parsed_query_time, th_halflife)
-@@ -6090,14 +7433,12 @@
+@@ -6090,14 +7687,12 @@
                          "tier": "episodic",
                          "score": round(score, 4),
                          "keyword_score": 0.0,
@@ -2274,7 +2552,7 @@
                          "fts_score": 0.0,
                          "importance": row["importance"],
                          "recall_count": row["recall_count"] or 0,
-@@ -6123,21 +7464,28 @@
+@@ -6123,21 +7718,28 @@
                  query_bv = _mib(emb_result)
  
          # ---- Episodic memory (vec + FTS5 hybrid) ----
@@ -2309,7 +2587,7 @@
  
          fts_results = {}
          fts_rows = _fts_search(self.conn, query, k=max(top_k * 3, 20))
-@@ -6222,12 +7570,13 @@
+@@ -6222,12 +7824,13 @@
              _em_candidate_rows = []
          for row in _em_candidate_rows:
              rid = row["rowid"]
@@ -2324,7 +2602,7 @@
  
              # Phase 5: Graph + fact voices (polyphonic recall bonus).
              # Each block gated by an A/B toggle: `MNEMOSYNE_GRAPH_BONUS=0`,
-@@ -6245,7 +7594,7 @@
+@@ -6245,7 +7848,7 @@
              # candidate answers a broad natural-language query. Require enough
              # lexical coverage before admitting FTS-only episodic rows, while
              # still allowing genuinely strong vector-only hits through.
@@ -2333,7 +2611,7 @@
                  continue
              if self.episodic_graph is not None and not _env_disabled("MNEMOSYNE_GRAPH_BONUS"):
                  try:
-@@ -6295,7 +7644,7 @@
+@@ -6295,7 +7898,7 @@
                  binary_bonus = 0.0
  
              score = max(base_score, lexical * 0.8) * (0.7 + 0.3 * decay)
@@ -2342,7 +2620,7 @@
              score += graph_bonus + fact_bonus + binary_bonus  # Phase 5: polyphonic bonuses
              # Temporal boost (Phase 3)
              if temporal_weight > 0.0:
-@@ -6316,7 +7665,7 @@
+@@ -6316,7 +7919,7 @@
                  "tier": "episodic",
                  "score": round(score, 4),
                  "keyword_score": round(lexical, 4),
@@ -2351,7 +2629,7 @@
                  "fts_score": round(fts, 4),
                  "importance": row["importance"],
                  "recall_count": row["recall_count"] or 0,
-@@ -6370,7 +7719,7 @@
+@@ -6370,7 +7973,7 @@
                      rc_share = (1.0 - iw) * 0.4
                      base_score = relevance * kw_share + row["importance"] * iw + (relevance ** 2) * 0.08
                      score = base_score * (rc_share + (1.0 - rc_share) * decay)
@@ -2360,7 +2638,7 @@
  
                      # Phase 5: Graph + fact + binary bonuses for fallback.
                      # Gated by the same toggles as the main loop above
-@@ -6420,16 +7769,12 @@
+@@ -6420,16 +8023,12 @@
                          "tier": "episodic",
                          "score": round(score, 4),
                          "keyword_score": round(relevance, 4),
@@ -2383,10 +2661,17 @@
                          "fts_score": 0.0,
                          "importance": row["importance"],
                          "recall_count": row["recall_count"] or 0,
-@@ -6519,14 +7864,26 @@
+@@ -6518,15 +8117,32 @@
+                 "recency_decay": r.get("recency_decay", 0.0),
              })
  
-         results.sort(key=lambda x: x["score"], reverse=True)
+-        results.sort(key=lambda x: x["score"], reverse=True)
++        # LOCAL PATCH: deterministic tie-break. A score tie at the top_k
++        # cutoff must not select different rows when SQLite picks a
++        # different fetch order.
++        results.sort(
++            key=lambda x: (x["score"], str(x.get("id") or "")), reverse=True
++        )
 +        # LOCAL PATCH: MNEMOSYNE_RECALL_CORRECTION_PRIORITY -- publish the group
 +        # and newest-first rank for the rows that carry one. The provider's
 +        # prefetch re-sorts and dedups by quality-adjusted score, and needs the
@@ -2412,7 +2697,7 @@
          )
          # --- MEMORIA structured fact supplement ---
          # Treat structured facts as another candidate source, not a forced
-@@ -6538,7 +7895,23 @@
+@@ -6538,7 +8154,23 @@
              if _memoria_result and _memoria_result.get("source") != "fallback":
                  _ctx = _memoria_result.get("context", "")
                  _memoria_relevance = _lexical_relevance(query_words, _ctx, query_lower)
@@ -2437,7 +2722,7 @@
                      results.append({
                          "id": f"memoria_{_memoria_result['source']}",
                          "content": f"[MEMORIA {_memoria_result['source']}]\n{_ctx}",
-@@ -6558,10 +7931,26 @@
+@@ -6558,10 +8190,26 @@
                      ]
                      if _source_ids:
                          _ph = ",".join("?" * len(_source_ids))
@@ -2466,7 +2751,7 @@
                          ).fetchall()
                          for _row in _src_rows:
                              results.append({
-@@ -6583,6 +7972,11 @@
+@@ -6583,6 +8231,11 @@
          except Exception:
              pass  # MEMORIA retrieval is best-effort
  
@@ -2478,7 +2763,7 @@
          if len(query_words) >= 4 and len(results) > top_k:
              # Multi-aspect questions often need several rows, not five variants
              # of one aspect. Greedily prefer rows that add not-yet-covered exact
-@@ -6604,45 +7998,100 @@
+@@ -6604,45 +8257,100 @@
                  covered.update(set(_recall_tokens(picked.get("content", "").lower())) & q_word_set)
              results = selected + pool
  
@@ -2503,7 +2788,7 @@
 +
          _ranked_results_for_explain = list(results) if _explain_trace is not None else None
          final_results = results[:top_k]
-+
+ 
 +        # [Fact Recall Integration] Optionally merge LLM-extracted facts
 +        # into the standard recall output. Gated behind
 +        # MNEMOSYNE_FACT_RECALL_ENABLED=1 for backward compatibility.
@@ -2536,7 +2821,7 @@
 +                final_results = final_results[:top_k]
 +            except Exception:
 +                logger.debug("fact recall integration failed (non-fatal)", exc_info=True)
- 
++
          # --- Recall tracking: increment counts + set last_recalled ---
          now_iso = datetime.now().isoformat()
          wm_ids = [r["id"] for r in final_results if r.get("tier") == "working"]
@@ -2551,11 +2836,7 @@
 -        if wm_ids:
 -            placeholders = ",".join("?" * len(wm_ids))
 -            rec_params = [now_iso, *tuple(wm_ids)]
-+        # LOCAL PATCH: P64 scope a non-fsyncing commit around diagnostic
-+        # recall-counter writes only; content writes keep full durability.
-+        with _bounded_recall_attribution(self.conn):
-+            cursor = self.conn.cursor()
-             if channel_id:
+-            if channel_id:
 -                rec_params.extend(_session_scope_params(self.session_id, channel_id, cross_session=cross_session))
 -            elif not (author_id or author_type):
 -                rec_params.extend(_session_scope_params(self.session_id, cross_session=cross_session))
@@ -2567,7 +2848,11 @@
 -        if em_ids:
 -            placeholders = ",".join("?" * len(em_ids))
 -            rec_params = [now_iso, *tuple(em_ids)]
--            if channel_id:
++        # LOCAL PATCH: P64 scope a non-fsyncing commit around diagnostic
++        # recall-counter writes only; content writes keep full durability.
++        with _bounded_recall_attribution(self.conn):
++            cursor = self.conn.cursor()
+             if channel_id:
 -                rec_params.extend(_session_scope_params(self.session_id, channel_id, cross_session=cross_session))
 -            elif not (author_id or author_type):
 -                rec_params.extend(_session_scope_params(self.session_id, cross_session=cross_session))
@@ -2610,11 +2895,10 @@
  
          # [C4] Final tier-attribution records. Each counter holds the
          # number of kept rows attributed to that tier on this call.
-@@ -6670,33 +8119,6 @@
-         )
+@@ -6671,33 +8379,6 @@
          _truly_empty = (len(final_results) == 0) and (_total_kept == 0)
          _recall_diag.record_call(truly_empty=_truly_empty)
--
+ 
 -        # [Fact Recall Integration] Optionally merge LLM-extracted facts
 -        # into the standard recall output. Gated behind
 -        # MNEMOSYNE_FACT_RECALL_ENABLED=1 for backward compatibility.
@@ -2641,10 +2925,11 @@
 -                final_results = final_results[:top_k]
 -            except Exception:
 -                logger.debug("fact recall integration failed (non-fatal)", exc_info=True)
- 
+-
          if _explain_trace is not None:
              _explain_trace.set_embedding(
-@@ -6816,6 +8238,8 @@
+                 available=embeddings_available,
+@@ -6816,6 +8497,8 @@
                  "embedding_query_prefix": os.environ.get("MNEMOSYNE_EMBEDDING_QUERY_PREFIX", ""),
                  "beam_optimizations": _BEAM_MODE,
                  "polyphonic_recall": os.environ.get("MNEMOSYNE_POLYPHONIC_RECALL", "0") == "1",
@@ -2653,7 +2938,7 @@
                  "query_intent": os.environ.get("MNEMOSYNE_QUERY_INTENT", "0") == "1",
                  "fact_recall": os.environ.get("MNEMOSYNE_FACT_RECALL_ENABLED", "0") == "1",
                  "lenient_fact_match": _env_truthy("MNEMOSYNE_LENIENT_FACT_MATCH"),
-@@ -6922,7 +8346,8 @@
+@@ -6922,7 +8605,8 @@
  
          # 4. Run base recall with expanded query
          results = self.recall(
@@ -2663,7 +2948,7 @@
          )
          if explain:
              return results
-@@ -7009,17 +8434,146 @@
+@@ -7009,17 +8693,146 @@
              except Exception:
                  logger.info("Regex extraction failed, skipping", exc_info=True)
  
@@ -2676,7 +2961,7 @@
              self._query_cache.put_opaque(cache_key, results)
  
          return results
-+
+ 
 +    # LOCAL PATCH: only exact source reproduction and preserved labels pass.
 +    @staticmethod
 +    def _sleep_coverage_labels(items: List[Dict]):
@@ -2800,7 +3085,7 @@
 +        present = set(ids)
 +        drop = {child for child, parent in parent_of.items() if parent in present}
 +        return [r for r in results if r.get("id") not in drop]
- 
++
      def _dedup_cross_tier_summary_links(
          self,
          results: List[Dict],
@@ -2810,7 +3095,7 @@
      ) -> List[Dict]:
          """E3.a.3: drop the lower-scored side of any (episodic_summary,
          working_memory_sources) cluster where both surface in the same recall.
-@@ -7031,29 +8585,23 @@
+@@ -7031,29 +8844,23 @@
          side-by-side AND compounds `recall_count` twice for the same
          logical fact -- the row's history boost double-counts on every call.
  
@@ -2857,7 +3142,7 @@
  
          Preserves input order on retained rows. Returns the input list
          unchanged (same object) if no episodic rows are present or no
-@@ -7061,15 +8609,12 @@
+@@ -7061,15 +8868,12 @@
  
          Args:
              results: scored row dicts; each carries `id`, `tier`, `score`.
@@ -2879,7 +3164,7 @@
  
          Caveats:
            - Does NOT dedup ep ↔ ep (two summaries covering overlapping
-@@ -7087,35 +8632,85 @@
+@@ -7087,36 +8891,86 @@
          returning the input list unchanged. Used by the BEAM-recovery
          Phase 4 ablation to isolate the dedup's contribution.
          """
@@ -2969,7 +3254,7 @@
  
          if not summary_map:
              return results
-+
+ 
 +        decisions: List[Dict[str, Any]] = []
 +
 +        def _ineligible_reason(ep_id: str, covered: set) -> str:
@@ -2982,10 +3267,11 @@
 +            if len(covered) > 1:
 +                return "multi_fact_bundle"
 +            return ""
- 
++
          # Per-tier score lookups disambiguate cross-tier id collisions
          # (theoretically possible since `id TEXT PRIMARY KEY` is per-table).
-@@ -7133,18 +8728,51 @@
+         wm_scores = {r["id"]: r.get("score", 0.0) for r in results
+@@ -7133,18 +8987,51 @@
                  continue
              ep_score = ep_scores[ep_id]
              # Filter to wms actually present in results.
@@ -3044,7 +3330,7 @@
  
          if not (drop_wm_ids or drop_ep_ids):
              return results
-@@ -7243,7 +8871,8 @@
+@@ -7243,7 +9130,8 @@
                             channel_id: Optional[str] = None,
                             veracity: Optional[str] = None,
                             memory_type: Optional[str] = None,
@@ -3054,7 +3340,7 @@
          """[E5] Polyphonic recall path.
  
          Delegates to PolyphonicRecallEngine when MNEMOSYNE_POLYPHONIC_RECALL=1.
-@@ -7354,6 +8983,8 @@
+@@ -7354,6 +9242,8 @@
          # rather than relying on the diversity rerank to handle
          # summary↔source duplicates implicitly.
          final = self._dedup_cross_tier_summary_links(final)
@@ -3063,7 +3349,17 @@
          final = final[:top_k]
          # Rebuild recall_count attribution lists from the deduped final
          # so dropped duplicates aren't credited with a recall.
-@@ -7862,7 +9493,20 @@
+@@ -7771,6 +9661,9 @@
+     # Scratchpad
+     # ------------------------------------------------------------------
+     def scratchpad_write(self, content: str) -> str:
++        # LOCAL PATCH: the scratchpad is persistent storage; reuse the capture
++        # policy so a note cannot hide a credential the memory paths redact.
++        content = _redact_capture_secrets(content)
+         pad_id = _generate_id(content)
+         ts = datetime.now().isoformat()
+         self.conn.execute("""
+@@ -7862,7 +9755,20 @@
              compressed += " [...]"
          return compressed
  
@@ -3085,7 +3381,7 @@
          """Refresh dense-recall embedding stores for an episodic row whose
          content has been mutated (degraded). Without this the
          vec_episodes / memory_embeddings / binary_vector entries continue
-@@ -7878,13 +9522,11 @@
+@@ -7878,13 +9784,11 @@
          """
          cursor = self.conn.cursor()
  
@@ -3102,7 +3398,7 @@
              if vec is not None:
                  # vec_episodes is a sqlite-vec virtual table; vec0 doesn't
                  # support UPDATE on the embedding column reliably, so we
-@@ -7926,7 +9568,82 @@
+@@ -7926,7 +9830,82 @@
                  (memory_id,),
              )
  
@@ -3186,7 +3482,7 @@
          """Degrade old episodic memories through tier 1→2→3 compression.
  
          Tier 1 (0-TIER2_DAYS): Full detail, 1.0x recall weight
-@@ -7944,6 +9661,17 @@
+@@ -7944,6 +9923,17 @@
          now = datetime.now()
          results = {"status": "dry_run" if dry_run else "degraded",
                     "tier1_to_tier2": 0, "tier2_to_tier3": 0}
@@ -3204,7 +3500,7 @@
  
          # --- Find candidates for degradation ---
          tier2_cutoff = (now - timedelta(days=TIER2_DAYS)).isoformat()
-@@ -7952,9 +9680,9 @@
+@@ -7952,9 +9942,9 @@
          # Tier 1 → Tier 2: old enough, still at tier 1.
          # rowid is selected so the embedding refresh can address vec_episodes.
          try:
@@ -3216,7 +3512,7 @@
                  ORDER BY created_at ASC LIMIT ?
              """, (tier2_cutoff, DEGRADE_BATCH_SIZE))
              tier1_rows = cursor.fetchall()
-@@ -7968,9 +9696,9 @@
+@@ -7968,9 +9958,9 @@
  
          # Tier 2 → Tier 3: very old, at tier 2
          try:
@@ -3228,7 +3524,7 @@
                  ORDER BY created_at ASC LIMIT ?
              """, (tier3_cutoff, DEGRADE_BATCH_SIZE // 2))
              tier2_rows = cursor.fetchall()
-@@ -7997,36 +9725,50 @@
+@@ -7997,36 +9987,50 @@
          # (caught by /review for C18.b).
          from mnemosyne.core import local_llm
          for row in tier1_rows:
@@ -3268,6 +3564,7 @@
 +                # No database transaction is open during summarization/embedding.
 +                cursor.execute("SAVEPOINT degrade_row")
                  try:
+-                    cursor.execute("ROLLBACK TO degrade_row")
 +                    cursor.execute(
 +                        "UPDATE episodic_memory SET content = ?, tier = 2, degraded_at = ? "
 +                        "WHERE id = ? AND tier = 1 AND content = ?",
@@ -3279,15 +3576,14 @@
 +                            row["id"], row["rowid"], final_content,
 +                            db_lock=db_lock, prepared=prepared,
 +                        )
-+                    cursor.execute("RELEASE degrade_row")
+                     cursor.execute("RELEASE degrade_row")
 +                    if updated:
 +                        results["tier1_to_tier2"] += 1
-+                except Exception:
-                     cursor.execute("ROLLBACK TO degrade_row")
-                     cursor.execute("RELEASE degrade_row")
--                except Exception:
+                 except Exception:
 -                    logger.info("Regex extraction failed, skipping", exc_info=True)
 -
++                    cursor.execute("ROLLBACK TO degrade_row")
++                    cursor.execute("RELEASE degrade_row")
 +                    raise
 +            except Exception:
 +                logger.info("Regex extraction failed, skipping", exc_info=True)
@@ -3297,7 +3593,7 @@
              try:
                  content = row["content"]
                  if SMART_COMPRESS and len(content) > TIER3_MAX_CHARS:
-@@ -8035,21 +9777,39 @@
+@@ -8035,21 +10039,39 @@
                      compressed = content[:TIER3_MAX_CHARS]
                      if len(content) > TIER3_MAX_CHARS:
                          compressed += " [...]"
@@ -3322,6 +3618,7 @@
 +                    prepared = self._prepare_episodic_embedding(compressed, db_lock=db_lock)
 +                cursor.execute("SAVEPOINT degrade_row")
                  try:
+-                    cursor.execute("ROLLBACK TO degrade_row")
 +                    cursor.execute(
 +                        "UPDATE episodic_memory SET content = ?, tier = 3, degraded_at = ? "
 +                        "WHERE id = ? AND tier = 2 AND content = ?",
@@ -3333,22 +3630,21 @@
 +                            row["id"], row["rowid"], compressed,
 +                            db_lock=db_lock, prepared=prepared,
 +                        )
-+                    cursor.execute("RELEASE degrade_row")
+                     cursor.execute("RELEASE degrade_row")
 +                    if updated:
 +                        results["tier2_to_tier3"] += 1
-+                except Exception:
-                     cursor.execute("ROLLBACK TO degrade_row")
-                     cursor.execute("RELEASE degrade_row")
--                except Exception:
+                 except Exception:
 -                    logger.info("Regex extraction failed, skipping", exc_info=True)
 -
++                    cursor.execute("ROLLBACK TO degrade_row")
++                    cursor.execute("RELEASE degrade_row")
 +                    raise
 +            except Exception:
 +                logger.info("Regex extraction failed, skipping", exc_info=True)
          self.conn.commit()
          return results
  
-@@ -8261,7 +10021,37 @@
+@@ -8261,7 +10283,37 @@
              "candidate_ids": candidate_ids,
          }
  
@@ -3387,7 +3683,7 @@
          """
          Consolidate old working_memory for this session into episodic summaries.
          Uses a local lightweight LLM when available; falls back to aaak
-@@ -8369,6 +10159,10 @@
+@@ -8369,6 +10421,10 @@
          conflicts_resolved = 0
          model_refresh_proposals = 0
          model_refresh_applied = 0
@@ -3398,18 +3694,18 @@
          for source, items in grouped.items():
              lines = [item["content"] for item in items]
              ids = [item["id"] for item in items]
-@@ -8382,6 +10176,10 @@
-                 if item.get("valid_until"):
+@@ -8383,6 +10439,10 @@
                      if aggregated_valid_until is None or item["valid_until"] < aggregated_valid_until:
                          aggregated_valid_until = item["valid_until"]
-+
+ 
 +            # LOCAL PATCH: mixed-visibility content must never be promoted.
 +            if coverage_enabled and any((item.get("scope") or "session") != "global" for item in items):
 +                aggregated_scope = "session"
- 
++
              # E4.a.1: aggregate per-row veracity into the summary's
              # veracity label. Mode of sources with conservative tie-break.
-@@ -8409,8 +10207,21 @@
+             # Pre-fix the episodic INSERT omitted veracity and the row
+@@ -8409,8 +10469,21 @@
                              newer_content,
                              session_id=self.session_id,
                              db_path=self.db_path,
@@ -3431,7 +3727,7 @@
                              if not dry_run:
                                  self.invalidate(older_id, replacement_id=newer_id)
                              conflicts_resolved += 1
-@@ -8428,20 +10239,32 @@
+@@ -8428,20 +10501,32 @@
                  # Uses CompressionPlugin (registered in plugins.py). The env
                  # var MNEMOSYNE_USE_CAVEMAN still works as a deprecated
                  # fallback — see CompressionPlugin for deprecation warning.
@@ -3471,7 +3767,7 @@
                              if chunk_summary:
                                  chunk_summaries.append(chunk_summary)
                          if chunk_summaries:
-@@ -8449,9 +10272,9 @@
+@@ -8449,9 +10534,9 @@
                              if len(chunk_summaries) == 1:
                                  summary = chunk_summaries[0]
                              else:
@@ -3484,7 +3780,7 @@
                                  )
                                  # If second-pass also overflows, concatenate
                                  if not summary:
-@@ -8471,6 +10294,29 @@
+@@ -8471,6 +10556,29 @@
                  compressed = aaak_encode(combined)
                  summary = f"[{source}] {compressed}"
  
@@ -3514,7 +3810,7 @@
              # --- Phase 2: model-refresh inference for canonical model slots ---
              # This follows sleep by default. It asks the same configured LLM path
              # for structured candidate updates, then stores pending proposal rows
-@@ -8478,10 +10324,11 @@
+@@ -8478,10 +10586,11 @@
              proposals = []
              agent_context = str(getattr(self, "agent_context", "") or "").strip().lower()
              model_refresh_owner_id = str(getattr(self, "canonical_owner_id", "") or "").strip() or "default"
@@ -3528,7 +3824,7 @@
                  except Exception:
                      proposals = []
              model_refresh_proposals += len(proposals)
-@@ -8492,7 +10339,7 @@
+@@ -8492,7 +10601,7 @@
                  # the claim survives -- the rows show as consolidated but
                  # without a summary. That's preferable to a phantom-summary-
                  # without-claim race the previous ordering allowed.
@@ -3537,7 +3833,7 @@
                      summary=summary,
                      source_wm_ids=ids,
                      source="sleep_consolidation",
-@@ -8503,9 +10350,38 @@
+@@ -8503,9 +10612,38 @@
                      metadata={
                          "original_count": len(items),
                          "source": source,
@@ -3578,7 +3874,7 @@
                  if proposals:
                      from mnemosyne.core import model_refresh
                      proposal_ts = datetime.now().isoformat()
-@@ -8519,6 +10395,7 @@
+@@ -8519,6 +10657,7 @@
                              scope="session",
                              veracity="inferred",
                              trust_tier="DERIVED",
@@ -3586,7 +3882,7 @@
                          )
                          # Proposal rows are review artifacts from this sleep pass,
                          # not fresh raw memories that should recursively trigger
-@@ -8556,13 +10433,13 @@
+@@ -8556,13 +10695,13 @@
              """, (
                  self.session_id,
                  len(consolidated_ids),
@@ -3602,7 +3898,7 @@
  
          logger.info(
              "sleep: consolidated=%d summaries=%d conflicts=%d llm=%s method=%s",
-@@ -8582,7 +10459,8 @@
+@@ -8582,7 +10721,8 @@
              "model_refresh": {
                  "proposals": model_refresh_proposals,
                  "applied": model_refresh_applied,
@@ -3612,7 +3908,7 @@
          }
  
      def sleep_all_sessions(self, dry_run: bool = False, force: bool = False) -> Dict:
-@@ -8941,6 +10819,9 @@
+@@ -8941,6 +11081,9 @@
                  item.get("consolidated_at"),
                  item.get("consolidation_claimed_at"),
              ))

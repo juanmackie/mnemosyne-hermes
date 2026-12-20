@@ -1514,6 +1514,1071 @@ def test_remember_dedup_stays_session_local():
             assert second.get(other)["importance"] == 0.7
 
 
+def test_label_narrowing_keeps_the_newest_engine_correction():
+    """A query that matches only the predecessor's label still answers rank 0.
+
+    The engine ranks the correction first and publishes correction_group/rank;
+    P48 narrowing must not drop it just because the correction's own canonical
+    name does not contain the query. A history question publishes no correction
+    metadata and keeps returning the superseded statement.
+    """
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            _remember_id(
+                provider,
+                "The amber731 deployment database is SQLite.",
+                metadata={"canonical_name": "amber731 deployment database"},
+            )
+            _remember_id(
+                provider,
+                "Correction: the amber731 deployment database is MariaDB.",
+                metadata={"canonical_name": "MariaDB"},
+            )
+            current = _call(
+                provider,
+                "mnemosyne_recall",
+                {"query": "amber731 deployment database", "limit": 10},
+            )
+            assert [row["content"] for row in current["results"]] == [
+                "Correction: the amber731 deployment database is MariaDB."
+            ], current
+            history = _call(
+                provider,
+                "mnemosyne_recall",
+                {"query": "what was the amber731 deployment database before", "limit": 10},
+            )
+            assert any("SQLite" in row["content"] for row in history["results"]), history
+        finally:
+            provider.shutdown()
+
+
+_SYNTHETIC_TOKEN = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0"
+_NESTED_TOKEN = {
+    "note": {"token": _SYNTHETIC_TOKEN},
+    "items": ["safe", _SYNTHETIC_TOKEN],
+    "count": 3,
+}
+
+
+def _working_row(provider, memory_id):
+    return provider._beam.conn.execute(
+        "SELECT content, metadata_json FROM working_memory WHERE id = ?", (memory_id,)
+    ).fetchone()
+
+
+def _current_canonical_body(provider, category, name):
+    row = provider._beam.conn.execute(
+        "SELECT body FROM canonical_facts WHERE category = ? AND name = ? AND valid_until IS NULL",
+        (category, name),
+    ).fetchone()
+    return row[0] if row is not None else None
+
+
+def test_storage_write_boundaries_redact_credentials():
+    """remember metadata, update, batch update and scratchpad share one policy."""
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            remembered = _remember_id(
+                provider, f"keep {_SYNTHETIC_TOKEN} me", metadata=_NESTED_TOKEN
+            )
+            content, metadata = _working_row(provider, remembered)
+            assert _SYNTHETIC_TOKEN not in content
+            assert _SYNTHETIC_TOKEN not in metadata
+            assert json.loads(metadata)["count"] == 3, "non-string metadata was rewritten"
+
+            target = _remember_id(provider, "benign row for update")
+            _call(
+                provider,
+                "mnemosyne_update",
+                {
+                    "memory_id": target,
+                    "content": f"edited {_SYNTHETIC_TOKEN} row",
+                },
+            )
+            assert _SYNTHETIC_TOKEN not in _working_row(provider, target)[0]
+
+            batched = _remember_id(provider, "benign row for batch update")
+            _call(
+                provider,
+                "mnemosyne_batch",
+                {
+                    "operations": [
+                        {
+                            "action": "update",
+                            "memory_id": batched,
+                            "content": f"batch {_SYNTHETIC_TOKEN} edit",
+                        }
+                    ]
+                },
+            )
+            assert _SYNTHETIC_TOKEN not in _working_row(provider, batched)[0]
+
+            _call(
+                provider,
+                "mnemosyne_scratchpad_write",
+                {
+                    "content": f"scratch {_SYNTHETIC_TOKEN} pad",
+                },
+            )
+            pad = provider._beam.conn.execute(
+                "SELECT content FROM scratchpad ORDER BY updated_at DESC LIMIT 1"
+            ).fetchone()[0]
+            assert _SYNTHETIC_TOKEN not in pad
+        finally:
+            provider.shutdown()
+
+
+def test_canonical_and_task_progress_writes_redact_credentials():
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            _call(
+                provider,
+                "mnemosyne_remember_canonical",
+                {
+                    "category": "identity",
+                    "name": "probe",
+                    "body": f"canonical {_SYNTHETIC_TOKEN} body",
+                },
+            )
+            assert _SYNTHETIC_TOKEN not in _current_canonical_body(provider, "identity", "probe")
+
+            _call(
+                provider,
+                "mnemosyne_task_progress",
+                {
+                    "action": "set",
+                    "task": "probe-task",
+                    "state": f"state {_SYNTHETIC_TOKEN}",
+                    "metadata": {"token": _SYNTHETIC_TOKEN, "count": 2},
+                },
+            )
+            body = _current_canonical_body(provider, "task:progress", "probe-task")
+            assert _SYNTHETIC_TOKEN not in body
+            assert '"count": 2' in body, "non-secret metadata was dropped"
+        finally:
+            provider.shutdown()
+
+
+def test_pending_records_redact_credentials_before_staging():
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            with patch.object(provider_mod, "_write_approval_enabled", return_value=True):
+                staged = _call(
+                    provider,
+                    "mnemosyne_remember",
+                    {
+                        "content": f"pending {_SYNTHETIC_TOKEN} content",
+                        "metadata": _NESTED_TOKEN,
+                    },
+                )
+            record_path = pathlib.Path(tmp) / "pending" / "memory" / f"{staged['pending_id']}.json"
+            assert _SYNTHETIC_TOKEN not in record_path.read_text()
+
+            applied = _call(
+                provider,
+                "mnemosyne_apply_pending",
+                {
+                    "pending_ids": [staged["pending_id"]],
+                },
+            )
+            memory_id = applied["applied"][0]["memory_id"]
+            content, metadata = _working_row(provider, memory_id)
+            assert _SYNTHETIC_TOKEN not in content
+            assert _SYNTHETIC_TOKEN not in metadata
+        finally:
+            provider.shutdown()
+
+
+def test_persona_and_validation_writes_redact_credentials():
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            source = _remember_id(provider, "persona source content")
+            _call(
+                provider,
+                "mnemosyne_persona_promote",
+                {
+                    "memory_id": source,
+                    "tier": "long_term",
+                    "reason": f"because {_SYNTHETIC_TOKEN}",
+                },
+            )
+            reason = provider._beam.conn.execute(
+                "SELECT promotion_reason FROM memoria_persona WHERE source_memory_id = ?",
+                (source,),
+            ).fetchone()[0]
+            assert _SYNTHETIC_TOKEN not in reason
+
+            target = _remember_id(provider, "benign row for validation")
+            _call(
+                provider,
+                "mnemosyne_validate",
+                {
+                    "memory_id": target,
+                    "action": "update",
+                    "new_content": f"validated {_SYNTHETIC_TOKEN} content",
+                    "note": f"note {_SYNTHETIC_TOKEN}",
+                },
+            )
+            assert _SYNTHETIC_TOKEN not in _working_row(provider, target)[0]
+            ring = provider._beam.conn.execute(
+                "SELECT new_content, note FROM memory_validations "
+                "WHERE memory_id = ? ORDER BY rowid DESC LIMIT 1",
+                (target,),
+            ).fetchone()
+            assert _SYNTHETIC_TOKEN not in "".join(str(value) for value in ring)
+        finally:
+            provider.shutdown()
+
+
+def test_redaction_leaves_benign_capture_untouched():
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            benign = (
+                "The deploy run id is run_20261115_mnemosyne_report_12345678 "
+                "and the host is srv-copper12."
+            )
+            metadata = {
+                "canonical_name": "deployment_target",
+                "count": 3,
+                "enabled": True,
+                "nothing": None,
+                "message_id": "550e8400-e29b-41d4-a716-446655440000",
+            }
+            memory_id = _remember_id(provider, benign, metadata=metadata)
+            content, stored = _working_row(provider, memory_id)
+            assert content == benign
+            decoded = json.loads(stored)
+            for key, value in metadata.items():
+                assert decoded[key] == value, key
+        finally:
+            provider.shutdown()
+
+
+# A realistic opaque platform id: a typed ULID. It is not a credential and
+# must survive the capture policy (the old value was base64 of an English
+# phrase, shape-identical to a secret, which locked in a bypass).
+_OPAQUE_PLATFORM_ID = "msg_01J8ZQ4K3M7N9P2R5T8V1W6X0Y"
+# Shape-identical to credentials no key name or structured id can exempt.
+_AWS_SECRET_ACCESS_KEY = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+_BARE_JWT = (
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0"
+    ".dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+)
+
+
+def test_capture_policy_preserves_opaque_identity_values():
+    """Token-shaped metadata keeps opaque platform ids and labels.
+
+    The policy is value-shaped: a single-token metadata value is identity
+    data (source_ref.message_id, a canonical label), so the entropy heuristic
+    does not replace it. Non-string values are untouched.
+    """
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            metadata = {
+                "source_ref": {"session_id": "sess-1", "message_id": _OPAQUE_PLATFORM_ID},
+                "canonical_name": _OPAQUE_PLATFORM_ID,
+                "aliases": [_OPAQUE_PLATFORM_ID],
+                "count": 3,
+                "enabled": True,
+            }
+            memory_id = _remember_id(provider, "capture identity probe", metadata=metadata)
+            content, stored = _working_row(provider, memory_id)
+            assert content == "capture identity probe"
+            decoded = json.loads(stored)
+            assert decoded["source_ref"]["message_id"] == _OPAQUE_PLATFORM_ID
+            assert decoded["canonical_name"] == _OPAQUE_PLATFORM_ID
+            assert decoded["aliases"] == [_OPAQUE_PLATFORM_ID]
+            assert decoded["count"] == 3
+            assert decoded["enabled"] is True
+        finally:
+            provider.shutdown()
+
+
+def test_capture_policy_redacts_named_credentials_under_any_key():
+    """A known token format is redacted whatever the field is called.
+
+    The identity-shaped exemption is about the value, not the key: a credential
+    under message_id, a labeled assignment in a single token, and an
+    unlabeled high-entropy blob inside free text all still go.
+    """
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            metadata = {
+                "message_id": _SYNTHETIC_TOKEN,
+                "assignment": f"api_key={_SYNTHETIC_TOKEN}",
+                "note": f"the token was {_SYNTHETIC_TOKEN} here",
+                "entropy_note": "the opaque blob is Ab3Kd9Lm2Np5Qr8St1Vw4Xy7Za0Bc6De here",
+                "count": 3,
+            }
+            memory_id = _remember_id(provider, "capture credential probe", metadata=metadata)
+            decoded = json.loads(_working_row(provider, memory_id)[1])
+            assert _SYNTHETIC_TOKEN not in decoded["message_id"]
+            assert _SYNTHETIC_TOKEN not in decoded["assignment"]
+            assert _SYNTHETIC_TOKEN not in decoded["note"]
+            assert "Ab3Kd9Lm2Np5Qr8St1Vw4Xy7Za0Bc6De" not in decoded["entropy_note"]
+            assert decoded["count"] == 3
+        finally:
+            provider.shutdown()
+
+
+def test_capture_policy_redacts_entropy_shaped_credentials():
+    """AWS secret keys, bare JWTs and base64 blobs have no key-name signal."""
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            metadata = {
+                "aws_secret_access_key": _AWS_SECRET_ACCESS_KEY,
+                "jwt": _BARE_JWT,
+                "opaque": "dGhpcy1pcy1hLXBsYXRmb3JtLW1lc3NhZ2UtaWQ",
+                "message_id": _OPAQUE_PLATFORM_ID,
+            }
+            memory_id = _remember_id(provider, "entropy capture probe", metadata=metadata)
+            decoded = json.loads(_working_row(provider, memory_id)[1])
+            assert decoded["aws_secret_access_key"] == "[REDACTED]", decoded
+            assert decoded["jwt"] == "[REDACTED]", decoded
+            assert decoded["opaque"] == "[REDACTED]", decoded
+            assert decoded["message_id"] == _OPAQUE_PLATFORM_ID, decoded
+        finally:
+            provider.shutdown()
+
+
+def test_capture_policy_covers_whole_assignment_values_and_url_credentials():
+    """A labeled assignment is redacted through the end of its value.
+
+    The engine table truncated an unquoted value at eight characters, matched
+    only the label for env names, and knew four URL schemes. A short value, a
+    quoted value with spaces, an inline or export-prefixed label, and an
+    https/mongodb+srv/empty-user redis URL all left part of the credential in
+    the stored text.
+    """
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    cases = {
+        "DB_PASS=hunter2": "hunter2",
+        "API_SECRET=verysecretvalue": "verysecretvalue",
+        'password = "my secret pass"': "my secret pass",
+        'password = "first line\nsecond line"': "second line",
+        "export DB_PASS=hunter2": "hunter2",
+        "note: DB_PASS=hunter2": "hunter2",
+        "password=abcdefg": "abcdefg",
+        "https://user:s3cr3tpassword@host": "s3cr3tpassword",
+        "mongodb+srv://user:pass@host": "pass",
+        "redis://:pass@host": "pass",
+    }
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            for text, secret in cases.items():
+                memory_id = _remember_id(provider, text)
+                stored = _working_row(provider, memory_id)[0]
+                assert secret not in stored, (text, stored)
+
+            # A prose sentence and an ordinary URL carry no assignment or
+            # userinfo, so they must survive byte for byte.
+            for clean in (
+                "https://example.com/path",
+                "The password reset link is https://example.com/path",
+            ):
+                memory_id = _remember_id(provider, clean)
+                assert _working_row(provider, memory_id)[0] == clean
+        finally:
+            provider.shutdown()
+
+
+def test_metadata_credential_keys_are_redacted():
+    """A credential in a dict key is persisted too, so it is redacted."""
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            memory_id = _remember_id(
+                provider,
+                "capture key probe",
+                metadata={_SYNTHETIC_TOKEN: "value", "count": 3},
+            )
+            decoded = json.loads(_working_row(provider, memory_id)[1])
+            assert "ghp_" not in json.dumps(decoded), decoded
+            assert "value" in decoded.values(), decoded
+            assert decoded["count"] == 3, decoded
+
+            # The staged file and its replay are the same persistent path.
+            with patch.object(provider_mod, "_write_approval_enabled", return_value=True):
+                staged = _call(
+                    provider,
+                    "mnemosyne_remember",
+                    {
+                        "content": "staged key probe",
+                        "metadata": {_SYNTHETIC_TOKEN: "staged-value"},
+                    },
+                )
+            record_path = pathlib.Path(tmp) / "pending" / "memory" / f"{staged['pending_id']}.json"
+            assert "ghp_" not in record_path.read_text(), record_path.read_text()
+            applied = _call(
+                provider, "mnemosyne_apply_pending", {"pending_ids": [staged["pending_id"]]}
+            )
+            replayed = applied["applied"][0]["memory_id"]
+            replayed_metadata = json.loads(_working_row(provider, replayed)[1])
+            assert "ghp_" not in json.dumps(replayed_metadata), replayed_metadata
+            assert "staged-value" in replayed_metadata.values(), replayed_metadata
+        finally:
+            provider.shutdown()
+
+
+def test_colliding_credential_metadata_keys_keep_every_entry():
+    """Two distinct credential keys redact to one text; neither is dropped."""
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    second = _SYNTHETIC_TOKEN[:-1] + ("a" if _SYNTHETIC_TOKEN[-1] != "a" else "b")
+    assert second != _SYNTHETIC_TOKEN
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            memory_id = _remember_id(
+                provider,
+                "capture colliding key probe",
+                metadata={_SYNTHETIC_TOKEN: "first-value", second: "second-value"},
+            )
+            decoded = json.loads(_working_row(provider, memory_id)[1])
+            entries = {key: value for key, value in decoded.items() if key.startswith("[REDACTED")}
+            assert entries == {
+                "[REDACTED]": "first-value",
+                "[REDACTED_2]": "second-value",
+            }, decoded
+        finally:
+            provider.shutdown()
+
+
+def test_working_memory_source_is_redacted():
+    """``source`` reaches working_memory, so a credential there is redacted."""
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            memory_id = _remember_id(provider, "source capture probe", source=_SYNTHETIC_TOKEN)
+            source = provider._beam.conn.execute(
+                "SELECT source FROM working_memory WHERE id = ?", (memory_id,)
+            ).fetchone()[0]
+            assert _SYNTHETIC_TOKEN not in source, source
+            assert source == "[REDACTED]", source
+        finally:
+            provider.shutdown()
+
+
+def test_audit_metadata_never_stores_a_raw_credential():
+    """The audit log is persistent: source and source_id are redacted there."""
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp, stub_audit=False)
+        try:
+            stored = _call(
+                provider,
+                "mnemosyne_remember",
+                {
+                    "content": "audit capture probe",
+                    "source": _SYNTHETIC_TOKEN,
+                    "metadata": {
+                        "source_ref": {
+                            "session_id": "audit-session",
+                            "message_id": _SYNTHETIC_TOKEN,
+                        }
+                    },
+                },
+            )
+            assert stored.get("status") == "stored", stored
+            events = provider._audit.query(
+                limit=10, memory_id=stored["memory_id"], all_sessions=True
+            )
+            audited = [event for event in events if event.get("action") == "remember"]
+            assert audited, events
+            metadata = json.loads(audited[0]["metadata_json"])
+            assert metadata["source_type"] == "[REDACTED]", metadata
+            assert metadata["source_id"] == "[REDACTED]", metadata
+        finally:
+            provider.shutdown()
+
+
+def test_structural_identity_fields_refuse_entropy_shaped_credentials():
+    """Undeclared high-entropy shapes are refused like named credentials."""
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            for credential in (_AWS_SECRET_ACCESS_KEY, _BARE_JWT):
+                refused = _call(
+                    provider,
+                    "mnemosyne_triple_add",
+                    {"subject": "svc", "predicate": "uses", "object": credential},
+                )
+                assert refused.get("field") == "object", refused
+        finally:
+            provider.shutdown()
+
+
+def test_tool_replies_never_echo_raw_credentials():
+    """A safely stored write must not hand the credential back in its reply."""
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            direct = _call(
+                provider,
+                "mnemosyne_remember",
+                {
+                    "content": f"keep {_SYNTHETIC_TOKEN} me",
+                    "metadata": {"note": _SYNTHETIC_TOKEN},
+                },
+            )
+            assert _SYNTHETIC_TOKEN not in json.dumps(direct), direct
+
+            batched = _call(
+                provider,
+                "mnemosyne_batch",
+                {
+                    "operations": [
+                        {"action": "remember", "content": f"bulk {_SYNTHETIC_TOKEN} reply"}
+                    ]
+                },
+            )
+            assert _SYNTHETIC_TOKEN not in json.dumps(batched), batched
+
+            shared = _call(
+                provider,
+                "mnemosyne_shared_remember",
+                {"content": f"shared {_SYNTHETIC_TOKEN} reply", "kind": "meta"},
+            )
+            assert _SYNTHETIC_TOKEN not in json.dumps(shared), shared
+        finally:
+            provider.shutdown()
+
+
+def test_failed_pending_replay_releases_claim_for_retry():
+    """A rolled-back replay keeps the record retryable instead of wedged."""
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            pending_dir = pathlib.Path(tmp) / "pending" / "memory"
+            pending_dir.mkdir(parents=True, exist_ok=True)
+            pid = "feedface"
+            record = {
+                "id": pid,
+                "payload": {
+                    "action": "update",
+                    "memory_id": "missing-target",
+                    "content": "retry text",
+                },
+            }
+            record_path = pending_dir / f"{pid}.json"
+            record_path.write_text(json.dumps(record))
+            first = _call(provider, "mnemosyne_apply_pending", {"pending_ids": [pid]})
+            assert first["applied_count"] == 0, first
+            assert not (pending_dir / f"{pid}.json.applying").exists()
+            assert record_path.is_file(), "a retryable record must not be deleted"
+
+            target = _remember_id(provider, "retry target")
+            record["payload"]["memory_id"] = target
+            record_path.write_text(json.dumps(record))
+            second = _call(provider, "mnemosyne_apply_pending", {"pending_ids": [pid]})
+            assert second["applied_count"] == 1, second
+            assert _working_row(provider, target)[0] == "retry text"
+        finally:
+            provider.shutdown()
+
+
+def test_malformed_pending_record_releases_claim_for_retry():
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            pending_dir = pathlib.Path(tmp) / "pending" / "memory"
+            pending_dir.mkdir(parents=True, exist_ok=True)
+            pid = "deadc0de"
+            record_path = pending_dir / f"{pid}.json"
+            record_path.write_text("{not json")
+            first = _call(provider, "mnemosyne_apply_pending", {"pending_ids": [pid]})
+            assert first["applied_count"] == 0, first
+            assert "unreadable" in first["failed"][0]["error"], first
+            assert not (pending_dir / f"{pid}.json.applying").exists()
+            assert record_path.is_file()
+
+            record_path.write_text(
+                json.dumps({"id": pid, "payload": {"content": "recovered remember"}})
+            )
+            second = _call(provider, "mnemosyne_apply_pending", {"pending_ids": [pid]})
+            assert second["applied_count"] == 1, second
+        finally:
+            provider.shutdown()
+
+
+def test_working_memory_id_index_resolution():
+    """Resolve the unique index on id by columns, never by its literal name."""
+    from mnemosyne.core.beam import _working_memory_id_index
+
+    def columns(conn, name):
+        return [tuple(row)[2] for row in conn.execute(f"PRAGMA index_info('{name}')")]
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        # Another UNIQUE column declared first shifts the autoindex number.
+        conn.execute("CREATE TABLE working_memory (email TEXT UNIQUE, id TEXT PRIMARY KEY)")
+        resolved = _working_memory_id_index(conn)
+        assert resolved is not None
+        assert columns(conn, resolved) == ["id"]
+    finally:
+        conn.close()
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute("CREATE TABLE working_memory (id TEXT, note TEXT)")
+        conn.execute("CREATE UNIQUE INDEX idx_wm_id ON working_memory(id)")
+        assert _working_memory_id_index(conn) == "idx_wm_id"
+    finally:
+        conn.close()
+
+    for schema in (
+        "CREATE TABLE working_memory (id TEXT, note TEXT)",
+        "CREATE TABLE working_memory (id TEXT); "
+        "CREATE UNIQUE INDEX idx_wm_partial ON working_memory(id) WHERE id IS NOT NULL",
+    ):
+        conn = sqlite3.connect(":memory:")
+        try:
+            for statement in schema.split(";"):
+                if statement.strip():
+                    conn.execute(statement)
+            assert _working_memory_id_index(conn) is None, schema
+        finally:
+            conn.close()
+
+
+def test_candidate_fetch_plan_switch_keeps_the_row_set():
+    """The INDEXED BY plan returns the same rows as the unhinted plan."""
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    from mnemosyne.core import beam as beam_mod
+
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp, session_id="plan-session")
+        try:
+            for index in range(5):
+                _remember_id(provider, f"candidatefetch probe {index} alpha bravo")
+            global_id = _remember_id(provider, "candidatefetch probe global alpha", scope="global")
+            expired_id = _remember_id(
+                provider,
+                "candidatefetch probe expired alpha",
+                valid_until="2000-01-01T00:00:00",
+            )
+            superseded_id = _remember_id(provider, "candidatefetch probe superseded alpha")
+            replacement_id = _remember_id(provider, "candidatefetch probe replacement alpha")
+            _call(
+                provider,
+                "mnemosyne_invalidate",
+                {"memory_id": superseded_id, "replacement_id": replacement_id},
+            )
+            provider._beam.conn.execute(
+                "UPDATE working_memory SET channel_id = 'chan-A' "
+                "WHERE content LIKE 'candidatefetch probe 0 %'"
+            )
+            provider._beam.conn.execute(
+                "UPDATE working_memory SET session_id = 'other-session' "
+                "WHERE content LIKE 'candidatefetch probe 1 %'"
+            )
+            provider._beam.conn.commit()
+
+            def recall_ids():
+                payload = _call(
+                    provider,
+                    "mnemosyne_recall",
+                    {"query": "candidatefetch probe alpha", "limit": 20},
+                )
+                return sorted(row["id"] for row in payload["results"])
+
+            hinted = recall_ids()
+            with patch.object(beam_mod, "_working_memory_id_index", return_value=None):
+                unhinted = recall_ids()
+            with patch.object(beam_mod, "_working_memory_id_index", return_value="idx_wm_missing"):
+                recovered = recall_ids()
+            assert hinted == unhinted, (hinted, unhinted)
+            assert hinted == recovered, (hinted, recovered)
+            assert global_id in hinted
+            assert expired_id not in hinted
+            assert superseded_id not in hinted
+        finally:
+            provider.shutdown()
+
+
+def test_bulk_remember_metadata_redacts_credentials():
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            result = _call(
+                provider,
+                "mnemosyne_batch",
+                {
+                    "operations": [
+                        {
+                            "action": "remember",
+                            "content": f"bulk {_SYNTHETIC_TOKEN} content",
+                            "metadata": _NESTED_TOKEN,
+                        }
+                    ]
+                },
+            )
+            assert result.get("status") == "ok", result
+            memory_id = result["results"][0]["memory_id"]
+            content, metadata = _working_row(provider, memory_id)
+            assert _SYNTHETIC_TOKEN not in content
+            assert _SYNTHETIC_TOKEN not in metadata
+            assert json.loads(metadata)["count"] == 3
+        finally:
+            provider.shutdown()
+
+
+def test_update_direct_sql_fallback_redacts_credentials():
+    """The P20 fallback stores the same captured text as the engine update."""
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            target = _remember_id(provider, "benign row for the fallback")
+            with patch.object(provider._beam, "update_working", return_value=False):
+                result = _call(
+                    provider,
+                    "mnemosyne_update",
+                    {"memory_id": target, "content": f"fallback {_SYNTHETIC_TOKEN}"},
+                )
+            assert result.get("status") == "updated", result
+            assert result.get("memory_store") == "working", result
+            assert _SYNTHETIC_TOKEN not in _working_row(provider, target)[0]
+        finally:
+            provider.shutdown()
+
+
+def test_wrapper_mirror_and_update_event_redact_credentials():
+    """The legacy mirror and the MEMORY_UPDATED event carry captured text."""
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    from mnemosyne.core.memory import Mnemosyne
+
+    events = []
+
+    class _Stream:
+        def emit(self, event):
+            events.append(event)
+
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp):
+        wrapper = Mnemosyne(
+            session_id="contract_wrapper",
+            db_path=pathlib.Path(tmp) / "wrapper.db",
+            seed_config=False,
+        )
+        wrapper._stream = _Stream()
+        memory_id = wrapper.remember(
+            f"keep {_SYNTHETIC_TOKEN} me", metadata={"note": _SYNTHETIC_TOKEN}
+        )
+        mirror = wrapper.conn.execute(
+            "SELECT content, metadata_json FROM memories WHERE id = ?", (memory_id,)
+        ).fetchone()
+        assert _SYNTHETIC_TOKEN not in mirror[0]
+        assert _SYNTHETIC_TOKEN not in (mirror[1] or "")
+        assert wrapper.update(memory_id, content=f"edit {_SYNTHETIC_TOKEN} now")
+        mirror = wrapper.conn.execute(
+            "SELECT content FROM memories WHERE id = ?", (memory_id,)
+        ).fetchone()
+        assert _SYNTHETIC_TOKEN not in mirror[0]
+        updated = [event for event in events if event.event_type.name == "MEMORY_UPDATED"]
+        assert updated, events
+        assert _SYNTHETIC_TOKEN not in str(updated[-1].content)
+
+
+def test_engine_mcp_canonical_body_redacts_credentials():
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    from mnemosyne import mcp_tools
+
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp):
+        result = mcp_tools.handle_tool_call(
+            "mnemosyne_remember_canonical",
+            {
+                "category": "identity",
+                "name": "mcp-probe",
+                "body": f"canonical {_SYNTHETIC_TOKEN} body",
+            },
+        )
+        assert result.get("status") in ("created", "updated"), result
+        body = (
+            mcp_tools._create_instance()
+            .beam.conn.execute(
+                "SELECT body FROM canonical_facts WHERE name = 'mcp-probe' AND valid_until IS NULL"
+            )
+            .fetchone()[0]
+        )
+        assert _SYNTHETIC_TOKEN not in body
+
+
+def test_persona_demotion_reason_redacts_credentials():
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            source = _remember_id(provider, "persona demotion source")
+            promoted = _call(
+                provider,
+                "mnemosyne_persona_promote",
+                {"memory_id": source, "tier": "long_term", "reason": "promotion"},
+            )
+            assert promoted.get("status") == "ok", promoted
+            demoted = _call(
+                provider,
+                "mnemosyne_persona_demote",
+                {
+                    "persona_id": promoted["persona_id"],
+                    "reason": f"because {_SYNTHETIC_TOKEN}",
+                },
+            )
+            assert demoted.get("status") == "ok", demoted
+            evolution = provider._beam.conn.execute(
+                "SELECT evolution FROM memoria_preferences ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()[0]
+            assert "demoted" in evolution
+            assert _SYNTHETIC_TOKEN not in evolution
+        finally:
+            provider.shutdown()
+
+
+def test_structural_identity_fields_reject_credentials():
+    """Identity fields refuse a credential instead of collapsing it."""
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            refused = _call(
+                provider,
+                "mnemosyne_triple_add",
+                {"subject": "svc", "predicate": "uses", "object": _SYNTHETIC_TOKEN},
+            )
+            assert refused.get("field") == "object", refused
+            assert "credential" in refused.get("error", "")
+            accepted = _call(
+                provider,
+                "mnemosyne_triple_add",
+                {"subject": "svc", "predicate": "uses", "object": _OPAQUE_PLATFORM_ID},
+            )
+            assert accepted.get("status") == "stored", accepted
+            queried = _call(provider, "mnemosyne_triple_query", {"object": _OPAQUE_PLATFORM_ID})
+            assert queried["count"] == 1, queried
+
+            first = _remember_id(provider, "graph source")
+            second = _remember_id(provider, "graph target")
+            refused_edge = _call(
+                provider,
+                "mnemosyne_graph_link",
+                {
+                    "source_id": first,
+                    "target_id": second,
+                    "relationship": _SYNTHETIC_TOKEN,
+                },
+            )
+            assert refused_edge.get("field") == "relationship", refused_edge
+            accepted_edge = _call(
+                provider,
+                "mnemosyne_graph_link",
+                {
+                    "source_id": first,
+                    "target_id": second,
+                    "relationship": "caused_by",
+                },
+            )
+            assert accepted_edge.get("status") == "linked", accepted_edge
+        finally:
+            provider.shutdown()
+
+
+def test_batch_pending_preserves_action_and_target():
+    """Approval replays the staged operation, not a new remember."""
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            edited = _remember_id(provider, "row to edit through approval")
+            expired = _remember_id(provider, "row to invalidate through approval")
+            deleted = _remember_id(provider, "row to forget through approval")
+            with patch.object(provider_mod, "_write_approval_enabled", return_value=True):
+                staged = _call(
+                    provider,
+                    "mnemosyne_batch",
+                    {
+                        "operations": [
+                            {"action": "update", "memory_id": edited, "content": "approved edit"},
+                            {"action": "invalidate", "memory_id": expired},
+                            {"action": "forget", "memory_id": deleted},
+                        ]
+                    },
+                )
+            assert staged.get("status") == "staged", staged
+            assert [item["action"] for item in staged["operations"]] == [
+                "update",
+                "invalidate",
+                "forget",
+            ]
+            assert [item["memory_id"] for item in staged["operations"]] == [
+                edited,
+                expired,
+                deleted,
+            ]
+            applied = _call(
+                provider,
+                "mnemosyne_apply_pending",
+                {"pending_ids": staged["pending_ids"]},
+            )
+            assert applied["applied_count"] == 3, applied
+            assert [item["action"] for item in applied["applied"]] == [
+                "update",
+                "invalidate",
+                "forget",
+            ]
+            assert _working_row(provider, edited)[0] == "approved edit"
+            assert (
+                provider._beam.conn.execute(
+                    "SELECT valid_until FROM working_memory WHERE id = ?", (expired,)
+                ).fetchone()[0]
+                is not None
+            )
+            assert (
+                provider._beam.conn.execute(
+                    "SELECT 1 FROM working_memory WHERE id = ?", (deleted,)
+                ).fetchone()
+                is None
+            )
+            duplicates = provider._beam.conn.execute(
+                "SELECT COUNT(*) FROM working_memory WHERE content = 'approved edit'"
+            ).fetchone()[0]
+            assert duplicates == 1
+        finally:
+            provider.shutdown()
+
+
+def test_pending_legacy_records_are_validated_not_guessed():
+    """An old remember record replays; an ambiguous one mutates nothing."""
+    BeamMemory = _require_engine()
+    if BeamMemory is None:
+        return
+    with tempfile.TemporaryDirectory() as tmp, _contract_env(tmp), _stub_hermes_constants():
+        provider = _init_contract_provider(tmp)
+        try:
+            target = _remember_id(provider, "must survive an ambiguous record")
+            pending_dir = pathlib.Path(tmp) / "pending" / "memory"
+            pending_dir.mkdir(parents=True, exist_ok=True)
+            ambiguous = "deadbeef"
+            (pending_dir / f"{ambiguous}.json").write_text(
+                json.dumps(
+                    {
+                        "id": ambiguous,
+                        "payload": {"content": "replacement text", "memory_id": target},
+                    }
+                )
+            )
+            result = _call(provider, "mnemosyne_apply_pending", {"pending_ids": [ambiguous]})
+            assert result["applied_count"] == 0, result
+            assert "ambiguous" in result["failed"][0]["error"]
+            assert _working_row(provider, target)[0] == "must survive an ambiguous record"
+            assert (pending_dir / f"{ambiguous}.json").is_file()
+            assert not (pending_dir / f"{ambiguous}.json.applying").exists()
+
+            legacy = "deadbeee"
+            (pending_dir / f"{legacy}.json").write_text(
+                json.dumps(
+                    {
+                        "id": legacy,
+                        "payload": {
+                            "content": f"legacy {_SYNTHETIC_TOKEN} remember",
+                            "metadata": {
+                                "source_ref": {
+                                    "session_id": "s",
+                                    "message_id": "m",
+                                    "origin": "host",
+                                }
+                            },
+                        },
+                    }
+                )
+            )
+            result = _call(provider, "mnemosyne_apply_pending", {"pending_ids": [legacy]})
+            assert result["applied_count"] == 1, result
+            memory_id = result["applied"][0]["memory_id"]
+            content, metadata = _working_row(provider, memory_id)
+            assert _SYNTHETIC_TOKEN not in content
+            assert json.loads(metadata)["source_ref"]["origin"] == "caller"
+            assert not (pending_dir / f"{legacy}.json").exists()
+        finally:
+            provider.shutdown()
+
+
 def test_remember_redacts_credentials_before_persistence():
     BeamMemory = _require_engine()
     if BeamMemory is None:
@@ -1773,7 +2838,31 @@ if __name__ == "__main__":
         test_concurrent_sync_turns_are_serialized_as_complete_transactions,
         test_concurrent_canonical_writers_preserve_slot_history,
         test_remember_dedup_stays_session_local,
+        test_storage_write_boundaries_redact_credentials,
+        test_canonical_and_task_progress_writes_redact_credentials,
+        test_pending_records_redact_credentials_before_staging,
+        test_persona_and_validation_writes_redact_credentials,
+        test_redaction_leaves_benign_capture_untouched,
+        test_capture_policy_preserves_opaque_identity_values,
+        test_capture_policy_redacts_named_credentials_under_any_key,
+        test_capture_policy_redacts_entropy_shaped_credentials,
+        test_metadata_credential_keys_are_redacted,
+        test_structural_identity_fields_refuse_entropy_shaped_credentials,
+        test_tool_replies_never_echo_raw_credentials,
+        test_failed_pending_replay_releases_claim_for_retry,
+        test_malformed_pending_record_releases_claim_for_retry,
+        test_working_memory_id_index_resolution,
+        test_candidate_fetch_plan_switch_keeps_the_row_set,
+        test_bulk_remember_metadata_redacts_credentials,
+        test_update_direct_sql_fallback_redacts_credentials,
+        test_wrapper_mirror_and_update_event_redact_credentials,
+        test_engine_mcp_canonical_body_redacts_credentials,
+        test_persona_demotion_reason_redacts_credentials,
+        test_structural_identity_fields_reject_credentials,
+        test_batch_pending_preserves_action_and_target,
+        test_pending_legacy_records_are_validated_not_guessed,
         test_remember_redacts_credentials_before_persistence,
+        test_label_narrowing_keeps_the_newest_engine_correction,
         test_lessons_carry_the_model_and_engine_they_were_learned_under,
         test_real_audit_and_pinned_engine_lineage_baseline,
     ]

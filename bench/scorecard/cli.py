@@ -117,46 +117,86 @@ def _digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _life_dir(args: argparse.Namespace) -> Path:
+def _checkpoint_key(
+    args: argparse.Namespace,
+    *,
+    corpus_digest: str,
+    engine_state: dict[str, Any],
+    attestation: dict[str, Any],
+    provider_digest: dict[str, str],
+) -> str:
+    """Identity of one measurement; a checkpoint is only valid under this key.
+
+    The output filename is deliberately absent: rerunning the same measurement
+    into a differently named file must reuse the hours already spent. Everything
+    that decides what the saved records mean is present: probe selection (corpus
+    digest, split, probe limit), the measurement settings (arm, ingest path,
+    recall limit, candidate dumps, arm environment), the engine state (overlay
+    files and the runtime engine's attestation) and the provider tree.
+
+    The fields are one JSON object, not a delimited string: a delimiter inside
+    a value must never shift a field (`--env A=1,B=2` is not `--env A=1 --env
+    B=2`, and a `|` in an arm name is not a field separator).
+    """
+    dumps = "no-dumps" if args.no_candidate_dumps else f"dumps:{max(args.dump_every, 1)}"
+    # cmd_run treats 0 like "no limit"; the identity must describe what was
+    # measured, not the literal flag value.
+    probe_limit = "all" if not args.probe_limit else str(args.probe_limit)
+    identity = {
+        "schema": "scorecard-checkpoint/v3",
+        "arm": args.arm,
+        "corpus": corpus_digest,
+        "split": args.split,
+        "ingest": args.ingest,
+        "limit": args.limit,
+        "probe_limit": probe_limit,
+        "dumps": dumps,
+        # A list, in the order the overrides are applied: duplicate keys are
+        # last-one-wins, and entries must not be re-split on a comma.
+        "environment": list(getattr(args, "env", []) or []),
+        "engine_state": {
+            "kind": engine_state.get("kind"),
+            "files": engine_state.get("files") or {},
+        },
+        "engine_attestation": {
+            "version": attestation.get("version"),
+            "runtime_version": attestation.get("runtime_version"),
+            "files": attestation.get("files") or {},
+        },
+        "provider_tree": provider_digest,
+    }
+    return json.dumps(identity, sort_keys=True, separators=(",", ":"))
+
+
+def _life_dir(output: Path, arm: str, key: str) -> Path:
     """Checkpoint directory keyed by *what was measured*, not by output name.
 
-    Keying on the output filename would punish the common case — rerunning the
-    same arm to a differently-named file — by throwing away hours of work. The
-    arm name, corpus digest, split, ingest path and limit are the identity of a
-    measurement; the file it gets summarized into is not.
+    Keying on the output filename would punish the common case - rerunning the
+    same arm to a differently named file - by throwing away hours of work. The
+    key is the whole measurement identity; the file it gets summarized into is
+    not part of it.
     """
     import hashlib as _hashlib
 
-    # The arm's environment is part of what was measured: two runs of --arm fixed
-    # with different flags are different measurements, and reusing one for the
-    # other silently reports the flagless numbers under the flag name.
-    identity = (
-        f"{args.arm}|{_corpus_digest_for(args)}|{args.split}|{args.ingest}|{args.limit}"
-        f"|{_environment_tag(args)}"
-    )
-    tag = _hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12]
-    safe_arm = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in args.arm)
-    return args.output.parent / "lives" / f"{safe_arm}-{tag}"
+    tag = _hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    safe_arm = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in arm)
+    return output.parent / "lives" / f"{safe_arm}-{tag}"
 
 
-def _load_life_checkpoints(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
+def _load_life_checkpoints(directory: Path, key: str) -> dict[str, dict[str, Any]]:
     """Read per-life results already on disk, keyed by life id.
 
     A full arm is hours of CPU. Losing it to one bad life (or a killed shell) is
     not acceptable, so each life's raw result is written as soon as it completes
-    and a re-run resumes from what is already there. The key includes the arm and
-    the corpus digest, so a stale checkpoint from a different corpus is ignored
+    and a re-run resumes from what is already there. Only files carrying the
+    current measurement identity are reused, so a stale checkpoint from a
+    different corpus, probe selection, engine build or setting is ignored
     instead of silently mixed in.
     """
     import json as _json
 
-    directory = _life_dir(args)
     if not directory.is_dir():
         return {}
-    key = (
-        f"{args.arm}:{_corpus_digest_for(args)}:{args.split}:{args.ingest}:"
-        f"{args.limit}:{_environment_tag(args)}"
-    )
     loaded: dict[str, dict[str, Any]] = {}
     for path in sorted(directory.glob("*.json")):
         try:
@@ -169,30 +209,11 @@ def _load_life_checkpoints(args: argparse.Namespace) -> dict[str, dict[str, Any]
     return loaded
 
 
-def _environment_tag(args: argparse.Namespace) -> str:
-    items = sorted(getattr(args, "env", []) or [])
-    return ",".join(items)
-
-
-def _corpus_digest_for(args: argparse.Namespace) -> str:
-    from .corpus import corpus_digest
-
-    return corpus_digest(load_corpus(args.corpus))
-
-
-def _write_life_checkpoint(args: argparse.Namespace, life_id: str, result: dict[str, Any]) -> None:
+def _write_life_checkpoint(directory: Path, key: str, life_id: str, result: dict[str, Any]) -> None:
     import json as _json
 
-    directory = _life_dir(args)
     directory.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "key": (
-            f"{args.arm}:{_corpus_digest_for(args)}:{args.split}:{args.ingest}:"
-            f"{args.limit}:{_environment_tag(args)}"
-        ),
-        "life_id": life_id,
-        "result": result,
-    }
+    payload = {"key": key, "life_id": life_id, "result": result}
     target = directory / f"{life_id}.json"
     staging = target.with_suffix(".json.tmp")
     staging.write_text(_json.dumps(payload), encoding="utf-8")
@@ -228,6 +249,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     from .report import build_arm_report
 
     corpus = load_corpus(args.corpus)
+    corpus_digest_value = corpus_digest(corpus)
     probes = corpus["probes"]
     if args.split != "all":
         probes = [probe for probe in probes if probe["split"] == args.split]
@@ -252,7 +274,20 @@ def cmd_run(args: argparse.Namespace) -> int:
             runner.activate_engine_path(state["sys_path"])
         except RuntimeError as error:
             raise SystemExit(f"engine state {state['kind']}: {error}") from error
-        completed = {} if args.no_resume else _load_life_checkpoints(args)
+        # One identity for the whole run: the per-life corpus reload and digest
+        # this replaces was both slow and able to disagree with the run.
+        # Attested after activation, so a reversible state attests the overlay
+        # it actually measures.
+        attestation = runner.engine_attestation()
+        key = _checkpoint_key(
+            args,
+            corpus_digest=corpus_digest_value,
+            engine_state=state,
+            attestation=attestation,
+            provider_digest=runner.provider_tree_hashes(),
+        )
+        directory = _life_dir(args.output, args.arm, key)
+        completed = {} if args.no_resume else _load_life_checkpoints(directory, key)
         started = time.perf_counter()
         results = parallel.run_lives(
             lives,
@@ -270,25 +305,28 @@ def cmd_run(args: argparse.Namespace) -> int:
             on_life_done=(
                 None
                 if args.no_checkpoints
-                else lambda life_id, result: _write_life_checkpoint(args, life_id, result)
+                else lambda life_id, result: _write_life_checkpoint(directory, key, life_id, result)
             ),
         )
         wall = time.perf_counter() - started
         merged = parallel.merge(results, arm=args.arm, wall_seconds=wall)
+        # Attested while the overlay tree still exists: for a reversible engine
+        # state the measured package lives under this temporary directory.
+        report = build_arm_report(
+            merged,
+            corpus=corpus,
+            probes=probes,
+            corpus_digest_value=corpus_digest_value,
+            arm_name=args.arm,
+            engine_state=state,
+            engine_attestation_value=attestation,
+            ingest=args.ingest,
+            limit=args.limit,
+            workers=args.workers,
+            split=args.split,
+            arm_environment=arm_environment,
+        )
 
-    report = build_arm_report(
-        merged,
-        corpus=corpus,
-        probes=probes,
-        corpus_digest_value=corpus_digest(corpus),
-        arm_name=args.arm,
-        engine_state=state,
-        ingest=args.ingest,
-        limit=args.limit,
-        workers=args.workers,
-        split=args.split,
-        arm_environment=arm_environment,
-    )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, sort_keys=True, indent=1), encoding="utf-8")
     print(json.dumps(report["headline"], indent=2))

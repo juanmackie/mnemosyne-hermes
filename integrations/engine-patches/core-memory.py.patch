@@ -1,15 +1,21 @@
 --- a/core/memory.py
 +++ b/core/memory.py
-@@ -25,7 +25,7 @@
+@@ -25,7 +25,13 @@
  logger = logging.getLogger(__name__)
  
  from mnemosyne.core import embeddings as _embeddings
 -from mnemosyne.core.beam import BeamMemory, init_beam
-+from mnemosyne.core.beam import BeamMemory, init_beam, _deferred_commits
++from mnemosyne.core.beam import (
++    BeamMemory,
++    init_beam,
++    _deferred_commits,
++    _redact_capture_metadata,
++    _redact_capture_secrets,
++)
  _thread_local = threading.local()
  
  # Default data directory
-@@ -117,8 +117,8 @@
+@@ -117,8 +123,8 @@
      init_beam(db_path)
  
  
@@ -20,7 +26,7 @@
  
  
  def generate_id(content: str) -> str:
-@@ -137,10 +137,12 @@
+@@ -137,10 +143,12 @@
  
      def __init__(self, session_id: str = "default", db_path: Path = None, bank: str = None,
                   author_id: str = None, author_type: str = None,
@@ -35,7 +41,7 @@
  
          self.session_id = session_id
          self.bank = bank or "default"
-@@ -171,7 +173,7 @@
+@@ -171,7 +179,7 @@
          self.beam = BeamMemory(session_id=session_id, db_path=self.db_path,
                                 author_id=author_id, author_type=author_type,
                                 channel_id=channel_id,
@@ -44,7 +50,21 @@
  
      # ─── Phase 8: Streaming ─────────────────────────────────────────
  
-@@ -568,35 +570,33 @@
+@@ -362,6 +370,13 @@
+             metadata["_blob"] = blob_meta
+ 
+         _content = sanitized_content if blob_meta else content
++        # LOCAL PATCH: P80 BEAM redacts before it persists, but this wrapper
++        # keeps two more copies of the same text (the legacy memories mirror
++        # and the embedding row). Apply the one capture policy once, here, so
++        # every copy agrees; a second application in BEAM is a no-op.
++        _content = _redact_capture_secrets(_content)
++        if metadata is not None:
++            metadata = _redact_capture_metadata(metadata)
+ 
+         # Temporal tagging pass — store annotations in metadata, not content.
+         # Appending [DATES:]/[DURATIONS:] to the content field mutates the
+@@ -568,35 +583,38 @@
  
      def update(self, memory_id: str, content: str = None,
                 importance: float = None) -> bool:
@@ -52,6 +72,11 @@
 -        cursor = self.conn.cursor()
 -
 +        """Update a visible working memory and its optional legacy mirror."""
++        # LOCAL PATCH: P80 the legacy mirror and the outbound MEMORY_UPDATED
++        # event are copies of the same text BEAM redacts on write. Redact once
++        # at this boundary so no copy carries the original.
++        if content is not None:
++            content = _redact_capture_secrets(content)
          updates = []
          params = []
 -

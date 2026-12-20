@@ -295,3 +295,125 @@ def test_recall_batches_metadata_lookup_once_across_labels_and_provenance() -> N
         assert beam.get_calls == 0, "real SQLite batch query should avoid N+1 beam.get() calls"
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Rank-0 correction preservation inside P48 label narrowing
+# ---------------------------------------------------------------------------
+
+
+def _correction_rows() -> list[dict]:
+    """Engine order: newest correction first, the statement it replaces after."""
+    return [
+        {
+            "id": "fix",
+            "content": "Correction: the amber731 deployment database is MariaDB.",
+            "metadata": {"canonical_name": "MariaDB"},
+            "correction_group": "the amber731 deployment database",
+            "correction_rank": 0,
+        },
+        {
+            "id": "base",
+            "content": "The amber731 deployment database is SQLite.",
+            "metadata": {"canonical_name": "amber731 deployment database"},
+            "correction_group": "the amber731 deployment database",
+            "correction_rank": None,
+        },
+    ]
+
+
+def test_label_narrowing_keeps_the_newest_correction_of_a_matched_group() -> None:
+    """A query that matches only the predecessor label must still answer with rank 0."""
+    provider = Provider()
+    provider._shared_surface_read = False
+    provider._beam = FakeBeam([_correction_rows()])
+
+    response = json.loads(
+        provider._handle_recall({"query": "amber731 deployment database", "limit": 10})
+    )
+
+    assert response["count"] == 1, "the correction replaces the matched row, it is not added"
+    assert [r["id"] for r in response["results"]] == ["fix"]
+
+
+def test_label_narrowing_leaves_unrelated_rows_and_order_alone() -> None:
+    provider = Provider()
+    provider._shared_surface_read = False
+    unrelated = {
+        "id": "other",
+        "content": "The build pipeline runs on the staging host.",
+        "metadata": {"canonical_name": "build pipeline"},
+    }
+    provider._beam = FakeBeam([[*_correction_rows(), unrelated]])
+
+    response = json.loads(
+        provider._handle_recall(
+            {"query": "amber731 deployment database build pipeline", "limit": 10}
+        )
+    )
+
+    assert [r["id"] for r in response["results"]] == ["fix", "other"]
+
+
+def test_label_narrowing_does_not_promote_when_the_group_has_no_matched_member() -> None:
+    provider = Provider()
+    provider._shared_surface_read = False
+    provider._beam = FakeBeam([_correction_rows()])
+
+    response = json.loads(
+        provider._handle_recall({"query": "Vue component architecture", "limit": 10})
+    )
+
+    assert response["count"] == 0
+    assert response["results"] == []
+
+
+def test_label_narrowing_keeps_engine_order_when_a_row_is_unlabeled() -> None:
+    provider = Provider()
+    provider._shared_surface_read = False
+    rows = _correction_rows()
+    del rows[1]["metadata"]
+    provider._beam = FakeBeam([rows])
+
+    response = json.loads(
+        provider._handle_recall({"query": "amber731 deployment database", "limit": 10})
+    )
+
+    assert [r["id"] for r in response["results"]] == ["fix", "base"]
+
+
+def test_p53_retry_promotes_the_newest_correction_from_retry_rows() -> None:
+    provider = Provider()
+    provider._shared_surface_read = False
+    provider._index_search_labels({"canonical_name": "deployment"})
+    wrong = {
+        "id": "wrong",
+        "content": "Redis cache settings.",
+        "metadata": {"canonical_name": "redis_cache"},
+    }
+    provider._beam = FakeBeam([[wrong], _correction_rows()])
+
+    response = json.loads(
+        provider._handle_recall({"query": "amber731 deploymnt database", "limit": 10})
+    )
+
+    assert provider._beam.calls == ["amber731 deploymnt database", "amber731 deployment database"]
+    assert [r["id"] for r in response["results"]] == ["fix"]
+
+
+def test_rank_zero_is_matched_by_id_not_object_identity() -> None:
+    """A rebuilt rank-0 row with the same id must not replace the matched row.
+
+    The engine can hand back the same row as another dict; identity comparison
+    then thinks the group is unrepresented and swaps in the copy.
+    """
+    matched = {
+        "id": "fix",
+        "content": "Correction: the amber731 deployment database is MariaDB.",
+        "metadata": {"canonical_name": "MariaDB"},
+        "correction_group": "the amber731 deployment database",
+        "correction_rank": 0,
+    }
+    rebuilt = dict(matched)
+    kept = Provider._keep_newest_matched_corrections([matched], [rebuilt])
+    assert kept[0] is matched
