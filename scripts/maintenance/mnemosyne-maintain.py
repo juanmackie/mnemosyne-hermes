@@ -1257,6 +1257,17 @@ def cmd_sweep_orphans(args) -> int:
         skipped_vec = _unreadable_vec_tables(con)
     finally:
         con.close()
+    if skipped_vec and not os.environ.get("MNEMOSYNE_SWEEP_REEXEC"):
+        # A vec0 store cannot be inspected without sqlite-vec. The maintain
+        # wrappers run under whatever interpreter Hermes chose, which often
+        # lacks the extension; re-exec once under the engine's own python so
+        # a scheduled sweep does not fail every week on vec tables that are
+        # in fact clean. The env marker stops a re-exec loop.
+        interpreter = engine_python(hermes_home(args.hermes_home))
+        if interpreter and os.path.abspath(interpreter) != os.path.abspath(sys.executable):
+            env = dict(os.environ)
+            env["MNEMOSYNE_SWEEP_REEXEC"] = "1"
+            os.execve(interpreter, [interpreter, *sys.argv], env)
     deleted: dict[str, int] = {}
     if counts and not args.dry_run:
         try:
