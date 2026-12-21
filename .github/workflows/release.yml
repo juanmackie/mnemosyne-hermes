@@ -9,7 +9,7 @@ name: Release
 
 on:
   workflow_run:
-    workflows: ["Python CI (Hermes-first)"]
+    workflows: ["Python CI"]
     types: [completed]
     branches: [main]
 

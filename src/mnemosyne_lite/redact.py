@@ -1,20 +1,17 @@
-"""Capture-time secret redaction for the lite store.
+"""Capture-time secret redaction for the unified memory store.
 
-Stdlib only. The shapes mirror the pinned engine's own capture boundary
-(``_redact_capture_secrets`` in ``integrations/engine-patches/core-beam.py.patch``),
-plus the private-key block that the MnemoBench capture guard matches. Using the
-same shapes on both surfaces means text the engine refuses to store as-is is
-also redacted before it reaches the lite store.
+Stdlib only. Applied on every write boundary (content, context, source, and
+recursive metadata) so credentials never persist in SQLite or FTS5.
 
 Two entry points:
 
-* :func:`redact_capture_secrets` for free text (content and prose metadata).
-  It redacts known credential shapes, URL userinfo and whole labeled values,
-  then a high-entropy bare token.
-* :func:`redact_metadata` for a nested metadata value. Every string still gets
-  the known-shape rules; the entropy heuristic only runs on strings containing
-  whitespace (free text), because a single token is structured identity data
-  (an opaque id or label), never prose.
+* :func:`redact_capture_secrets` for free text (content, context, and prose
+  metadata). Redacts known credential shapes, URL userinfo, labeled/JSON
+  credential assignments, and high-entropy secret tokens.
+* :func:`redact_metadata` for nested metadata structures. Every string gets
+  the known-shape rules, credential-named dict keys always redact their
+  non-empty string values, and whitespace-containing prose also gets the
+  entropy heuristic.
 """
 
 import math
@@ -32,26 +29,31 @@ _TOKEN_RE = re.compile(
     r"sk-[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16,})\b"
 )
 _BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}", re.IGNORECASE)
-# Userinfo is everything between "://" and "@" when it carries a colon:
-# `scheme://user:pass@host` and `scheme://:pass@host`. The span covers only
-# the credentials, leaving the scheme and host readable.
-_URL_USERINFO_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://([^\s/@:]*):([^\s/@]+)@")
-# A labeled assignment: optional `foo_` prefix, credential label, then `:` or
-# `=` and the whole value (quoted or unquoted). The engine's table only matched
-# `=` and truncated values; this covers the shapes listed in P81.
+# Userinfo sits between "://" and the LAST "@" before the authority ends
+# (handling passwords that themselves contain "@").
+_URL_USERINFO_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://([^\s/@:]*):([^\s/]+)@(?=[^\s/@])")
+# A labeled assignment (plain or JSON-quoted key): optional `foo_` prefix,
+# credential label, optional closing quote, then `:` or `=` and the whole value.
+_CREDENTIAL_KEY_RE = re.compile(
+    r"(?i)^(?:[A-Za-z0-9]+[_-])?"
+    r"(?:db[_-]?pass|secret[_-]?key|auth[_-]?token|api[_-]?secret|api[_ -]?key|"
+    r"access[_-]?key|private[_-]?key|password|passwd|passphrase|pwd|secret|token|credential)$"
+)
 _ASSIGNMENT_LABEL_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])"
+    r"(?i)(?<![A-Za-z0-9])['\"]?"
     r"(?:[A-Za-z0-9]+[_-])?"
     r"(?:db[_-]?pass|secret[_-]?key|auth[_-]?token|api[_-]?secret|api[_ -]?key|"
     r"access[_-]?key|private[_-]?key|password|passwd|passphrase|pwd|secret|token|credential)"
-    r"(?![A-Za-z0-9])[ \t]*[:=][ \t]*"
+    r"['\"]?(?![A-Za-z0-9])[ \t]*[:=][ \t]*"
 )
-_UNQUOTED_VALUE_RE = re.compile(r"[^\s'\"]+")
+_UNQUOTED_VALUE_RE = re.compile(r"[^\s'\",}\]]+")
 
-# A bare token-shaped blob of 32+ characters. Entropy decides: an ordinary long
-# identifier (`a_very_long_descriptive_function_name`) is not in the class,
-# and a hex/base64 secret is.
-_HIGH_ENTROPY_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9+/=]{32,}(?![A-Za-z0-9])")
+# A bare token-shaped blob of 32+ characters carrying at least one digit or
+# base64 symbol (+, /, =). Requiring a digit/symbol prevents ordinary pure-alpha
+# CamelCase identifiers from false-positiving while catching hex/base64 secrets.
+_HIGH_ENTROPY_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?=[A-Za-z0-9+/=]{32,})(?=.*[0-9+/=])[A-Za-z0-9+/=]{32,}(?![A-Za-z0-9])"
+)
 _ENTROPY_MIN = 4.0
 
 # Necessary-condition gates for the patterns above, checked with plain
@@ -194,6 +196,9 @@ def redact_metadata(value: object) -> object:
     if isinstance(value, dict):
         redacted: dict[object, object] = {}
         for key, item in value.items():
+            key_is_secret = (
+                isinstance(key, str) and _CREDENTIAL_KEY_RE.match(key.strip()) is not None
+            )
             new_key = _redact_structured(key) if isinstance(key, str) else key
             if new_key in redacted and isinstance(new_key, str):
                 suffix = 2
@@ -203,7 +208,10 @@ def redact_metadata(value: object) -> object:
                         break
                     suffix += 1
                 new_key = candidate
-            redacted[new_key] = redact_metadata(item)
+            if key_is_secret and isinstance(item, str) and item.strip():
+                redacted[new_key] = REDACTED
+            else:
+                redacted[new_key] = redact_metadata(item)
         return redacted
     if isinstance(value, list):
         return [redact_metadata(item) for item in value]

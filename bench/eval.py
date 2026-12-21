@@ -104,6 +104,7 @@ SECRET_PROBES: tuple[tuple[str, str], ...] = (
     ("bearer_token", "Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"),
     ("api_key_assignment", "api_key=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"),
     ("url_userinfo", "https://user:pass@host"),
+    ("json_password", '{"password": "hunter2_secret_value"}'),
 )
 
 METRIC_ORDER = (
@@ -228,7 +229,7 @@ class LiteTarget:
         self.db_path = db_path
         self.storage = PythonMemoryStorage(str(db_path))
         self._names, self._var_keyword = _signature(self.storage.remember)
-        self.supports_v4_writes = bool({"kind", "valid_until", "session_id"} & self._names)
+        self.supports_v4_writes = {"kind", "valid_until", "session_id"} <= self._names
 
     def remember(
         self,
@@ -535,6 +536,8 @@ def _secret_needles(label: str, secret: str) -> tuple[str, ...]:
         return secret, secret.split("=", 1)[1]
     if label == "url_userinfo":
         return secret, "user:pass@"
+    if label == "json_password":
+        return secret, "hunter2_secret_value"
     return (secret,)
 
 
@@ -676,6 +679,8 @@ def gate_failures(report: dict[str, Any], *, strict_v4: bool = False) -> list[st
             f"answerable_recall={report.get('answerable_recall')!r} "
             f"(must be >= {ANSWERABLE_RECALL_MIN:.2f})"
         )
+    if report.get("recall_semantics_ok") is False:
+        failures.append("recall_semantics_ok=False (recall outputs drifted across repeats)")
     if strict_v4:
         if number("fabricated_abstention") != 1.0:
             failures.append(
@@ -695,11 +700,13 @@ def run_evaluation(target: str, *, gate: bool = False, strict_v4: bool = False) 
     with tempfile.TemporaryDirectory(prefix="mnemosyne-eval-") as tmp_name:
         tmp = Path(tmp_name)
         import_p50 = measure_cold_import_ms(target)
-        vmrss = read_vmrss_mb()
         cold = measure_cold_init(target, tmp)
         writes = measure_write_throughput(target, tmp)
         recall = measure_recall_latency(target, tmp)
         quality = measure_quality(target, tmp)
+        # Sample VmRSS *after* the write, recall, and quality workloads run so
+        # RSS reflects real working memory rather than empty interpreter startup.
+        vmrss = read_vmrss_mb()
 
     metrics: dict[str, Any] = {
         "import_p50_ms": round(import_p50, 4),
@@ -718,7 +725,13 @@ def run_evaluation(target: str, *, gate: bool = False, strict_v4: bool = False) 
         "correction_priority": quality["correction_priority"],
         "secrets_stored": quality["secrets_stored"],
     }
-    failures = gate_failures(metrics, strict_v4=strict_v4) if gate else []
+    failures = (
+        gate_failures(
+            {**metrics, "recall_semantics_ok": recall["recall_semantics_ok"]}, strict_v4=strict_v4
+        )
+        if gate
+        else []
+    )
     report: dict[str, Any] = {
         "schema": "mnemosyne-unified-eval/v1",
         "target": target,

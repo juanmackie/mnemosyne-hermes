@@ -73,16 +73,48 @@ def test_correction_priority_and_historical_bypass():
 def test_url_userinfo_and_metadata_redaction():
     url_out = redact_capture_secrets("Connect via https://alice:s3cr3tPass@db.internal:5432/app")
     assert "s3cr3tPass" not in url_out and "db.internal:5432/app" in url_out and REDACTED in url_out
+    at_pw = redact_capture_secrets("Connect via https://alice:p@ssword@db.internal:5432/app")
+    assert "p@ssword" not in at_pw and "db.internal:5432/app" in at_pw
+    json_out = redact_capture_secrets('Config: {"password": "hunter2_secret", "host": "db1"}')
+    assert "hunter2_secret" not in json_out and "db1" in json_out
+    camel = "ThisIsAVeryLongCamelCaseIdentifierNameForTesting"
+    assert redact_capture_secrets(camel) == camel
     meta = {
         "opaque_id": "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8",
+        "password": "hunter2_direct_value",
+        "api_key": "abc12345",
         "note": "used api_key='super-secret-value-12345' in staging",
         "nested": [{"url": "postgres://admin:hunter2@host/db"}],
     }
     clean = redact_metadata(meta)
     assert isinstance(clean, dict)
     assert clean["opaque_id"] == meta["opaque_id"]  # single-token opaque id preserved
+    assert clean["password"] == REDACTED
+    assert clean["api_key"] == REDACTED
     assert "super-secret-value-12345" not in str(clean["note"])
     assert "hunter2" not in str(clean["nested"])
+
+
+def test_context_redaction_and_scope_before_limit_and_tech_terms():
+    assert extract_identifiers("How does sqlite3 handle base64 and sha256?") == ()
+    with tempfile.TemporaryDirectory() as d:
+        s = PythonMemoryStorage(str(Path(d) / "c.db"))
+        try:
+            s.remember("normal fact", "ns", 5, context="api_key=ghp_1234567890abcdefghij123456")
+            rows = s.list_memories("ns")
+            assert "ghp_1234567890abcdefghij123456" not in str(rows[0]["context"])
+            assert REDACTED in str(rows[0]["context"])
+
+            # Scope filter must run before LIMIT
+            s.remember("session alpha target", "ns", 5, scope="session", session_id="s1")
+            for i in range(6):
+                s.remember(f"global alpha noise {i}", "ns", 9, scope="global", session_id="other")
+            scoped = s.recall(
+                "alpha", namespace="ns", max_results=5, session_id="s1", scope="session"
+            )
+            assert len(scoped) == 1 and "session alpha target" in scoped[0]["content"]
+        finally:
+            s.close()
 
 
 def test_unified_crud_visibility_prefetch_and_supersedes():

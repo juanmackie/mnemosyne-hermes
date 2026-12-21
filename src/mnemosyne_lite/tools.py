@@ -1,9 +1,4 @@
-"""Tools exposed by the lite MCP server.
-
-These are the *lite* tools, backed by the lite SQLite store. The Hermes
-provider does not use them: it is engine-backed and exposes the engine's own
-`mnemosyne_memory_*` tools (see integrations/hermes-provider/).
-"""
+"""Tools exposed by the standalone lite MCP server (backed by the unified v4 core)."""
 
 from .plan import fallback_terms
 from .redact import redact_capture_secrets

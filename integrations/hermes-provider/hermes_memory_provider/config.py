@@ -292,7 +292,12 @@ def resolve_db_path(
     if env_path:
         return _clean_db_path(env_path)
     if profile_isolation is None:
-        profile_isolation = values.get("profile_isolation", False)
+        if "profile_isolation" in values and values.get("profile_isolation") is not None:
+            profile_isolation = values.get("profile_isolation")
+        elif ENV_KEYS["profile_isolation"] in os.environ:
+            profile_isolation = os.environ[ENV_KEYS["profile_isolation"]]
+        else:
+            profile_isolation = False
     isolated = as_bool(profile_isolation) and bank != "default"
     data_dir = (os.environ.get("MNEMOSYNE_DATA_DIR") or "").strip()
     base = os.path.expanduser(data_dir) if data_dir else os.path.join(home, "mnemosyne", "data")

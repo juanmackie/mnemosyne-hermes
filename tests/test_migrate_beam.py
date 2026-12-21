@@ -571,3 +571,66 @@ def test_extract_minimal_working_memory_table(tmp_path):
     assert record.metadata == {}
     assert record.created_at is None
     assert extraction.warnings["invalid_timestamp"] == 1
+
+
+def test_migration_into_real_v4_storage_preserves_timestamps_and_superseded_by(tmp_path):
+    source = tmp_path / "beam.db"
+    target = tmp_path / "v4.db"
+    conn = sqlite3.connect(source)
+    conn.execute(
+        "CREATE TABLE working_memory ("
+        "id TEXT PRIMARY KEY, content TEXT, source TEXT, timestamp TEXT, "
+        "session_id TEXT, importance REAL, metadata_json TEXT, valid_until TEXT, "
+        "superseded_by TEXT, scope TEXT, recall_count INTEGER, last_recalled TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO working_memory VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "old-1",
+            "Legacy superseded deploy port is 7001.",
+            "user",
+            "2025-01-15T12:00:00Z",
+            "s1",
+            0.8,
+            "{}",
+            None,
+            "new-2",
+            "global",
+            7,
+            "2025-02-01T00:00:00Z",
+        ),
+    )
+    conn.execute(
+        "INSERT INTO working_memory VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "new-2",
+            "Active deploy port is 8002.",
+            "user",
+            "2025-03-01T12:00:00Z",
+            "s1",
+            0.9,
+            "{}",
+            None,
+            None,
+            "global",
+            3,
+            None,
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    storage = PythonMemoryStorage(str(target))
+    try:
+        report = migrate_beam_to_storage(source, storage, namespace="default")
+        assert report["migrated"] == 2
+        recalled = storage.recall("deploy port", namespace="default")
+        assert len(recalled) == 1
+        assert "8002" in recalled[0]["content"]
+        all_rows = storage.recall("deploy port", namespace="default", include_superseded=True)
+        old_row = next(r for r in all_rows if "7001" in r["content"])
+        assert old_row["superseded_by"] == "new-2"
+        assert old_row["access_count"] == 7
+        assert int(old_row["created_at"]) == 1736942400
+    finally:
+        storage.close()

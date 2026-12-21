@@ -55,8 +55,64 @@ _ORDINARY_HEX_SUFFIXES = frozenset(
 )
 
 
+_COMMON_TECH_TOKENS = frozenset(
+    {
+        "amd64",
+        "arm64",
+        "base32",
+        "base64",
+        "bf16",
+        "css3",
+        "ec2",
+        "es6",
+        "float16",
+        "float32",
+        "float64",
+        "fp16",
+        "fp32",
+        "fts5",
+        "h264",
+        "h265",
+        "html5",
+        "http2",
+        "http3",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "ipv4",
+        "ipv6",
+        "json5",
+        "k8s",
+        "md5",
+        "mp3",
+        "mp4",
+        "oauth2",
+        "python3",
+        "sha1",
+        "sha256",
+        "sha512",
+        "sqlite3",
+        "tls12",
+        "tls13",
+        "uint8",
+        "uint32",
+        "uint64",
+        "utf8",
+        "utf16",
+        "utf32",
+        "win32",
+        "win64",
+        "x86",
+        "x64",
+    }
+)
+
+
 def _identifier_shaped(token: str) -> bool:
     """True when *token* has an identifier shape rather than ordinary wording."""
+    if token in _COMMON_TECH_TOKENS:
+        return False
     if _IDENTIFIER_RE.match(token):
         return True
     match = _IDENTIFIER_HEX_SUFFIX_RE.match(token)

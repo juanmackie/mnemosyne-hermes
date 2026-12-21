@@ -20,6 +20,7 @@ class Query:
         "min_importance",
         "session_id",
         "include_global",
+        "scope",
         "kinds",
         "include_expired",
         "include_superseded",
@@ -35,6 +36,7 @@ class Query:
         *,
         session_id: str | None = None,
         include_global: bool = True,
+        scope: str | None = None,
         kinds: tuple[str, ...] | None = None,
         include_expired: bool = False,
         include_superseded: bool = False,
@@ -46,6 +48,7 @@ class Query:
         self.min_importance = min_importance
         self.session_id = session_id
         self.include_global = include_global
+        self.scope = scope
         self.kinds = kinds
         self.include_expired = include_expired
         self.include_superseded = include_superseded
@@ -57,6 +60,7 @@ class ThreadState:
         "conn",
         "recall_cache",
         "pending",
+        "folded_accesses",
         "pending_hits",
         "ignored_changes",
         "checkpoint_counter",
@@ -67,6 +71,7 @@ class ThreadState:
         self.conn: Any = None
         self.recall_cache: dict[Any, Any] | None = None
         self.pending: list[tuple[str, ...]] | None = None
+        self.folded_accesses: dict[str, int] | None = None
         self.pending_hits = 0
         self.ignored_changes = 0
         self.checkpoint_counter = 0

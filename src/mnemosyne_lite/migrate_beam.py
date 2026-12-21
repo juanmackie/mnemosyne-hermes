@@ -425,9 +425,12 @@ def _extract_canonical(
         row = dict(raw)
         raw_valid_until = row.get("valid_until")
         valid_until = _parse_timestamp(raw_valid_until)
-        if _label(raw_valid_until) is not None and (valid_until is None or valid_until <= now):
-            _bump(skipped, "retired_canonical")
-            continue
+        if _label(raw_valid_until) is not None:
+            if valid_until is None:
+                _bump(warnings, "invalid_valid_until")
+            elif valid_until <= now:
+                _bump(skipped, "retired_canonical")
+                continue
         category = _label(row.get("category")) or ""
         name = _label(row.get("name")) or ""
         body = row.get("body")

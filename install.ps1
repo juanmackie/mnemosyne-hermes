@@ -13,7 +13,6 @@ param(
     [switch]$Yes,
     [switch]$Uninstall,
     [switch]$Purge,
-    [switch]$NoCrons,
     [string]$Venv = $env:HERMES_VENV,
     [string]$Python = "",
     [string]$HermesHome = $(if ($env:HERMES_HOME) { $env:HERMES_HOME } else { Join-Path $HOME ".hermes" }),
@@ -111,6 +110,9 @@ if ($Uninstall) {
 }
 
 if (-not (Test-Path $ProviderPkg)) { Fail "Provider package missing at $ProviderPkg" }
+if (-not $HermesCli -and (Test-Path $ConfigFile) -and (-not $DryRun)) {
+    Fail "Cannot select memory.provider: no Hermes CLI found in $Venv or on PATH; pass -Venv or -Python."
+}
 
 Write-Host "Hermes provider install plan"
 Write-Host "  repo           : $Root"
@@ -139,10 +141,10 @@ if (Test-Path $PluginTarget) {
 }
 Copy-Item -Recurse -Force $ProviderPkg $PluginTarget
 
+$env:HERMES_HOME = $HermesHome
 if ($HermesCli) {
     & $HermesCli config set memory.provider mnemosyne
     if ($LASTEXITCODE -ne 0) { Fail "Failed to set memory.provider=mnemosyne." }
-    $env:HERMES_HOME = $HermesHome
     & $HermesCli mnemosyne doctor --no-fix
     if ($LASTEXITCODE -ne 0) { Fail "hermes mnemosyne doctor --no-fix failed." }
 } elseif (-not (Test-Path $ConfigFile)) {

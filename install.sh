@@ -68,10 +68,15 @@ if [[ -n "$PY_OVERRIDE" ]]; then
   VENV_PY="$PY_OVERRIDE" VENV="$(cd "$(dirname "$PY_OVERRIDE")/.." && pwd)"
 else
   if [[ -z "$VENV" ]]; then
+    hermes_on_path="$(command -v hermes 2>/dev/null || true)"
+    hermes_venv=""
+    if [[ -n "$hermes_on_path" ]]; then
+      hermes_venv="$(dirname "$(dirname "$hermes_on_path")")"
+    fi
     for candidate in \
       "${HERMES_VENV:-}" "/opt/hermes/.venv" "$HERMES_HOME/venv" \
       "$HERMES_HOME/hermes-agent/venv" "/usr/local/lib/hermes-agent/venv" \
-      "$(dirname "$(dirname "$(command -v hermes 2>/dev/null || true)")" 2>/dev/null || true)"; do
+      "$hermes_venv"; do
       [[ -n "$candidate" && -n "$(venv_python "$candidate")" ]] || continue
       VENV="$candidate"; break
     done
@@ -184,12 +189,19 @@ if [[ -e "$PLUGIN_LINK" && ! -L "$PLUGIN_LINK" ]] && ! is_provider_dir "$PLUGIN_
   fail "$PLUGIN_LINK exists but is not a Mnemosyne provider directory; refusing to overwrite it"
 fi
 
-STAGE_ROOT="" DEPLOYED=false COMMITTED=false PREVIOUS=""
+STAGE_ROOT="" DEPLOYED=false COMMITTED=false PREVIOUS="" CONFIG_BACKUP="" CONFIG_CREATED=false
 cleanup_deploy() {
   local status=$?
-  if [[ "$status" -ne 0 && "$DEPLOYED" == true && "$COMMITTED" != true ]]; then
-    rm -rf "$PLUGIN_LINK"
-    if [[ -e "$PREVIOUS" || -L "$PREVIOUS" ]]; then mv "$PREVIOUS" "$PLUGIN_LINK" || true; fi
+  if [[ "$status" -ne 0 && "$COMMITTED" != true ]]; then
+    if [[ "$DEPLOYED" == true ]]; then
+      rm -rf "$PLUGIN_LINK"
+      if [[ -e "$PREVIOUS" || -L "$PREVIOUS" ]]; then mv "$PREVIOUS" "$PLUGIN_LINK" || true; fi
+    fi
+    if [[ -n "$CONFIG_BACKUP" && -f "$CONFIG_BACKUP" ]]; then
+      mv "$CONFIG_BACKUP" "$CONFIG_FILE" || true
+    elif [[ "$CONFIG_CREATED" == true ]]; then
+      rm -f "$CONFIG_FILE" || true
+    fi
   fi
   if [[ -n "$STAGE_ROOT" && -d "$STAGE_ROOT" ]]; then
     if [[ -e "$PREVIOUS" || -L "$PREVIOUS" ]]; then note "preserving provider recovery copy at $PREVIOUS"; else rm -rf "$STAGE_ROOT"; fi
@@ -227,6 +239,12 @@ DEPLOYED=true
 if [[ "$DEPLOY_LINKED" == true ]]; then note "linked $PLUGIN_LINK -> $PROVIDER_PKG"; else note "copied $PLUGIN_LINK from $PROVIDER_PKG"; fi
 
 echo "== Selecting the provider"
+if [[ -f "$CONFIG_FILE" ]]; then
+  CONFIG_BACKUP="$STAGE_ROOT/config.yaml.previous"
+  cp "$CONFIG_FILE" "$CONFIG_BACKUP"
+else
+  CONFIG_CREATED=true
+fi
 if [[ -n "$HERMES_CLI" ]]; then
   "$HERMES_CLI" config set memory.provider mnemosyne
 elif [[ ! -f "$CONFIG_FILE" ]]; then

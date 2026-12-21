@@ -881,13 +881,29 @@ class PythonMemoryStorage:
         return state.pending
 
     def _record_access(self, ids: tuple[str, ...]) -> None:
-        """Buffer one recall's ids, flushing at the batch bounds."""
+        """Buffer one recall's ids in memory — never writes to SQLite on reads.
+
+        When the raw batch list hits the memory bound, fold batches in-memory
+        into `state.folded_accesses` (bounded by distinct memory ids) so reads
+        remain strictly zero-write while memory stays O(distinct ids). Actual
+        SQLite persistence happens on write paths, `list_memories()`, and
+        `close()`.
+        """
+        state = self._state()
         pending = self._pending()
         pending.append(ids)
-        hits = self._state().pending_hits + len(ids)
-        self._state().pending_hits = hits
+        hits = state.pending_hits + len(ids)
+        state.pending_hits = hits
         if len(pending) >= self.ACCESS_FLUSH_DISTINCT or hits >= self.ACCESS_FLUSH_HITS:
-            self._flush_accesses()
+            folded = state.folded_accesses
+            if folded is None:
+                folded = {}
+                state.folded_accesses = folded
+            for batch in pending:
+                for mem_id in batch:
+                    folded[mem_id] = folded.get(mem_id, 0) + 1
+            state.pending = []
+            state.pending_hits = 0
 
     def _flush_accesses(self) -> None:
         """Write out buffered recall access counts. Best effort by design.
@@ -896,14 +912,18 @@ class PythonMemoryStorage:
         close(). On error the batch is dropped: a stale popularity count is
         not worth retrying, and retrying would let the buffer grow unbounded.
         """
+        state = self._state()
         pending = self._pending()
-        if not pending:
+        folded = state.folded_accesses
+        if not pending and not folded:
             return
-        batch, self._state().pending = pending, []
-        self._state().pending_hits = 0
-        # Expand batches to per-id totals only here — flushes are rare
-        # (hundreds of recalls apart), so the per-id work is amortized.
+        batch, state.pending = pending, []
+        state.pending_hits = 0
+        state.folded_accesses = None
         counts = fold_accesses(batch)
+        if folded:
+            for mem_id, hits in folded.items():
+                counts[mem_id] = counts.get(mem_id, 0) + hits
         now = time.time()
         try:
             conn = self._conn()
@@ -1203,6 +1223,10 @@ class PythonMemoryStorage:
         source: str = "",
         metadata=None,
         supersedes: str | None = None,
+        superseded_by: str | None = None,
+        created_at: float | None = None,
+        access_count: int | None = None,
+        last_accessed: float | None = None,
     ) -> dict[str, Any]:
         """
         Store a memory.
@@ -1258,30 +1282,40 @@ class PythonMemoryStorage:
         # and before the INSERT, so neither the row, the full-text index, nor the
         # returned preview below can carry the secret.
         content = redact_capture_secrets(content)
+        if context is not None:
+            context = redact_capture_secrets(str(context))
         metadata_json = _dump_metadata(metadata)
         correction_group = extract_correction_group(content)
         mem_id = os.urandom(8).hex()
         now = time.time()
+        created_at_value = now if created_at is None else float(created_at)
+        access_count_value = 0 if access_count is None else max(0, int(access_count))
+        last_accessed_value = None if last_accessed is None else float(last_accessed)
+        superseded_by_value = str(superseded_by) if superseded_by else None
 
         conn = self._conn()
         try:
             conn.execute(
                 """INSERT INTO memories
                    (id, content, namespace, importance, context, created_at,
-                    kind, scope, session_id, valid_until, correction_group,
+                    access_count, last_accessed, kind, scope, session_id,
+                    valid_until, superseded_by, correction_group,
                     source, metadata_json, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     mem_id,
                     content,
                     namespace,
                     importance,
                     context,
-                    now,
+                    created_at_value,
+                    access_count_value,
+                    last_accessed_value,
                     kind_value,
                     scope_value,
                     session_value,
                     valid_until_value,
+                    superseded_by_value,
                     correction_group,
                     source_value,
                     metadata_json,
@@ -1321,7 +1355,7 @@ class PythonMemoryStorage:
             "correction_group": correction_group,
             "source": source_value,
             "metadata_json": metadata_json,
-            "superseded_by": None,
+            "superseded_by": superseded_by_value,
             "success": True,
         }
 
@@ -1368,6 +1402,7 @@ class PythonMemoryStorage:
         *,
         session_id=None,
         include_global=True,
+        scope=None,
         kinds=None,
         include_expired=False,
         include_superseded=False,
@@ -1396,6 +1431,7 @@ class PythonMemoryStorage:
             min_importance,
             session_id=session_id,
             include_global=include_global,
+            scope=scope,
             kinds=kinds,
             include_expired=include_expired,
             include_superseded=include_superseded,
@@ -1423,6 +1459,7 @@ class PythonMemoryStorage:
         *,
         session_id=None,
         include_global=True,
+        scope=None,
         kinds=None,
         include_expired=False,
         include_superseded=False,
@@ -1443,6 +1480,7 @@ class PythonMemoryStorage:
             min_importance,
             session_id=session_id,
             include_global=include_global,
+            scope=scope,
             kinds=kinds,
             include_expired=include_expired,
             include_superseded=include_superseded,
@@ -1467,6 +1505,7 @@ class PythonMemoryStorage:
         *,
         session_id: str | None = None,
         include_global: bool = True,
+        scope: str | None = None,
         kinds=None,
         include_expired: bool = False,
         include_superseded: bool = False,
@@ -1510,6 +1549,13 @@ class PythonMemoryStorage:
             max_results = 1
         elif max_results > 100:
             max_results = 100
+        scope_filter = None
+        if scope is not None:
+            scope_filter = scope.lower() if isinstance(scope, str) else scope
+            if scope_filter not in self.MEMORY_SCOPES:
+                raise ValueError(
+                    f"unknown scope {scope!r}; choose one of {', '.join(self.MEMORY_SCOPES)}"
+                )
         kind_filter = self._normalize_kinds(kinds)
         now = time.time()
 
@@ -1522,6 +1568,7 @@ class PythonMemoryStorage:
         if (
             session_id is None
             and include_global is True
+            and scope_filter is None
             and kind_filter is None
             and not include_expired
             and not include_superseded
@@ -1536,6 +1583,7 @@ class PythonMemoryStorage:
                 min_importance,
                 session_id,
                 include_global,
+                scope_filter,
                 kind_filter,
                 include_expired,
                 include_superseded,
@@ -1560,6 +1608,7 @@ class PythonMemoryStorage:
             guard_args = {
                 "session_id": session_id,
                 "include_global": include_global,
+                "scope": scope_filter,
                 "kinds": kind_filter,
                 "include_expired": include_expired,
                 "include_superseded": include_superseded,

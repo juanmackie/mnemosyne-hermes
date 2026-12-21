@@ -40,9 +40,20 @@ def filters(query: Query, *, alias: str = "m") -> tuple[str, tuple[object, ...]]
     if query.min_importance is not None:
         clauses.append(f"{alias}.importance >= ?")
         params.append(query.min_importance)
-    if query.session_id is not None:
-        clauses.append(f"({alias}.session_id = ? OR ({alias}.scope = 'global' AND ?))")
-        params.extend((query.session_id, 1 if query.include_global else 0))
+    if query.scope == "global":
+        clauses.append(f"{alias}.scope = 'global'")
+    elif query.scope == "session":
+        clauses.append(f"{alias}.scope = 'session'")
+        if query.session_id is not None:
+            clauses.append(f"{alias}.session_id = ?")
+            params.append(query.session_id)
+    elif query.session_id is not None:
+        if query.include_global:
+            clauses.append(f"({alias}.session_id = ? OR {alias}.scope = 'global')")
+            params.append(query.session_id)
+        else:
+            clauses.append(f"{alias}.scope != 'global' AND {alias}.session_id = ?")
+            params.append(query.session_id)
     if query.kinds is not None:
         if query.kinds:
             placeholders = ", ".join("?" for _ in query.kinds)

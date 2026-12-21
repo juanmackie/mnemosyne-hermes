@@ -341,18 +341,29 @@ def test_buffered_access_counts_are_exact_and_flushed():
         finally:
             verifier.close()
 
-        # The buffer is capped, so a read-only workload cannot grow it forever.
+        # Reads never write to SQLite: heavy recall workloads fold counts in
+        # memory and flush them cleanly on close()/writes without growing the
+        # raw batch list unboundedly.
         s2 = PythonMemoryStorage(path)
+        writes: list[str] = []
+        s2._conn().set_trace_callback(
+            lambda sql: (
+                writes.append(sql)
+                if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+                else None
+            )
+        )
         for _ in range(s2.ACCESS_FLUSH_HITS + 10):
             s2.recall("alpha", namespace="ns")
+        s2._conn().set_trace_callback(None)
+        assert writes == [], f"reads must not write to SQLite, saw: {writes[:3]}"
         assert len(s2._pending()) < s2.ACCESS_FLUSH_DISTINCT
-        # Recalling one memory forever must still reach the database unwritten-to.
+        s2.close()
         verifier = PythonMemoryStorage(path)
         try:
-            assert verifier.list_memories("ns")[0]["access_count"] > 3
+            assert verifier.list_memories("ns")[0]["access_count"] == 3 + s2.ACCESS_FLUSH_HITS + 10
         finally:
             verifier.close()
-        s2.close()
 
 
 def test_resolve_db_path_rejects_non_sqlite():

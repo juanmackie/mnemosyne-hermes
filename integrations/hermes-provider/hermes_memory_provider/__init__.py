@@ -536,30 +536,27 @@ class MnemosyneMemoryProvider(_MemoryProviderBase):
         except (TypeError, ValueError) as exc:
             raise ValueError("limit must be an integer") from exc
         include_global = _config.as_bool(args.get("include_global", True), True)
+        scope_arg: str | None = None
+        raw_scope = args.get("scope")
+        if raw_scope:
+            value = str(raw_scope).strip().lower()
+            if value in ("session", "private"):
+                scope_arg = "session"
+                include_global = False
+            elif value == "global":
+                scope_arg = "global"
+            elif value not in ("all", "*"):
+                raise ValueError("scope must be 'session', 'global' or 'all'")
         rows = self._storage.recall(
             query,
             namespace=DEFAULT_NAMESPACE,
             max_results=limit,
             session_id=self._session_id,
             include_global=include_global,
+            scope=scope_arg,
             kinds=_normalize_kinds(args.get("kinds")),
             include_expired=_config.as_bool(args.get("include_expired", False), False),
         )
-        if not include_global:
-            rows = [row for row in rows if row.get("scope") != "global"]
-        scope = args.get("scope")
-        if scope:
-            value = str(scope).strip().lower()
-            if value in ("session", "private"):
-                rows = [
-                    row
-                    for row in rows
-                    if row.get("scope") != "global" and row.get("session_id") == self._session_id
-                ]
-            elif value == "global":
-                rows = [row for row in rows if row.get("scope") == "global"]
-            elif value not in ("all", "*"):
-                raise ValueError("scope must be 'session', 'global' or 'all'")
         return _json({"ok": True, "query": query, "count": len(rows), "results": rows})
 
     def _handle_get(self, args: dict[str, Any]) -> str:

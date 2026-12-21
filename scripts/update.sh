@@ -94,12 +94,12 @@ STATE_FILE="$GIT_DIR/mnemosyne-install-state.json"
 
 # Install-state stamp (issue #72). See the header comment.
 manifest_sha256() {
-  local manifest="$ROOT/integrations/engine-patches/manifest.json"
-  [[ -f "$manifest" ]] || { printf ''; return 0; }
+  local src_init="$ROOT/src/mnemosyne_lite/__init__.py"
+  [[ -f "$src_init" ]] || { printf ''; return 0; }
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$manifest" | awk '{ print $1 }'
+    sha256sum "$src_init" | awk '{ print $1 }'
   elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$manifest" | awk '{ print $1 }'
+    shasum -a 256 "$src_init" | awk '{ print $1 }'
   else
     printf ''
   fi

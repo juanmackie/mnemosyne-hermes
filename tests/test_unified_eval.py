@@ -118,8 +118,8 @@ def test_gate_strict_v4_adds_three_quality_gates():
     assert any("correction_priority" in failure for failure in strict)
 
 
-def test_secret_probe_needles_cover_six_shapes():
-    assert len(MODULE.SECRET_PROBES) == 6
+def test_secret_probe_needles_cover_all_shapes():
+    assert len(MODULE.SECRET_PROBES) == 7
     labels = [label for label, _secret in MODULE.SECRET_PROBES]
     assert labels == [
         "github_token",
@@ -128,6 +128,7 @@ def test_secret_probe_needles_cover_six_shapes():
         "bearer_token",
         "api_key_assignment",
         "url_userinfo",
+        "json_password",
     ]
     for label, secret in MODULE.SECRET_PROBES:
         assert secret in MODULE._secret_needles(label, secret)
@@ -184,7 +185,7 @@ def test_eval_cli_reports_metrics_and_json(tmp_path):
     quality_detail = detail["quality"]
     assert quality_detail["answerable_total"] == len(MODULE.ANSWERABLE_FACTS)
     assert quality_detail["unknown_total"] == len(MODULE.UNKNOWN_IDENTIFIER_PROBES)
-    assert quality_detail["secrets_planted"] == 6
+    assert quality_detail["secrets_planted"] == len(MODULE.SECRET_PROBES)
     assert len(quality_detail["secrets_leaked_labels"]) == report["secrets_stored"]
 
     assert "metric" in completed.stdout
