@@ -24,6 +24,40 @@ def plan_consolidation(delete_ids: tuple[str, ...] | list[str]) -> Consolidation
     return ConsolidationPlan(tuple(dict.fromkeys(delete_ids)))
 
 
+def filters(query: Query, *, alias: str = "m") -> tuple[str, tuple[object, ...]]:
+    """Return the shared non-match filter clauses and ordered parameters.
+
+    Every clause refers only to columns carried by ``memories`` and by the
+    covering ``recall_keys`` table, so the same planner drives full-text rank
+    filtering (alias ``k``), literal scanning (alias ``m``) and prefetch's
+    category query (alias ``m``).
+    """
+    clauses: list[str] = []
+    params: list[object] = []
+    if query.namespace:
+        clauses.append(f"{alias}.namespace = ?")
+        params.append(query.namespace)
+    if query.min_importance is not None:
+        clauses.append(f"{alias}.importance >= ?")
+        params.append(query.min_importance)
+    if query.session_id is not None:
+        clauses.append(f"({alias}.session_id = ? OR ({alias}.scope = 'global' AND ?))")
+        params.extend((query.session_id, 1 if query.include_global else 0))
+    if query.kinds is not None:
+        if query.kinds:
+            placeholders = ", ".join("?" for _ in query.kinds)
+            clauses.append(f"{alias}.kind IN ({placeholders})")
+            params.extend(query.kinds)
+        else:
+            clauses.append("0")
+    if query.now is not None and not query.include_expired:
+        clauses.append(f"({alias}.valid_until IS NULL OR {alias}.valid_until > ?)")
+        params.append(query.now)
+    if not query.include_superseded:
+        clauses.append(f"{alias}.superseded_by IS NULL")
+    return " AND ".join(clauses), tuple(params)
+
+
 def predicate(query: Query, *, alias: str = "m") -> tuple[str, tuple[object, ...]]:
     """Return the shared recall/count WHERE predicate and ordered parameters."""
     if query.match is None:
@@ -32,23 +66,21 @@ def predicate(query: Query, *, alias: str = "m") -> tuple[str, tuple[object, ...
     else:
         clause = "memories_fts MATCH ?"
         params = [query.match]
-    if query.namespace:
-        clause += f" AND {alias}.namespace = ?"
-        params.append(query.namespace)
-    if query.min_importance is not None:
-        clause += f" AND {alias}.importance >= ?"
-        params.append(query.min_importance)
+    extra, extra_params = filters(query, alias=alias)
+    if extra:
+        clause += f" AND {extra}"
+    params.extend(extra_params)
     return clause, tuple(params)
 
 
 def count_sql(query: Query) -> tuple[str, tuple[object, ...]]:
-    clause, params = predicate(query)
     if query.match is None:
-        sql = f"SELECT COUNT(*) FROM memories m WHERE {clause}"
-    else:
-        sql = (
-            "SELECT COUNT(*) FROM memories_fts "
-            "JOIN memories m ON m.rowid = memories_fts.rowid "
-            f"WHERE {clause}"
-        )
+        clause, params = predicate(query, alias="m")
+        return f"SELECT COUNT(*) FROM memories m WHERE {clause}", params
+    clause, params = predicate(query, alias="k")
+    sql = (
+        "SELECT COUNT(*) FROM memories_fts "
+        "JOIN recall_keys k ON k.rowid = memories_fts.rowid "
+        f"WHERE {clause}"
+    )
     return sql, params

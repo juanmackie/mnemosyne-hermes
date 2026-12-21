@@ -8,8 +8,6 @@ maintenance and diagnostics. No external LLM is required and there is no
 subprocess overhead.
 """
 
-import argparse
-import contextlib
 import json
 import os
 import sys
@@ -90,7 +88,7 @@ def _emit_rows(args, rows):
     labels = [column.replace("_", " ").upper() for column in columns]
     values = [
         [
-            str(row.get(column) if row.get(column) is not None else "-")
+            str(row.get(column) if row.get(column) not in (None, "") else "-")
             .replace("\n", " ")
             .replace("\t", " ")
             for column in columns
@@ -274,10 +272,12 @@ def _install_staged_database(staged: str, dest: str) -> None:
             src.execute(f"PRAGMA page_size={target_page_size}")
             src.execute("VACUUM")
             src.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+            from .schema import RECALL_KEYS_COLUMN_LIST
+
             src.execute("DELETE FROM recall_keys")
             src.execute(
-                "INSERT INTO recall_keys (rowid, importance, created_at, id) "
-                "SELECT rowid, importance, created_at, id FROM memories"
+                f"INSERT INTO recall_keys ({RECALL_KEYS_COLUMN_LIST}) "
+                f"SELECT {RECALL_KEYS_COLUMN_LIST} FROM memories"
             )
             src.commit()
         # The backup API coordinates replacement with active SQLite connections.
@@ -392,8 +392,10 @@ def cmd_restore(args):
         # Best effort: a leftover staged file is not worth failing the restore
         # for, and the next run reuses the same name only after this process
         # exits (the name carries the pid).
-        with contextlib.suppress(OSError):
+        try:  # noqa: SIM105 - avoid importing contextlib on cold startup
             os.remove(staged)
+        except OSError:
+            pass
     if getattr(args, "format", "text") == "json":
         _emit_value(
             args,
@@ -559,6 +561,8 @@ def cmd_diagnostics(args):
 
 
 def _build_parser():
+    import argparse
+
     parser = argparse.ArgumentParser(
         prog="mnemosyne-lite",
         description="Mnemosyne lite CLI (standalone store; not a Hermes provider)",
@@ -688,10 +692,10 @@ def _build_parser():
 # in-process main() calls paid several milliseconds of stat calls per call.
 # The parser itself is stateless across parse_args calls (each call gets a
 # fresh namespace; every default below is immutable), so build it once.
-_PARSER: argparse.ArgumentParser | None = None
+_PARSER = None
 
 
-def _parser() -> argparse.ArgumentParser:
+def _parser():
     global _PARSER
     if _PARSER is None:
         _PARSER = _build_parser()

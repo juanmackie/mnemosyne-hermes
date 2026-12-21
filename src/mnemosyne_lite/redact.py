@@ -1,11 +1,20 @@
 """Capture-time secret redaction for the lite store.
 
-Stdlib only. The shapes are the ones the pinned engine already applies at its
-own capture boundary (``_redact_capture_secrets`` in
-``integrations/engine-patches/core-beam.py.patch``), plus the private-key block
-that the MnemoBench capture guard matches. Using the same shapes on both
-surfaces means text the engine refuses to store as-is is also redacted before
-it reaches the lite store.
+Stdlib only. The shapes mirror the pinned engine's own capture boundary
+(``_redact_capture_secrets`` in ``integrations/engine-patches/core-beam.py.patch``),
+plus the private-key block that the MnemoBench capture guard matches. Using the
+same shapes on both surfaces means text the engine refuses to store as-is is
+also redacted before it reaches the lite store.
+
+Two entry points:
+
+* :func:`redact_capture_secrets` for free text (content and prose metadata).
+  It redacts known credential shapes, URL userinfo and whole labeled values,
+  then a high-entropy bare token.
+* :func:`redact_metadata` for a nested metadata value. Every string still gets
+  the known-shape rules; the entropy heuristic only runs on strings containing
+  whitespace (free text), because a single token is structured identity data
+  (an opaque id or label), never prose.
 """
 
 import math
@@ -13,26 +22,31 @@ import re
 
 REDACTED = "[REDACTED]"
 
-# Ordered cheapest-first; overlap between the patterns is resolved below by
-# keeping the earliest, longest span, so a labelled assignment wins over the
-# high-entropy token inside its value.
-_PATTERNS = (
-    re.compile(
-        r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
-        r"[\s\S]*?"
-        r"-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
-    ),
-    re.compile(
-        r"\b(?:gh[pous]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
-        r"sk-[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16,})\b"
-    ),
-    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}", re.IGNORECASE),
-    re.compile(
-        r"\b(?:api[_ -]?key|secret|token|credential|password)\s*[:=]\s*['\"]?"
-        r"[A-Za-z0-9_./+=-]{16,}",
-        re.IGNORECASE,
-    ),
+_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
+    r"[\s\S]*?"
+    r"-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
 )
+_TOKEN_RE = re.compile(
+    r"\b(?:gh[pous]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"sk-[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16,})\b"
+)
+_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}", re.IGNORECASE)
+# Userinfo is everything between "://" and "@" when it carries a colon:
+# `scheme://user:pass@host` and `scheme://:pass@host`. The span covers only
+# the credentials, leaving the scheme and host readable.
+_URL_USERINFO_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://([^\s/@:]*):([^\s/@]+)@")
+# A labeled assignment: optional `foo_` prefix, credential label, then `:` or
+# `=` and the whole value (quoted or unquoted). The engine's table only matched
+# `=` and truncated values; this covers the shapes listed in P81.
+_ASSIGNMENT_LABEL_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    r"(?:[A-Za-z0-9]+[_-])?"
+    r"(?:db[_-]?pass|secret[_-]?key|auth[_-]?token|api[_-]?secret|api[_ -]?key|"
+    r"access[_-]?key|private[_-]?key|password|passwd|passphrase|pwd|secret|token|credential)"
+    r"(?![A-Za-z0-9])[ \t]*[:=][ \t]*"
+)
+_UNQUOTED_VALUE_RE = re.compile(r"[^\s'\"]+")
 
 # A bare token-shaped blob of 32+ characters. Entropy decides: an ordinary long
 # identifier (`a_very_long_descriptive_function_name`) is not in the class,
@@ -47,23 +61,24 @@ _ENTROPY_MIN = 4.0
 #
 # * the private-key pattern contains "-----BEGIN";
 # * each token-shape alternative starts with one of these prefixes;
-# * the bearer and label patterns are case-insensitive, so their gates run
-#   on lowered text -- but only for ASCII content. Unicode case folding
-#   matches letters that .lower() does not fold to ASCII (the pattern
-#   matches "ſecret" as "secret"), so non-ASCII content always runs those
-#   two patterns ungated, exactly as before;
-# * a high-entropy run is 32+ characters from a class with no whitespace,
-#   so it fits inside one whitespace-free chunk of at least 32 characters.
+# * the bearer pattern is case-insensitive, so its gate runs on lowered text
+#   -- but only for ASCII content. Unicode case folding matches letters that
+#   .lower() does not fold to ASCII (the pattern matches "ſecret" as
+#   "secret"), so non-ASCII content always runs those patterns ungated;
+# * every assignment label contains one of the label triggers below;
+# * a URL credential contains "://";
+# * a high-entropy run is 32+ characters from a class with no whitespace, so
+#   it fits inside one whitespace-free chunk of at least 32 characters.
 _TOKEN_PREFIXES = ("ghp_", "gho_", "ghu_", "ghs_", "github_pat_", "sk-", "AKIA")
 _LABEL_TRIGGERS = (
-    "api key",
-    "api-key",
-    "api_key",
-    "apikey",
+    "api",
     "secret",
     "token",
+    "pass",
+    "pwd",
     "credential",
-    "password",
+    "access",
+    "private",
 )
 
 
@@ -74,6 +89,84 @@ def _shannon_entropy(value: str) -> float:
     )
 
 
+def _replace_spans(content: str, spans: list[tuple[int, int]]) -> str:
+    """Merge overlapping spans, then replace each from the end."""
+    if not spans:
+        return content
+    merged: list[tuple[int, int]] = []
+    for start, stop in sorted(spans):
+        if stop <= start:
+            continue
+        if merged and start <= merged[-1][1]:
+            if stop > merged[-1][1]:
+                merged[-1] = (merged[-1][0], stop)
+        else:
+            merged.append((start, stop))
+    for start, stop in reversed(merged):
+        content = content[:start] + REDACTED + content[stop:]
+    return content
+
+
+def _assignment_spans(content: str) -> list[tuple[int, int]]:
+    """Whole-value spans for `LABEL=value` / `LABEL: value` assignments."""
+    spans: list[tuple[int, int]] = []
+    for match in _ASSIGNMENT_LABEL_RE.finditer(content):
+        start = match.start()
+        index = match.end()
+        if index >= len(content):
+            spans.append((start, index))
+            continue
+        quote = content[index]
+        if quote in "'\"":
+            index += 1
+            while index < len(content):
+                char = content[index]
+                if char == "\\":
+                    index += 2
+                    continue
+                index += 1
+                if char == quote:
+                    break
+            spans.append((start, min(index, len(content))))
+            continue
+        value = _UNQUOTED_VALUE_RE.match(content, index)
+        spans.append((start, value.end() if value else index))
+    return spans
+
+
+def _known_spans(content: str) -> list[tuple[int, int]]:
+    """Spans matched by known credential shapes (never the entropy heuristic)."""
+    spans: list[tuple[int, int]] = []
+    if "-----BEGIN" in content:
+        spans.extend((m.start(), m.end()) for m in _PRIVATE_KEY_RE.finditer(content))
+    if any(prefix in content for prefix in _TOKEN_PREFIXES):
+        spans.extend((m.start(), m.end()) for m in _TOKEN_RE.finditer(content))
+    ascii_only = content.isascii()
+    lowered = content.lower() if ascii_only else ""
+    if not ascii_only or "bearer" in lowered:
+        spans.extend((m.start(), m.end()) for m in _BEARER_RE.finditer(content))
+    if "://" in content:
+        spans.extend(
+            (m.start(1), m.end(2)) for m in _URL_USERINFO_RE.finditer(content)
+        )
+    if not ascii_only or any(trigger in lowered for trigger in _LABEL_TRIGGERS):
+        spans.extend(_assignment_spans(content))
+    return spans
+
+
+def _entropy_spans(content: str) -> list[tuple[int, int]]:
+    return [
+        (m.start(), m.end())
+        for m in _HIGH_ENTROPY_TOKEN_RE.finditer(content)
+        if _shannon_entropy(m.group()) >= _ENTROPY_MIN
+    ]
+
+
+def _redact_structured(content: str) -> str:
+    """Known credential shapes only: no entropy heuristic."""
+    return _replace_spans(content, _known_spans(content))
+
+
 def redact_capture_secrets(content: str) -> str:
     """Replace credential-shaped spans with ``[REDACTED]``, leaving the rest as-is.
 
@@ -81,34 +174,41 @@ def redact_capture_secrets(content: str) -> str:
     empty/whitespace/length validation belongs on the text passed in here, not
     on the result. Redaction is idempotent: no pattern matches its own output.
     """
-    spans: list[tuple[int, int]] = []
-
-    def collect(pattern: re.Pattern[str]) -> None:
-        spans.extend((match.start(), match.end()) for match in pattern.finditer(content))
-
-    if "-----BEGIN" in content:
-        collect(_PATTERNS[0])
-    if any(prefix in content for prefix in _TOKEN_PREFIXES):
-        collect(_PATTERNS[1])
-    ascii_only = content.isascii()
-    lowered = content.lower() if ascii_only else ""
-    if not ascii_only or "bearer" in lowered:
-        collect(_PATTERNS[2])
-    if not ascii_only or any(trigger in lowered for trigger in _LABEL_TRIGGERS):
-        collect(_PATTERNS[3])
+    spans = _known_spans(content)
     if any(len(chunk) >= 32 for chunk in content.split()):
-        for match in _HIGH_ENTROPY_TOKEN_RE.finditer(content):
-            if _shannon_entropy(match.group()) >= _ENTROPY_MIN:
-                spans.append((match.start(), match.end()))
-    if not spans:
-        return content
+        spans.extend(_entropy_spans(content))
+    return _replace_spans(content, spans)
 
-    selected: list[tuple[int, int]] = []
-    end = -1
-    for start, stop in sorted(spans, key=lambda span: (span[0], -(span[1] - span[0]))):
-        if start >= end:
-            selected.append((start, stop))
-            end = stop
-    for start, stop in reversed(selected):
-        content = content[:start] + REDACTED + content[stop:]
-    return content
+
+def redact_metadata(value: object) -> object:
+    """Recursively redact credentials inside caller metadata.
+
+    Dicts, lists and tuples are rebuilt (the input is never mutated); non-string
+    values are preserved. Every string gets the known credential shapes; a
+    string containing whitespace is treated as free text and also gets the
+    high-entropy token heuristic. A single-token value keeps opaque ids and
+    labels intact unless a known shape matches.
+    """
+    if isinstance(value, str):
+        if any(character.isspace() for character in value):
+            return redact_capture_secrets(value)
+        return _redact_structured(value)
+    if isinstance(value, dict):
+        redacted: dict[object, object] = {}
+        for key, item in value.items():
+            new_key = _redact_structured(key) if isinstance(key, str) else key
+            if new_key in redacted and isinstance(new_key, str):
+                suffix = 2
+                while True:
+                    candidate = f"{new_key}_{suffix}"
+                    if candidate not in redacted and candidate not in value:
+                        break
+                    suffix += 1
+                new_key = candidate
+            redacted[new_key] = redact_metadata(item)
+        return redacted
+    if isinstance(value, list):
+        return [redact_metadata(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_metadata(item) for item in value)
+    return value

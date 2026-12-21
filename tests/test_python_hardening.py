@@ -189,17 +189,30 @@ def test_recall_count_predicates_stay_in_parity_for_seeded_queries():
 
 
 def test_schema_migration_table_covers_supported_version_edges():
-    assert tuple((source, target) for source, target, _ in MIGRATIONS) == ((0, 1), (1, 2), (2, 3))
-    assert SCHEMA_VERSION == PythonMemoryStorage.SCHEMA_VERSION == 3
-    assert MIGRATABLE_SCHEMA_VERSIONS == PythonMemoryStorage.MIGRATABLE_SCHEMA_VERSIONS == (0, 1, 2)
+    assert tuple((source, target) for source, target, _ in MIGRATIONS) == (
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 4),
+    )
+    assert SCHEMA_VERSION == PythonMemoryStorage.SCHEMA_VERSION == 4
+    assert MIGRATABLE_SCHEMA_VERSIONS == PythonMemoryStorage.MIGRATABLE_SCHEMA_VERSIONS == (
+        0,
+        1,
+        2,
+        3,
+    )
     assert actions_from(0) == (
         "create_memories",
         "create_fts",
         "rebuild_fts",
         "remove_content_lower",
+        "add_v4_columns",
+        "rebuild_recall_keys",
     )
-    assert actions_from(2) == ("remove_content_lower",)
-    assert actions_from(3) == ()
+    assert actions_from(2) == ("remove_content_lower", "add_v4_columns", "rebuild_recall_keys")
+    assert actions_from(3) == ("add_v4_columns", "rebuild_recall_keys")
+    assert actions_from(4) == ()
 
 
 def _columns(path):
@@ -496,7 +509,7 @@ def test_migration_rolls_back_atomically():
         c = sqlite3.connect(db)
         try:
             columns = [row[1] for row in c.execute("PRAGMA table_info(memories)")]
-            assert columns == list(PythonMemoryStorage.MEMORY_COLUMNS), columns
+            assert columns == list(PythonMemoryStorage.V3_MEMORY_COLUMNS), columns
             assert c.execute("PRAGMA user_version").fetchone()[0] == 0, (
                 "sentinel survived the rollback"
             )
@@ -562,7 +575,7 @@ def test_v1_store_gains_the_full_text_index():
 
         s = PythonMemoryStorage(path)
         try:
-            assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 3
+            assert s._conn().execute("PRAGMA user_version").fetchone()[0] == 4
             assert "content_lower" not in _columns(path)
             assert s.count() == 1
             # The existing row is searchable, so the index was built, not just
@@ -576,7 +589,7 @@ def test_v1_store_gains_the_full_text_index():
             again = PythonMemoryStorage(path)
             try:
                 assert again.count() == 2
-                assert again._conn().execute("PRAGMA user_version").fetchone()[0] == 3
+                assert again._conn().execute("PRAGMA user_version").fetchone()[0] == 4
             finally:
                 again.close()
         finally:
@@ -614,10 +627,14 @@ def test_v2_store_migrates_with_existing_full_text_index():
         store = PythonMemoryStorage(str(path))
         try:
             conn = store._conn()
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
             assert "content_lower" not in _columns(path)
             migrated_rows = [
-                tuple(row) for row in conn.execute("SELECT * FROM memories ORDER BY id")
+                tuple(row)
+                for row in conn.execute(
+                    "SELECT id, content, namespace, importance, context, summary, keywords, "
+                    "created_at, access_count, last_accessed FROM memories ORDER BY id"
+                )
             ]
             assert migrated_rows == original_rows
             indexes = {row[1] for row in conn.execute("PRAGMA index_list(memories)")}
@@ -625,7 +642,7 @@ def test_v2_store_migrates_with_existing_full_text_index():
             assert [
                 row[2] for row in conn.execute("PRAGMA index_info(idx_memories_ns_created)")
             ] == ["namespace", "created_at"]
-            backups = list(Path(d).glob("v2.db.pre-v3.*.bak"))
+            backups = list(Path(d).glob("v2.db.pre-v4.*.bak"))
             assert len(backups) == 1
             with closing(sqlite3.connect(backups[0])) as backup:
                 assert backup.execute("PRAGMA user_version").fetchone()[0] == 2
@@ -662,7 +679,7 @@ def test_v2_store_migrates_with_existing_full_text_index():
         try:
             assert again.count() == 3
             assert [row["id"] for row in again.recall("marimba")] == ["v2-b"]
-            assert list(Path(d).glob("v2.db.pre-v3.*.bak")) == backups
+            assert list(Path(d).glob("v2.db.pre-v4.*.bak")) == backups
         finally:
             again.close()
 
@@ -746,7 +763,7 @@ def test_crashed_v2_migration_rebuilds_fts_before_declaring_v3():
 
         recovered = PythonMemoryStorage(str(path))
         try:
-            assert recovered._conn().execute("PRAGMA user_version").fetchone()[0] == 3
+            assert recovered._conn().execute("PRAGMA user_version").fetchone()[0] == 4
             assert [row["id"] for row in recovered.recall("zeppelin")] == ["v2-b"]
         finally:
             recovered.close()

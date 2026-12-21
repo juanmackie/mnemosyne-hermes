@@ -17,31 +17,65 @@ Sections, by symbol — load only the section you change:
 - Access accounting: `_record_access`, `_flush_accesses`, `_pending`
 - Recall/search: `recall`, `_recall_fulltext`, `_recall_substring`,
   `list_memories`, `count`, `count_matching`
+- Unified memory API: `get_memory`, `update_memory`, `forget_memory`,
+  `supersede_memory`, `prefetch_context`
 - Writes: `remember`, `find_sync_turn`
+- Optional vectors: `store_vector`, `vector_search` (lazy `vectors` import)
 - Dedup maintenance: `consolidate`
 - Diagnostics data: `describe`
 """
 
-import contextlib
-import logging
+from __future__ import annotations
+
 import os
-import pathlib
 import re
-import secrets
 import sqlite3
 import threading
 import time
-from typing import Any
 
 from . import schema as _schema
-from .plan import count_sql, fold_accesses, plan_consolidation, predicate
+from .guards import (
+    apply_correction_priority,
+    extract_correction_group,
+    extract_nl_content_terms,
+    extract_valid_until,
+    matches_all_identifiers,
+)
+from .plan import count_sql, filters, fold_accesses, plan_consolidation, predicate
 from .records import Query, ThreadState
-from .redact import redact_capture_secrets
+from .redact import redact_capture_secrets, redact_metadata
 from .schema import actions_from
 from .state import Severity, StoreState, classify_connection
 from .state import is_lock_error as _is_lock_error
 
-logger = logging.getLogger(__name__)
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any
+
+_logger = None
+
+
+def _log():
+    """Lazily import logging: it is ~17 ms of cold-import time and rarely runs."""
+    global _logger
+    if _logger is None:
+        import logging
+
+        _logger = logging.getLogger(__name__)
+    return _logger
+
+
+_UNSET = object()
+
+
+def _dump_metadata(metadata: object) -> str | None:
+    if metadata is None:
+        return None
+    import json
+
+    return json.dumps(
+        redact_metadata(metadata), sort_keys=True, separators=(",", ":"), default=str
+    )
 
 # A character FTS5's unicode61 tokenizer would keep: a letter or a digit. `_` is
 # deliberately excluded because that tokenizer treats it as a separator.
@@ -93,7 +127,8 @@ class PythonMemoryStorage:
     # HIGHER version was written by a newer release: refuse it rather than
     # downgrade-migrate it.
     #
-    # 1 -> 2 added FTS5; 2 -> 3 removes content_lower and its redundant indexes.
+    # 1 -> 2 added FTS5; 2 -> 3 removes content_lower and its redundant indexes;
+    # 3 -> 4 adds unified-memory columns and the covering recall_keys mirror.
     SCHEMA_VERSION = _schema.SCHEMA_VERSION
     # Versions this release opens and migrates forward. 0 is a legacy lite
     # store written before the sentinel existed, or an empty file.
@@ -106,8 +141,12 @@ class PythonMemoryStorage:
     # mnemosyne-memory engine's own `memories` table has 24 columns *including*
     # namespace, so a namespace check adopts a live engine bank and rewrites
     # every row (measured: 137 engine DBs in ~/.mnemosyne, all silently mutated).
+    V3_MEMORY_COLUMNS = _schema.V3_MEMORY_COLUMNS
     MEMORY_COLUMNS = _schema.MEMORY_COLUMNS
     PRE_V3_MEMORY_COLUMNS = _schema.PRE_V3_MEMORY_COLUMNS
+    V4_COLUMN_DEFINITIONS = _schema.V4_COLUMN_DEFINITIONS
+    MEMORY_KINDS = _schema.MEMORY_KINDS
+    MEMORY_SCOPES = _schema.MEMORY_SCOPES
 
     SCHEMA = _schema.SCHEMA
 
@@ -129,6 +168,8 @@ class PythonMemoryStorage:
     # `AFTER UPDATE OF importance, created_at, id` (not plain AFTER UPDATE) so
     # the buffered access-count flush UPDATEs access_count/last_accessed
     # without touching the mirror.
+    RECALL_KEYS_COLUMNS = _schema.RECALL_KEYS_COLUMNS
+    RECALL_KEYS_COLUMN_LIST = _schema.RECALL_KEYS_COLUMN_LIST
     RECALL_KEYS_SCHEMA = _schema.RECALL_KEYS_SCHEMA
     RECALL_KEYS_TRIGGERS = _schema.RECALL_KEYS_TRIGGERS
 
@@ -210,6 +251,8 @@ class PythonMemoryStorage:
         storage object here would migrate or initialize the file, which would
         defeat the purpose of a preflight check.
         """
+        import pathlib
+
         candidate = cls.__new__(cls)
         candidate.db_path = db_path
         try:
@@ -368,7 +411,7 @@ class PythonMemoryStorage:
                     raise
                 time.sleep(self.WAL_SWITCH_DELAY)
         if mode is not None and mode.lower() != "wal":
-            logger.warning("Could not enable WAL on %s (mode=%s)", self.db_path, mode)
+            _log().warning("Could not enable WAL on %s (mode=%s)", self.db_path, mode)
         conn.execute(f"PRAGMA busy_timeout={self.BUSY_TIMEOUT_MS}")
         # WAL + NORMAL skips an fsync per commit (only at checkpoint). Still
         # crash-safe for this store, and commits were the bulk of warm recall
@@ -480,7 +523,7 @@ class PythonMemoryStorage:
         except sqlite3.Error:
             # Geometry is an optimisation, never a correctness requirement: a
             # store that cannot take it still opens and still writes.
-            logger.debug("page size not applied", exc_info=True)
+            _log().debug("page size not applied", exc_info=True)
 
     # ---- background WAL drain + writer-side reset --------------------------
     #
@@ -672,7 +715,7 @@ class PythonMemoryStorage:
                 # -- _stop_drain sets this signal as well.
                 self._write_signal.wait(poll)
         except Exception:  # pragma: no cover - a drain must never escape
-            logger.debug("WAL drain stopped", exc_info=True)
+            _log().debug("WAL drain stopped", exc_info=True)
 
     def _fold(self) -> None:
         """Reset the log: the one half of a checkpoint the writer must pay.
@@ -699,8 +742,10 @@ class PythonMemoryStorage:
         self._fold_now.set()
         try:
             # Best effort: the TRUNCATE below copies whatever is left.
-            with contextlib.suppress(sqlite3.Error):
+            try:  # noqa: SIM105 - avoid importing contextlib on cold startup
                 conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            except sqlite3.Error:
+                pass
             deadline = time.monotonic() + self.WAL_FOLD_DEADLINE
             while True:
                 row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
@@ -709,7 +754,7 @@ class PythonMemoryStorage:
                 if not row or not row[0]:
                     return
                 if time.monotonic() >= deadline:
-                    logger.debug("WAL fold gave up: log still busy")
+                    _log().debug("WAL fold gave up: log still busy")
                     return
                 time.sleep(self.WAL_FOLD_RETRY_SLEEP)
         finally:
@@ -742,7 +787,7 @@ class PythonMemoryStorage:
                 # writer's job and the copy is not.
                 self._fold()
         except (OSError, sqlite3.Error):
-            logger.warning("WAL checkpoint skipped", exc_info=True)
+            _log().warning("WAL checkpoint skipped", exc_info=True)
 
     # FTS5 writes one b-tree ("segment") per committed transaction, and every
     # query must open, scan and merge each of them before it can rank a row
@@ -806,7 +851,7 @@ class PythonMemoryStorage:
             # other write.
             self._note_write()
         except (OSError, sqlite3.Error):
-            logger.warning("FTS index merge skipped", exc_info=True)
+            _log().warning("FTS index merge skipped", exc_info=True)
 
     # Apply buffered access counts once this many id-tuple batches are
     # pending, or once this many hits are pending (a workload that recalls
@@ -883,7 +928,7 @@ class PythonMemoryStorage:
                     conn.execute("RELEASE SAVEPOINT access_batch")
                 except sqlite3.Error:
                     conn.rollback()
-            logger.warning("Failed to apply buffered access counts", exc_info=True)
+            _log().warning("Failed to apply buffered access counts", exc_info=True)
             committed = False
         if committed:
             # An access-count flush is a real write to the log, so it counts
@@ -961,7 +1006,7 @@ class PythonMemoryStorage:
             )
         ]
         conn.execute(self.SCHEMA.replace("IF NOT EXISTS memories", "memories_v3", 1))
-        columns = ", ".join(("rowid", *self.MEMORY_COLUMNS))
+        columns = ", ".join(("rowid", *self.V3_MEMORY_COLUMNS))
         conn.execute(f"INSERT INTO memories_v3 ({columns}) SELECT {columns} FROM memories")
         conn.execute("DROP TABLE memories")
         conn.execute("ALTER TABLE memories_v3 RENAME TO memories")
@@ -981,7 +1026,7 @@ class PythonMemoryStorage:
             state, classified_version = self._classify_schema(init_conn)
             migration_actions = actions_from(classified_version)
             if state is StoreState.LEGACY:
-                backup_path = f"{self._migration_backup_base}.pre-v3.{time.time_ns()}.bak"
+                backup_path = f"{self._migration_backup_base}.pre-v4.{time.time_ns()}.bak"
                 backup_conn = sqlite3.connect(backup_path)
                 try:
                     init_conn.backup(backup_conn)
@@ -1014,13 +1059,23 @@ class PythonMemoryStorage:
                     if "content_lower" in columns:
                         compact_after_migration = True
                         self._remove_content_lower(init_conn)
-                    else:
+                        columns = {
+                            row[1] for row in init_conn.execute("PRAGMA table_info(memories)")
+                        }
+                    elif classified_version == 2:
                         # An earlier v2->v3 open swapped the table but stopped
                         # before finishing (crash between the two commits below).
                         # Its FTS rowids may be stale: rebuild before declaring
-                        # v3. v0/v1 stores never had content_lower to remove.
-                        if classified_version == 2:
-                            rebuild_after_recovery = True
+                        # the new version. v0/v1 stores never had content_lower
+                        # to remove.
+                        rebuild_after_recovery = True
+                # v3 -> v4: append the unified-memory columns in place. ALTER
+                # TABLE ADD COLUMN preserves rowids, FTS rowids, indexes and
+                # foreign-key references; a pre-v3 table already got them from
+                # the v4 SCHEMA in _remove_content_lower above.
+                for name, definition in self.V4_COLUMN_DEFINITIONS:
+                    if name not in columns:
+                        init_conn.execute(f"ALTER TABLE memories ADD COLUMN {name} {definition}")
                 for ddl in self.INDEXES:
                     name = ddl.split("IF NOT EXISTS", 1)[1].split()[0]
                     row = init_conn.execute(
@@ -1048,32 +1103,50 @@ class PythonMemoryStorage:
                     # Table replacement releases old pages to SQLite's freelist.
                     # VACUUM returns them to the filesystem, but it can renumber
                     # hidden rowids and cannot run inside a transaction, so the
-                    # version stays v2 until the rebuild commits: a crash in
-                    # this window is recovered by the next open, which sees the
-                    # swapped table and rebuilds the index.
+                    # version stays at the old value until the rebuild commits: a
+                    # crash in this window is recovered by the next open, which
+                    # sees the swapped table and rebuilds the index.
                     try:
                         init_conn.execute("VACUUM")
                     except sqlite3.Error:
-                        logger.warning(
+                        _log().warning(
                             "VACUUM after migration failed; the free pages stay for reuse",
                             exc_info=True,
                         )
                     init_conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
                     init_conn.execute(f"PRAGMA user_version = {self.SCHEMA_VERSION}")
                     init_conn.commit()
-                # recall_keys backfill. The mirror is created after the
-                # (possibly compacting) migration so its rowids are final —
-                # VACUUM may renumber hidden rowids. Count-then-fill keeps
-                # re-opens O(1); INSERT OR IGNORE lets concurrent cold opens
-                # converge on the same mirror.
+            except Exception:
+                init_conn.rollback()
+                raise
+            # recall_keys covering mirror. Created/refreshed after the
+            # (possibly compacting) migration so its rowids are final — VACUUM
+            # may renumber hidden rowids. Rebuilt whenever the table shape
+            # changed or the store was upgraded, then backfilled from memories.
+            # INSERT OR IGNORE lets concurrent cold opens converge.
+            init_conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = tuple(
+                    row[1] for row in init_conn.execute("PRAGMA table_info(recall_keys)")
+                )
+                if existing and (
+                    existing != self.RECALL_KEYS_COLUMNS
+                    or classified_version < self.SCHEMA_VERSION
+                ):
+                    for name in ("recall_keys_ai", "recall_keys_ad", "recall_keys_au"):
+                        init_conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+                    init_conn.execute("DROP TABLE recall_keys")
+                    existing = ()
                 init_conn.execute(self.RECALL_KEYS_SCHEMA)
                 for ddl in self.RECALL_KEYS_TRIGGERS:
                     init_conn.execute(ddl)
-                if init_conn.execute("SELECT COUNT(*) FROM recall_keys").fetchone()[0] == 0:
+                if (
+                    not existing
+                    or init_conn.execute("SELECT COUNT(*) FROM recall_keys").fetchone()[0] == 0
+                ):
                     init_conn.execute(
-                        "INSERT OR IGNORE INTO recall_keys "
-                        "(rowid, importance, created_at, id) "
-                        "SELECT rowid, importance, created_at, id FROM memories"
+                        f"INSERT OR IGNORE INTO recall_keys ({self.RECALL_KEYS_COLUMN_LIST}) "
+                        f"SELECT {self.RECALL_KEYS_COLUMN_LIST} FROM memories"
                     )
                 init_conn.commit()
             except Exception:
@@ -1092,8 +1165,48 @@ class PythonMemoryStorage:
         """
         return {key: row[key] for key in self.MEMORY_COLUMNS}
 
+    def _validate_kind_scope(self, kind: str, scope: str) -> tuple[str, str]:
+        kind_value = kind.lower() if isinstance(kind, str) else kind
+        if kind_value not in self.MEMORY_KINDS:
+            raise ValueError(
+                f"unknown kind {kind!r}; choose one of {', '.join(self.MEMORY_KINDS)}"
+            )
+        scope_value = scope.lower() if isinstance(scope, str) else scope
+        if scope_value not in self.MEMORY_SCOPES:
+            raise ValueError(
+                f"unknown scope {scope!r}; choose one of {', '.join(self.MEMORY_SCOPES)}"
+            )
+        return str(kind_value), str(scope_value)
+
+    def _normalize_kinds(self, kinds) -> tuple[str, ...] | None:
+        if kinds is None:
+            return None
+        items = (kinds,) if isinstance(kinds, str) else tuple(kinds)
+        normalized: list[str] = []
+        for item in items:
+            value = item.lower() if isinstance(item, str) else item
+            if value not in self.MEMORY_KINDS:
+                raise ValueError(
+                    f"unknown kind {item!r}; choose one of {', '.join(self.MEMORY_KINDS)}"
+                )
+            if value not in normalized:
+                normalized.append(str(value))
+        return tuple(normalized)
+
     def remember(
-        self, content: str, namespace: str, importance: int, context: str | None = None
+        self,
+        content: str,
+        namespace: str,
+        importance: int,
+        context: str | None = None,
+        *,
+        kind: str = "fact",
+        scope: str = "session",
+        session_id: str = "",
+        valid_until: float | None = None,
+        source: str = "",
+        metadata=None,
+        supersedes: str | None = None,
     ) -> dict[str, Any]:
         """
         Store a memory.
@@ -1103,12 +1216,22 @@ class PythonMemoryStorage:
             namespace: Namespace (required)
             importance: Importance score 0-10
             context: Optional context information
+            kind: fact, identity, turn, open_loop or summary
+            scope: session or global
+            session_id: Session that owns a session-scoped row
+            valid_until: Epoch seconds; None extracts an explicit end date
+                from the content when one is written
+            source: Provenance label
+            metadata: JSON-serializable metadata (redacted before storage)
+            supersedes: Id of the row this one replaces; marked in the same
+                transaction
 
         Returns:
-            dict: Memory metadata (id, success)
+            dict: Memory metadata (id, success, and the v4 fields)
 
         Raises:
-            ValueError: If content or namespace is empty
+            ValueError: If content or namespace is empty, a value is invalid,
+                or `supersedes` names no stored row
             sqlite3.Error: If database write fails
         """
         if not content or not content.strip():
@@ -1119,6 +1242,19 @@ class PythonMemoryStorage:
             raise ValueError("content cannot exceed 100000 characters")
         if not (0 <= importance <= 10):
             raise ValueError(f"importance must be 0-10, got {importance}")
+        kind_value, scope_value = self._validate_kind_scope(kind, scope)
+        session_value = "" if session_id is None else str(session_id)
+        source_value = str(redact_metadata(str(source))) if source else ""
+        if supersedes is not None and (not isinstance(supersedes, str) or not supersedes):
+            raise ValueError("supersedes must be a memory id")
+
+        if valid_until is None:
+            valid_until_value = extract_valid_until(content)
+        else:
+            try:
+                valid_until_value = float(valid_until)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"valid_until must be epoch seconds, got {valid_until!r}") from exc
 
         # Credentials must never enter persistent memory. This runs after the
         # caller's input is validated (each replacement is shorter than the span
@@ -1126,27 +1262,50 @@ class PythonMemoryStorage:
         # and before the INSERT, so neither the row, the full-text index, nor the
         # returned preview below can carry the secret.
         content = redact_capture_secrets(content)
-
-        mem_id = secrets.token_hex(8)
+        metadata_json = _dump_metadata(metadata)
+        correction_group = extract_correction_group(content)
+        mem_id = os.urandom(8).hex()
+        now = time.time()
 
         conn = self._conn()
         try:
             conn.execute(
                 """INSERT INTO memories
-                   (id, content, namespace, importance, context, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
+                   (id, content, namespace, importance, context, created_at,
+                    kind, scope, session_id, valid_until, correction_group,
+                    source, metadata_json, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     mem_id,
                     content,
                     namespace,
                     importance,
                     context,
-                    time.time(),
+                    now,
+                    kind_value,
+                    scope_value,
+                    session_value,
+                    valid_until_value,
+                    correction_group,
+                    source_value,
+                    metadata_json,
+                    now,
                 ),
             )
+            if supersedes is not None:
+                cursor = conn.execute(
+                    "UPDATE memories SET superseded_by = ?, updated_at = ? WHERE id = ?",
+                    (mem_id, now, supersedes),
+                )
+                if cursor.rowcount == 0:
+                    raise ValueError(f"supersedes target not found: {supersedes}")
             conn.commit()
         except sqlite3.Error:
-            logger.exception("Failed to store memory")
+            conn.rollback()
+            _log().exception("Failed to store memory")
+            raise
+        except Exception:
+            conn.rollback()
             raise
 
         self._note_write()
@@ -1159,6 +1318,14 @@ class PythonMemoryStorage:
             "content": content[:200],  # Truncate in response
             "namespace": namespace,
             "importance": importance,
+            "kind": kind_value,
+            "scope": scope_value,
+            "session_id": session_value,
+            "valid_until": valid_until_value,
+            "correction_group": correction_group,
+            "source": source_value,
+            "metadata_json": metadata_json,
+            "superseded_by": None,
             "success": True,
         }
 
@@ -1180,7 +1347,7 @@ class PythonMemoryStorage:
             ).fetchone()
             return row[0] if row else None
         except sqlite3.Error as e:
-            logger.exception("sync_turn lookup failed")
+            _log().exception("sync_turn lookup failed")
             raise StorageError(f"sync_turn lookup failed on {self.db_path}: {e}") from e
 
     def _search_version(self, conn):
@@ -1195,46 +1362,76 @@ class PythonMemoryStorage:
             conn.total_changes - self._state().ignored_changes,
         )
 
-    def _recall_fulltext(self, conn, match, namespace, max_results, min_importance):
+    def _recall_fulltext(
+        self,
+        conn,
+        match,
+        namespace,
+        max_results,
+        min_importance,
+        *,
+        session_id=None,
+        include_global=True,
+        kinds=None,
+        include_expired=False,
+        include_superseded=False,
+        now=None,
+    ):
         """FTS5 MATCH, ordered by BM25 with a stable tie-break.
 
         BM25 alone leaves equally-scoring rows in an arbitrary order, so a
         `LIMIT` could drop a different row between two identical queries. The
         tie-break is the store's own importance/recency order.
 
-        The plan ranks a NARROW row (rowid, rank, importance, created_at, id)
-        against the `recall_keys` mirror and fetches `memories` only for the
-        rows the LIMIT keeps. That is not a micro-optimisation: a LIMIT
-        disables SQLite's sorter-reference optimisation (select.c only defers
-        columns when the query has no LIMIT), so ranking `m.*` directly makes
-        the ORDER BY b-tree carry every row's full content. Measured at a
-        paragraph per memory, ranking full rows costs 7.6ms against 5.4ms for
-        the narrow plan; at the benchmark's ~200-char rows the two are within
-        noise, which is why the corpus size alone does not show it.
+        Every filter (namespace, importance, session visibility, kind, expiry,
+        superseded) is applied to the covering `recall_keys` mirror, never to
+        `memories`: the ranking row stays narrow and the full `memories` rows
+        are fetched only for the rows the LIMIT keeps. A LIMIT disables
+        SQLite's sorter-reference optimisation, so ranking `m.*` directly
+        would make the ORDER BY b-tree carry every row's full content.
 
-        A namespace/importance filter joins `memories` once more, on the rows
-        that already matched, so the ranking row stays narrow. `id` is the last
-        ORDER BY key because without a unique final key `LIMIT` can drop a
-        different row between two identical queries.
+        `id` is the last ORDER BY key because without a unique final key
+        `LIMIT` can drop a different row between two identical queries.
         """
-        where, params = predicate(Query(match, "", namespace, min_importance), alias="n")
-        filter_join = (
-            " JOIN memories n ON n.rowid = memories_fts.rowid"
-            if namespace or min_importance is not None
-            else ""
+        query = Query(
+            match,
+            "",
+            namespace,
+            min_importance,
+            session_id=session_id,
+            include_global=include_global,
+            kinds=kinds,
+            include_expired=include_expired,
+            include_superseded=include_superseded,
+            now=time.time() if now is None else now,
         )
+        where, params = predicate(query, alias="k")
         sql = (
             "SELECT m.* FROM ("
             "SELECT memories_fts.rowid AS rid, bm25(memories_fts) AS r "
-            "FROM memories_fts JOIN recall_keys k ON k.rowid = memories_fts.rowid"
-            f"{filter_join} WHERE {where} "
+            "FROM memories_fts JOIN recall_keys k ON k.rowid = memories_fts.rowid "
+            f"WHERE {where} "
             "ORDER BY r, k.importance DESC, k.created_at DESC, k.id LIMIT ?) t "
             "JOIN memories m ON m.rowid = t.rid "
             "ORDER BY t.r, m.importance DESC, m.created_at DESC, m.id"
         )
         return conn.execute(sql, (*params, max_results)).fetchall()
 
-    def _recall_substring(self, conn, query, namespace, max_results, min_importance):
+    def _recall_substring(
+        self,
+        conn,
+        query,
+        namespace,
+        max_results,
+        min_importance,
+        *,
+        session_id=None,
+        include_global=True,
+        kinds=None,
+        include_expired=False,
+        include_superseded=False,
+        now=None,
+    ):
         """Literal substring scan, for queries FTS5 cannot tokenize.
 
         A query with no letters or digits (`%`, `_`, `***`) has no FTS token to
@@ -1243,7 +1440,19 @@ class PythonMemoryStorage:
         takes the punctuation literally while folding ASCII case without a
         duplicated text column.
         """
-        where, base_params = predicate(Query(None, query, namespace, min_importance))
+        query_plan = Query(
+            None,
+            query,
+            namespace,
+            min_importance,
+            session_id=session_id,
+            include_global=include_global,
+            kinds=kinds,
+            include_expired=include_expired,
+            include_superseded=include_superseded,
+            now=time.time() if now is None else now,
+        )
+        where, base_params = predicate(query_plan)
         sql = f"SELECT * FROM memories m WHERE {where}"
         params: list[Any] = list(base_params)
         # `id` last for the same reason as the full-text path: without a unique
@@ -1259,6 +1468,13 @@ class PythonMemoryStorage:
         namespace: str | None = None,
         max_results: int = 10,
         min_importance: int | None = None,
+        *,
+        session_id: str | None = None,
+        include_global: bool = True,
+        kinds=None,
+        include_expired: bool = False,
+        include_superseded: bool = False,
+        apply_guards: bool = True,
     ) -> list[dict[str, Any]]:
         """
         Search memories by keyword.
@@ -1273,12 +1489,19 @@ class PythonMemoryStorage:
             namespace: Optional namespace filter
             max_results: Max results (1-100)
             min_importance: Minimum importance filter
+            session_id: When given, limit visibility to rows of this session
+                (plus global rows when `include_global` is true)
+            include_global: Include scope='global' rows alongside the session
+            kinds: Optional kind or iterable of kinds to filter
+            include_expired: Include rows whose valid_until is in the past
+            include_superseded: Include rows marked superseded_by
+            apply_guards: Apply identifier abstention and correction priority
 
         Returns:
             List of matching memories, best match first
 
         Raises:
-            ValueError: If query is empty
+            ValueError: If query is empty or a kind is unknown
             StorageError: If the store cannot be read
         """
         # isspace() answers the same emptiness question as strip() without
@@ -1291,37 +1514,116 @@ class PythonMemoryStorage:
             max_results = 1
         elif max_results > 100:
             max_results = 100
+        kind_filter = self._normalize_kinds(kinds)
+        now = time.time()
 
         conn = self._conn()
         memo_version = self._search_version(conn)
-        key = (query, namespace, max_results, min_importance)
+        # The default shape keeps the historical 4-tuple key (bench/measure.sh
+        # evicts exactly that key to force SQL misses); every non-default
+        # filter extends the key.
+        key: tuple[Any, ...]
+        if (
+            session_id is None
+            and include_global is True
+            and kind_filter is None
+            and not include_expired
+            and not include_superseded
+            and apply_guards is True
+        ):
+            key = (query, namespace, max_results, min_importance)
+        else:
+            key = (
+                query,
+                namespace,
+                max_results,
+                min_importance,
+                session_id,
+                include_global,
+                kind_filter,
+                include_expired,
+                include_superseded,
+                apply_guards,
+            )
         entry = self._recall_cache.get(key)
         if entry is not None and entry[0] == memo_version:
             cached, ids = entry[1], entry[2]
-            if cached:
-                self._record_access(ids)
-            # r.copy() == dict(r) (same shallow copy) but ~20% cheaper —
-            # this return is the hot path of every memo hit.
-            return [r.copy() for r in cached]
+            # Expiry is validated on every hit, so no stale row is served even
+            # between minute boundaries; valid_until can only move into the past.
+            if include_expired or all(
+                r["valid_until"] is None or r["valid_until"] > now for r in cached
+            ):
+                if cached:
+                    self._record_access(ids)
+                # r.copy() == dict(r) (same shallow copy) but ~20% cheaper —
+                # this return is the hot path of every memo hit.
+                return [r.copy() for r in cached]
+            self._recall_cache.pop(key, None)
         try:
             match = _fts_match_expression(query)
+            guard_args = {
+                "session_id": session_id,
+                "include_global": include_global,
+                "kinds": kind_filter,
+                "include_expired": include_expired,
+                "include_superseded": include_superseded,
+                "now": now,
+            }
             if match is None:
-                rows = self._recall_substring(conn, query, namespace, max_results, min_importance)
+                rows = self._recall_substring(
+                    conn, query, namespace, max_results, min_importance, **guard_args
+                )
             else:
-                rows = self._recall_fulltext(conn, match, namespace, max_results, min_importance)
+                rows = self._recall_fulltext(
+                    conn, match, namespace, max_results, min_importance, **guard_args
+                )
+                if not rows:
+                    nl_terms = extract_nl_content_terms(query)
+                    if nl_terms:
+                        and_match = " ".join('"' + t.replace('"', '""') + '"' for t in nl_terms)
+                        if and_match != match:
+                            rows = self._recall_fulltext(
+                                conn,
+                                and_match,
+                                namespace,
+                                max_results,
+                                min_importance,
+                                **guard_args,
+                            )
+                        if not rows and len(nl_terms) >= 2:
+                            or_match = " OR ".join(
+                                '"' + t.replace('"', '""') + '"' for t in nl_terms
+                            )
+                            rows = self._recall_fulltext(
+                                conn,
+                                or_match,
+                                namespace,
+                                max_results,
+                                min_importance,
+                                **guard_args,
+                            )
         except sqlite3.Error as e:
             # Fail closed: "no match" and "store broken" must not look the same.
             # Returning [] here contradicted the refusal path (a foreign or
             # unreadable store is refused loudly everywhere else).
-            logger.exception("Recall query failed")
+            _log().exception("Recall query failed")
             raise StorageError(f"recall failed on {self.db_path}: {e}") from e
 
         results = [self._row_to_dict(row) for row in rows]
+        if apply_guards and results:
+            if not matches_all_identifiers(
+                query, (str(row.get("content") or "") for row in results)
+            ):
+                results = []
+            else:
+                results = apply_correction_priority(results, query)
         ids = tuple(r["id"] for r in results)
         cache = self._recall_cache
         if len(cache) >= self.RECALL_CACHE_MAX:
-            with contextlib.suppress(StopIteration, KeyError):
+            try:  # noqa: SIM105 - hot path, avoid contextlib overhead
                 cache.pop(next(iter(cache)))
+            except (StopIteration, KeyError):
+                pass
         cache[key] = (memo_version, results, ids)
 
         # Record the access in memory instead of writing it here: the UPDATE +
@@ -1334,6 +1636,285 @@ class PythonMemoryStorage:
         # dict(r): identical shallow copy, measurably cheaper (50-row:
         # 4.07us vs 5.64us).
         return [r.copy() for r in results]
+
+    @staticmethod
+    def _visibility_filter(
+        alias: str, session_id: str | None, include_global: bool
+    ) -> tuple[str, tuple[object, ...]]:
+        if session_id is None:
+            return "", ()
+        return (
+            f" AND ({alias}.session_id = ? OR ({alias}.scope = 'global' AND ?))",
+            (session_id, 1 if include_global else 0),
+        )
+
+    def get_memory(
+        self, memory_id: str, *, session_id: str | None = None, include_global: bool = True
+    ) -> dict[str, Any] | None:
+        """Fetch one memory by id, applying optional session visibility."""
+        if not memory_id:
+            return None
+        sql = "SELECT * FROM memories WHERE id = ?"
+        extra, extra_params = self._visibility_filter("memories", session_id, include_global)
+        sql += extra
+        conn = self._conn()
+        try:
+            row = conn.execute(sql, (memory_id, *extra_params)).fetchone()
+        except sqlite3.Error as e:
+            _log().exception("Get query failed")
+            raise StorageError(f"get failed on {self.db_path}: {e}") from e
+        return self._row_to_dict(row) if row is not None else None
+
+    def update_memory(
+        self,
+        memory_id: str,
+        *,
+        content: str | None = None,
+        importance: int | None = None,
+        scope: str | None = None,
+        valid_until: object = _UNSET,
+        metadata=None,
+        session_id: str | None = None,
+        include_global: bool = True,
+    ) -> dict[str, Any] | None:
+        """Update fields on one visible memory and return the updated row.
+
+        `valid_until` uses a sentinel so an omitted argument leaves the value
+        unchanged while an explicit ``None`` clears the expiry. `metadata=None`
+        leaves metadata unchanged; pass a dict (including ``{}``) to replace it.
+        A missing or invisible row returns None without writing.
+        """
+        if not memory_id:
+            return None
+        updates: list[str] = []
+        params: list[Any] = []
+        if content is not None:
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError("content cannot be empty")
+            if len(content) > 100_000:
+                raise ValueError("content cannot exceed 100000 characters")
+            redacted = redact_capture_secrets(content)
+            updates.append("content = ?")
+            params.append(redacted)
+            updates.append("correction_group = ?")
+            params.append(extract_correction_group(redacted))
+        if importance is not None:
+            if not (0 <= importance <= 10):
+                raise ValueError(f"importance must be 0-10, got {importance}")
+            updates.append("importance = ?")
+            params.append(importance)
+        if scope is not None:
+            scope_value = scope.lower() if isinstance(scope, str) else scope
+            if scope_value not in self.MEMORY_SCOPES:
+                raise ValueError(
+                    f"unknown scope {scope!r}; choose one of {', '.join(self.MEMORY_SCOPES)}"
+                )
+            updates.append("scope = ?")
+            params.append(scope_value)
+        if valid_until is not _UNSET:
+            if valid_until is None:
+                updates.append("valid_until = ?")
+                params.append(None)
+            elif isinstance(valid_until, (int, float, str)):
+                try:
+                    expiry = float(valid_until)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"valid_until must be epoch seconds, got {valid_until!r}"
+                    ) from exc
+                updates.append("valid_until = ?")
+                params.append(expiry)
+            else:
+                raise ValueError(f"valid_until must be epoch seconds, got {valid_until!r}")
+        if metadata is not None:
+            updates.append("metadata_json = ?")
+            params.append(_dump_metadata(metadata))
+        if not updates:
+            return self.get_memory(
+                memory_id, session_id=session_id, include_global=include_global
+            )
+        updates.append("updated_at = ?")
+        params.append(time.time())
+        sql = f"UPDATE memories SET {', '.join(updates)} WHERE id = ?"
+        params.append(memory_id)
+        extra, extra_params = self._visibility_filter("memories", session_id, include_global)
+        sql += extra
+        params.extend(extra_params)
+        conn = self._conn()
+        try:
+            cursor = conn.execute(sql, params)
+            if cursor.rowcount == 0:
+                conn.rollback()
+                return None
+            conn.commit()
+        except sqlite3.Error as e:
+            conn.rollback()
+            _log().exception("Update failed")
+            raise StorageError(f"update failed on {self.db_path}: {e}") from e
+        self._note_write()
+        # The update was authorized against the visible row; return the stored
+        # row even if a scope change just moved it out of that session.
+        return self.get_memory(memory_id)
+
+    def forget_memory(
+        self, memory_id: str, *, session_id: str | None = None, include_global: bool = True
+    ) -> bool:
+        """Delete one visible memory. Returns True when a row was deleted."""
+        if not memory_id:
+            return False
+        sql = "DELETE FROM memories WHERE id = ?"
+        extra, extra_params = self._visibility_filter("memories", session_id, include_global)
+        sql += extra
+        conn = self._conn()
+        try:
+            cursor = conn.execute(sql, (memory_id, *extra_params))
+            if cursor.rowcount == 0:
+                conn.rollback()
+                return False
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_vectors'"
+            ).fetchone():
+                conn.execute("DELETE FROM memory_vectors WHERE memory_id = ?", (memory_id,))
+            conn.commit()
+        except sqlite3.Error as e:
+            conn.rollback()
+            _log().exception("Forget failed")
+            raise StorageError(f"forget failed on {self.db_path}: {e}") from e
+        self._note_write()
+        return True
+
+    def supersede_memory(self, old_id: str, new_id: str) -> bool:
+        """Mark *old_id* as superseded by *new_id*. Returns True if found."""
+        if not old_id or not new_id or old_id == new_id:
+            return False
+        conn = self._conn()
+        try:
+            cursor = conn.execute(
+                "UPDATE memories SET superseded_by = ?, updated_at = ? WHERE id = ?",
+                (new_id, time.time(), old_id),
+            )
+            if cursor.rowcount == 0:
+                conn.rollback()
+                return False
+            conn.commit()
+        except sqlite3.Error as e:
+            conn.rollback()
+            _log().exception("Supersede failed")
+            raise StorageError(f"supersede failed on {self.db_path}: {e}") from e
+        self._note_write()
+        return True
+
+    def prefetch_context(
+        self,
+        query: str,
+        *,
+        session_id: str = "",
+        namespace: str | None = None,
+        max_results: int = 8,
+        include_raw_tool: bool = False,
+        open_loops_max_age_days: int = 30,
+        recent_user_limit: int = 2,
+    ) -> dict[str, Any]:
+        """Gather session context in one SQL query plus ranked recall.
+
+        The single query returns active `identity` rows, active `open_loop`
+        rows (bounded by age unless disabled) and the newest session `turn`
+        rows (bounded by `recent_user_limit`). Expired and superseded rows are
+        excluded, exactly as in `recall`. `results` is `recall(query, ...)`
+        with guards enabled. No writes are performed beyond the store's normal
+        buffered access accounting.
+        """
+        if not query or query.isspace():
+            raise ValueError("query cannot be empty")
+        now = time.time()
+        recent_limit = max(0, int(recent_user_limit))
+        max_age_days = open_loops_max_age_days
+        query_plan = Query(
+            None,
+            "",
+            namespace,
+            None,
+            session_id=session_id,
+            include_global=True,
+            include_expired=False,
+            include_superseded=False,
+            now=now,
+        )
+        where, where_params = filters(query_plan, alias="m")
+        raw_clause = ""
+        if not include_raw_tool:
+            raw_clause = (
+                " AND COALESCE(m.context, '') NOT IN "
+                "('tool', 'raw_tool', 'tool_result', 'delegation', "
+                "'conversation_tool', 'conversation_delegation')"
+                " AND COALESCE(m.source, '') NOT IN "
+                "('tool', 'raw_tool', 'tool_result', 'delegation', "
+                "'conversation_tool', 'conversation_delegation')"
+            )
+        branches: list[str] = []
+        branch_params: list[object] = []
+        branches.append("(m.kind = 'identity')")
+        open_clause = "(m.kind = 'open_loop'"
+        if max_age_days and max_age_days > 0:
+            open_clause += " AND (m.created_at IS NULL OR m.created_at >= ?)"
+            branch_params.append(now - max_age_days * 86400.0)
+        open_clause += ")"
+        branches.append(open_clause)
+        if recent_limit > 0:
+            branches.append(f"(m.kind = 'turn' AND m.session_id = ?{raw_clause})")
+            branch_params.append(session_id)
+        category_filter = " OR ".join(branches)
+        sql = (
+            "WITH scoped AS ("
+            "SELECT m.* FROM memories m "
+            f"WHERE {where} AND ({category_filter})"
+            "), ranked AS ("
+            "SELECT scoped.*, "
+            "CASE scoped.kind WHEN 'identity' THEN 0 "
+            "WHEN 'open_loop' THEN 1 ELSE 2 END AS _category, "
+            "ROW_NUMBER() OVER (PARTITION BY scoped.kind "
+            "ORDER BY scoped.created_at DESC, scoped.id DESC) AS _rank "
+            "FROM scoped) "
+            "SELECT * FROM ranked "
+            "WHERE kind != 'turn' OR _rank <= ? "
+            "ORDER BY _category, created_at DESC, id DESC"
+        )
+        conn = self._conn()
+        try:
+            rows = conn.execute(
+                sql, (*where_params, *branch_params, recent_limit)
+            ).fetchall()
+        except sqlite3.Error as e:
+            _log().exception("Prefetch query failed")
+            raise StorageError(f"prefetch failed on {self.db_path}: {e}") from e
+        identity: list[dict[str, Any]] = []
+        open_loops: list[dict[str, Any]] = []
+        recent_turns: list[dict[str, Any]] = []
+        for row in rows:
+            category = row["_category"]
+            item = self._row_to_dict(row)
+            if category == 0:
+                identity.append(item)
+            elif category == 1:
+                open_loops.append(item)
+            else:
+                recent_turns.append(item)
+        results = self.recall(
+            query,
+            namespace=namespace,
+            max_results=max_results,
+            session_id=session_id,
+            include_global=True,
+            include_expired=False,
+            include_superseded=False,
+            apply_guards=True,
+        )
+        return {
+            "identity": identity,
+            "open_loops": open_loops,
+            "recent_turns": recent_turns,
+            "results": results,
+        }
 
     def list_memories(
         self, namespace: str | None = None, limit: int = 20, sort_by: str = "recent"
@@ -1376,7 +1957,7 @@ class PythonMemoryStorage:
 
             rows = conn.execute(sql, params).fetchall()
         except sqlite3.Error as e:
-            logger.exception("List query failed")
+            _log().exception("List query failed")
             raise StorageError(f"list failed on {self.db_path}: {e}") from e
 
         return [self._row_to_dict(row) for row in rows]
@@ -1433,7 +2014,7 @@ class PythonMemoryStorage:
         except sqlite3.Error as e:
             # A failed read used to report "0 duplicate groups", i.e. a clean
             # bill of health for a store it could not read.
-            logger.exception("Consolidate read failed")
+            _log().exception("Consolidate read failed")
             raise StorageError(f"consolidate read failed on {self.db_path}: {e}") from e
 
         removed = 0
@@ -1462,7 +2043,7 @@ class PythonMemoryStorage:
                 conn.commit()
             except sqlite3.Error as e:
                 conn.rollback()
-                logger.exception("Consolidate delete failed")
+                _log().exception("Consolidate delete failed")
                 raise StorageError(f"consolidate delete failed on {self.db_path}: {e}") from e
             self._flush_accesses()
             self._maybe_checkpoint()
@@ -1503,14 +2084,14 @@ class PythonMemoryStorage:
                 conn.rollback()
                 conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
             conn.execute("DELETE FROM recall_keys")
+            columns = self.RECALL_KEYS_COLUMN_LIST
             mirrored = conn.execute(
-                "INSERT INTO recall_keys (rowid, importance, created_at, id) "
-                "SELECT rowid, importance, created_at, id FROM memories"
+                f"INSERT INTO recall_keys ({columns}) SELECT {columns} FROM memories"
             ).rowcount
             conn.commit()
         except sqlite3.Error as e:
             conn.rollback()
-            logger.exception("Index reconciliation failed")
+            _log().exception("Index reconciliation failed")
             raise StorageError(f"index reconciliation failed on {self.db_path}: {e}") from e
         return {"fts_verified": fts_ok, "recall_keys": mirrored}
 
@@ -1532,7 +2113,7 @@ class PythonMemoryStorage:
                 sql, params = sql + " WHERE namespace = ?", (namespace,)
             return conn.execute(sql, params).fetchone()[0]
         except sqlite3.Error as e:
-            logger.exception("Count query failed")
+            _log().exception("Count query failed")
             raise StorageError(f"count failed on {self.db_path}: {e}") from e
 
     def count_matching(
@@ -1540,6 +2121,12 @@ class PythonMemoryStorage:
         query: str,
         namespace: str | None = None,
         min_importance: int | None = None,
+        *,
+        session_id: str | None = None,
+        include_global: bool = True,
+        kinds=None,
+        include_expired: bool = False,
+        include_superseded: bool = False,
     ) -> int:
         """Count all rows `recall` would find, without the LIMIT.
 
@@ -1550,15 +2137,128 @@ class PythonMemoryStorage:
         """
         if not query or query.isspace():
             raise ValueError("query cannot be empty")
+        kind_filter = self._normalize_kinds(kinds)
+        now = time.time()
         conn = self._conn()
         try:
-            query_plan = Query(_fts_match_expression(query), query, namespace, min_importance)
+            query_plan = Query(
+                _fts_match_expression(query),
+                query,
+                namespace,
+                min_importance,
+                session_id=session_id,
+                include_global=include_global,
+                kinds=kind_filter,
+                include_expired=include_expired,
+                include_superseded=include_superseded,
+                now=now,
+            )
             sql, params = count_sql(query_plan)
             row = conn.execute(sql, params).fetchone()
             return row[0]
         except sqlite3.Error as e:
-            logger.exception("Count-matching query failed")
+            _log().exception("Count-matching query failed")
             raise StorageError(f"count failed on {self.db_path}: {e}") from e
+
+    def store_vector(self, memory_id: str, vector) -> bool:
+        """Store an int8-quantized vector for one memory.
+
+        The optional `memory_vectors` table is created lazily on first use;
+        `vectors` is imported here, never at module import time. Returns False
+        when *memory_id* does not exist.
+        """
+        from .vectors import ensure_memory_vectors_table, pack_int8
+
+        if not memory_id:
+            raise ValueError("memory_id is required")
+        packed, scale = pack_int8(vector)
+        conn = self._conn()
+        try:
+            if conn.execute("SELECT 1 FROM memories WHERE id = ?", (memory_id,)).fetchone() is None:
+                return False
+            ensure_memory_vectors_table(conn)
+            conn.execute(
+                "INSERT INTO memory_vectors "
+                "(memory_id, dim, vector, scale, created_at) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(memory_id) DO UPDATE SET dim = excluded.dim, "
+                "vector = excluded.vector, scale = excluded.scale, "
+                "created_at = excluded.created_at",
+                (memory_id, len(packed), packed, scale, time.time()),
+            )
+            conn.commit()
+        except sqlite3.Error as e:
+            conn.rollback()
+            _log().exception("Store vector failed")
+            raise StorageError(f"store_vector failed on {self.db_path}: {e}") from e
+        self._note_write()
+        return True
+
+    def vector_search(
+        self,
+        vector,
+        max_results: int = 10,
+        *,
+        namespace: str | None = None,
+        session_id: str | None = None,
+        include_global: bool = True,
+        kinds=None,
+        include_expired: bool = False,
+        include_superseded: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Rank memories by cosine similarity to *vector*.
+
+        The optional `memory_vectors` table is created lazily here too;
+        `vectors` is imported inside this method only. Filters match `recall`'s
+        visibility and currency filters. Each returned dict carries a `score`
+        key (calibrated cosine in [-1, 1]).
+        """
+        from .vectors import cosine_int8, pack_int8
+
+        packed, scale = pack_int8(vector)
+        if max_results < 1:
+            max_results = 1
+        elif max_results > 100:
+            max_results = 100
+        kind_filter = self._normalize_kinds(kinds)
+        now = time.time()
+        query_plan = Query(
+            None,
+            "",
+            namespace,
+            None,
+            session_id=session_id,
+            include_global=include_global,
+            kinds=kind_filter,
+            include_expired=include_expired,
+            include_superseded=include_superseded,
+            now=now,
+        )
+        where, params = filters(query_plan, alias="m")
+        conn = self._conn()
+        try:
+            if (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_vectors'"
+                ).fetchone()
+                is None
+            ):
+                return []
+            sql = (
+                "SELECT m.*, v.vector AS _vector, v.scale AS _scale "
+                "FROM memories m JOIN memory_vectors v ON v.memory_id = m.id "
+                f"WHERE {where} AND v.dim = ?"
+            )
+            rows = conn.execute(sql, (*params, len(packed))).fetchall()
+        except sqlite3.Error as e:
+            _log().exception("Vector search failed")
+            raise StorageError(f"vector_search failed on {self.db_path}: {e}") from e
+        scored: list[dict[str, Any]] = []
+        for row in rows:
+            item = self._row_to_dict(row)
+            item["score"] = cosine_int8(packed, scale, row["_vector"], row["_scale"])
+            scored.append(item)
+        scored.sort(key=lambda item: (-item["score"], str(item["id"])))
+        return scored[:max_results]
 
     def describe(self) -> dict[str, Any]:
         """Summarise the store for an agent that has not searched it yet.
@@ -1581,7 +2281,7 @@ class PythonMemoryStorage:
             ).fetchone()
             lo, hi = range_row[0], range_row[1]
         except sqlite3.Error as e:
-            logger.exception("Describe query failed")
+            _log().exception("Describe query failed")
             raise StorageError(f"describe failed on {self.db_path}: {e}") from e
         return {
             "memory_count": total,

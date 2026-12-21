@@ -216,8 +216,8 @@ def test_current_store_reports_ok_and_live_internals():
         assert code == 0, (code, err)
         diag = json.loads(out)
         assert diag["state"] == "current" and diag["state_severity"] == "ok", diag
-        assert diag["memory_count"] == 1 and diag["schema_version"] == 3, diag
-        assert diag["schema_target"] == 3, diag
+        assert diag["memory_count"] == 1 and diag["schema_version"] == 4, diag
+        assert diag["schema_target"] == 4, diag
         assert diag["version"] == mnemosyne_lite.__version__, diag
         assert diag["wal"] is True and diag["journal_mode"].lower() == "wal", diag
 
@@ -233,7 +233,7 @@ def test_legacy_store_reports_the_upgrade_it_will_do():
             assert report.schema_version == version, report
             assert report.exit_code == 1
             assert report.migrations, report
-            assert "pre-v3" in report.detail, report.detail
+            assert "pre-v4" in report.detail, report.detail
             assert report.next_actions == (f"mnemosyne-lite --db-path {db} init",)
             # Reporting an upgrade must not perform it.
             assert _digest(db) == before, version
@@ -243,8 +243,12 @@ def test_legacy_store_reports_the_upgrade_it_will_do():
         legacy = json.loads(out)
         assert code == 1
         assert legacy["state"] == "legacy" and legacy["schema_version"] == 2
-        assert legacy["migrations"] == ["remove_content_lower"], legacy
-        assert legacy["schema_target"] == 3
+        assert legacy["migrations"] == [
+            "remove_content_lower",
+            "add_v4_columns",
+            "rebuild_recall_keys",
+        ], legacy
+        assert legacy["schema_target"] == 4
 
         # `diagnostics` reports the state; it must not migrate on the user's behalf.
         code, out, err = _run(["--db-path", db, "diagnostics", "--format", "json"])

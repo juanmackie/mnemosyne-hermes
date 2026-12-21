@@ -85,7 +85,15 @@ def _sync_turn(storage, args, namespace):
             "status": "duplicate",
             "source_memory_id": existing,
         }
-    result = storage.remember(text, namespace, 5, context="sync_turn")
+    result = storage.remember(
+        text,
+        namespace,
+        5,
+        context="sync_turn",
+        kind="turn",
+        session_id=args.get("session_id", ""),
+        source="sync_turn",
+    )
     return {"ok": True, "synced": True, "status": "captured", "source_memory_id": result["id"]}
 
 

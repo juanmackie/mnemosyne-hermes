@@ -302,7 +302,7 @@ def test_restore_takes_a_gzipped_dump_and_writes_a_safety_copy():
         assert _contents(str(safety[0])) == ["original"], "the safety copy is not the old store"
         # The staged temp file must not survive.
         assert not list(pathlib.Path(d).glob("memory.db.restore-tmp.*"))
-        migration_backups = list(pathlib.Path(d).glob("memory.db.pre-v3.*.bak"))
+        migration_backups = list(pathlib.Path(d).glob("memory.db.pre-v4.*.bak"))
         assert len(migration_backups) == 1
         with contextlib.closing(sqlite3.connect(migration_backups[0])) as conn:
             assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
@@ -327,7 +327,7 @@ def test_restore_v2_backup_preserves_source_and_leaves_no_staging_files():
         }
         assert source.read_bytes() == before
         assert not list(pathlib.Path(d).glob("restored.db.restore-tmp.*"))
-        backups = list(pathlib.Path(d).glob("restored.db.pre-v3.*.bak"))
+        backups = list(pathlib.Path(d).glob("restored.db.pre-v4.*.bak"))
         assert len(backups) == 1
         with contextlib.closing(sqlite3.connect(backups[0])) as conn:
             assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
