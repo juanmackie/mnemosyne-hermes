@@ -40,13 +40,6 @@ version = { attr = "mnemosyne_lite.__version__" }
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-# `integrations/hermes-provider/` is a byte-hashed upstream snapshot
-# (VENDORED_FROM.json); its style is upstream's business, and every edit there
-# costs a PATCHES.md entry plus a manifest hash update. force-exclude keeps it
-# out even when a path is passed explicitly, which is how editors and LSP
-# runners invoke ruff.
-extend-exclude = ["integrations/hermes-provider/hermes_memory_provider"]
-force-exclude = true
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM"]
@@ -73,8 +66,4 @@ python_version = "3.11"
 ignore_missing_imports = true
 
 [tool.pyright]
-# The vendored snapshot's optional engine imports are absent in a bare venv and
-# editing it costs a PATCHES.md entry plus a manifest hash update, so its
-# diagnostics are ignored rather than chased.
 include = ["src/mnemosyne_lite", "tests"]
-ignore = ["integrations/hermes-provider/hermes_memory_provider"]

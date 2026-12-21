@@ -295,10 +295,10 @@ class LiteTarget:
 
 
 class ProviderTarget:
-    """Adapter over the vendored Hermes memory provider (requires the engine)."""
+    """Adapter over the native Hermes MnemosyneMemoryProvider (mnemosyne_lite)."""
 
     name = "provider"
-    supports_v4_writes = False
+    supports_v4_writes = True
 
     def __init__(self, db_path: Path, home: Path):
         self.db_path = db_path
@@ -306,31 +306,30 @@ class ProviderTarget:
         self._saved_env: dict[str, str | None] = {}
         for key, value in {
             "HERMES_HOME": str(home),
-            "MNEMOSYNE_DATA_DIR": str(home / "engine-data"),
-            "MNEMOSYNE_EMBEDDINGS_OFF": "1",
-            "MNEMOSYNE_AUTO_SLEEP_ENABLED": "0",
-            "MNEMOSYNE_PREFETCH_CACHE_ENABLED": "0",
+            "MNEMOSYNE_DATA_DIR": None,
+            "MNEMOSYNE_DB_PATH": None,
         }.items():
             self._saved_env[key] = os.environ.get(key)
-            os.environ[key] = value
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
         self._provider: Any = None
         try:
             import hermes_memory_provider as provider_module
         except ImportError as exc:
             self._restore_env()
             raise RuntimeError(
-                "--target provider requires the vendored hermes_memory_provider package"
+                "--target provider requires the native hermes_memory_provider package"
             ) from exc
         self._provider = provider_module.MnemosyneMemoryProvider()
-        self._provider._init_audit_log = lambda: None
         self._provider.initialize(
             session_id="unified-eval",
             hermes_home=str(home),
             agent_context="primary",
             db_path=str(db_path),
-            shared_surface_path=str(home / "shared.db"),
         )
-        if getattr(self._provider, "_beam", None) is None:
+        if getattr(self._provider, "_storage", None) is None:
             error = getattr(self._provider, "_init_error", None)
             self.close()
             raise RuntimeError(f"provider initialization failed: {error!r}")
@@ -355,47 +354,50 @@ class ProviderTarget:
         valid_until: float | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
-        if isinstance(valid_until, (int, float)):
-            valid_until = datetime.fromtimestamp(float(valid_until), tz=UTC).isoformat()
-        result = json.loads(
-            self._provider._handle_remember(
-                {
-                    "content": content,
-                    "importance": max(0.0, min(1.0, importance / 10.0)),
-                    "source": source or ("identity" if kind == "identity" else "user"),
-                    "scope": scope or "session",
-                    "valid_until": valid_until,
-                    "metadata": metadata or None,
-                }
-            )
-        )
-        if isinstance(result, dict) and result.get("error"):
-            raise RuntimeError(f"provider remember failed: {result['error']}")
+        arguments: dict[str, Any] = {
+            "content": content,
+            "importance": importance,
+            "kind": kind or "fact",
+            "scope": scope or "session",
+            "source": source or ("identity" if kind == "identity" else "user"),
+        }
+        if valid_until is not None:
+            arguments["valid_until"] = valid_until
+        if metadata is not None:
+            arguments["metadata"] = metadata
+        result = json.loads(self._provider.handle_tool_call("mnemosyne_remember", arguments))
+        if not result.get("ok"):
+            raise RuntimeError(f"provider remember failed: {result.get('error')}")
 
     def recall(
         self, query: str, *, namespace: str | None = None, max_results: int = 10
     ) -> list[dict[str, Any]]:
-        result = json.loads(self._provider._handle_recall({"query": query, "limit": max_results}))
-        if isinstance(result, dict) and result.get("error"):
+        result = json.loads(
+            self._provider.handle_tool_call(
+                "mnemosyne_recall", {"query": query, "limit": max_results}
+            )
+        )
+        if not result.get("ok"):
             return []
         return [dict(row) for row in result.get("results", [])]
 
+    def prefetch(self, query: str) -> str:
+        return str(self._provider.prefetch(query))
+
     def contents(self, namespace: str | None = None) -> list[str]:
-        beam = getattr(self._provider, "_beam", None)
-        conn = getattr(beam, "conn", None)
-        if conn is None:
+        storage = getattr(self._provider, "_storage", None)
+        if storage is None:
             return []
-        texts: list[str] = []
-        for table in ("working_memory", "episodic_memory"):
-            try:
-                rows = conn.execute(f"SELECT content FROM {table}").fetchall()
-            except sqlite3.Error:
-                continue
-            texts.extend(str(row[0]) for row in rows if row[0] is not None)
-        return texts
+        rows = storage.list_memories(limit=1000)
+        return [str(row.get("content", "")) for row in rows]
 
     def _clear_memo(self) -> None:
-        return None
+        storage = getattr(self._provider, "_storage", None)
+        if storage is None:
+            return
+        cache = getattr(storage, "_recall_cache", None)
+        if cache is not None and hasattr(cache, "clear"):
+            cache.clear()
 
     def close(self) -> None:
         if self._provider is not None:
