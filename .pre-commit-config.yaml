@@ -12,11 +12,6 @@
 #   pre-commit install
 #
 # Then: `pre-commit run --all-files`.
-#
-# The vendored snapshot (integrations/hermes-provider/hermes_memory_provider) is
-# excluded by the tools' own configuration, not here: see [tool.ruff]
-# force-exclude and [tool.mypy]/[tool.pyright] in pyproject.toml and in
-# integrations/hermes-provider/pyproject.toml.
 repos:
   - repo: local
     hooks:
@@ -36,7 +31,7 @@ repos:
         name: mypy
         entry: mypy
         language: system
-        files: ^(src/mnemosyne_lite|tests)/.*\.py$
+        files: ^(src/mnemosyne_lite|integrations/hermes-provider/hermes_memory_provider|tests)/.*\.py$
         pass_filenames: false
 
       - id: shellcheck

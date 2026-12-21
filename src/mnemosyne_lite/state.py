@@ -25,19 +25,16 @@ and until the storage open path agrees with the report.
 
 from __future__ import annotations
 
-import dataclasses
 import enum
 import os
-import pathlib
-import shlex
 import sqlite3
-from dataclasses import dataclass
 
 from .schema import (
     MEMORY_COLUMNS,
     MIGRATABLE_SCHEMA_VERSIONS,
     PRE_V3_MEMORY_COLUMNS,
     SCHEMA_VERSION,
+    V3_MEMORY_COLUMNS,
     actions_from,
 )
 
@@ -119,6 +116,8 @@ def _quote_path(path: str) -> str:
     """
     if os.name == "nt":
         return f'"{path}"' if any(c.isspace() or c == '"' for c in path) else path
+    import shlex
+
     return shlex.quote(path)
 
 
@@ -153,29 +152,66 @@ def is_lock_error(error: object) -> bool:
     return "locked" in text or "busy" in text
 
 
-@dataclass(frozen=True, slots=True)
 class SchemaFacts:
     """What a connection could read, without judging it."""
 
-    version: int | None = None
-    tables: tuple[str, ...] = ()
-    columns: tuple[str, ...] = ()
-    # The sqlite message when the read failed. Kept verbatim because the open
-    # path re-raises it, and callers recognise lock errors by its text.
-    error: str | None = None
+    __slots__ = ("version", "tables", "columns", "error")
+
+    def __init__(
+        self,
+        version: int | None = None,
+        tables: tuple[str, ...] = (),
+        columns: tuple[str, ...] = (),
+        error: str | None = None,
+    ) -> None:
+        self.version = version
+        self.tables = tables
+        self.columns = columns
+        self.error = error
 
 
-@dataclass(frozen=True, slots=True)
 class StoreReport:
     """One classified path: the state plus the evidence for it."""
 
-    path: str
-    state: StoreState
-    detail: str
-    exists: bool = False
-    size_bytes: int = 0
-    schema_version: int | None = None
-    sqlite_error: str | None = None
+    __slots__ = (
+        "path",
+        "state",
+        "detail",
+        "exists",
+        "size_bytes",
+        "schema_version",
+        "sqlite_error",
+    )
+
+    def __init__(
+        self,
+        path: str,
+        state: StoreState,
+        detail: str,
+        exists: bool = False,
+        size_bytes: int = 0,
+        schema_version: int | None = None,
+        sqlite_error: str | None = None,
+    ) -> None:
+        self.path = path
+        self.state = state
+        self.detail = detail
+        self.exists = exists
+        self.size_bytes = size_bytes
+        self.schema_version = schema_version
+        self.sqlite_error = sqlite_error
+
+    def replace(self, **changes: object) -> StoreReport:
+        """Return a copy with the named fields replaced (dataclasses.replace)."""
+        return StoreReport(
+            path=changes.get("path", self.path),  # type: ignore[arg-type]
+            state=changes.get("state", self.state),  # type: ignore[arg-type]
+            detail=changes.get("detail", self.detail),  # type: ignore[arg-type]
+            exists=changes.get("exists", self.exists),  # type: ignore[arg-type]
+            size_bytes=changes.get("size_bytes", self.size_bytes),  # type: ignore[arg-type]
+            schema_version=changes.get("schema_version", self.schema_version),  # type: ignore[arg-type]
+            sqlite_error=changes.get("sqlite_error", self.sqlite_error),  # type: ignore[arg-type]
+        )
 
     @property
     def severity(self) -> Severity:
@@ -242,6 +278,22 @@ def read_facts(conn: sqlite3.Connection) -> SchemaFacts:
     return SchemaFacts(version=int(version), tables=tables, columns=columns)
 
 
+def _accepted_columns(version: int) -> tuple[tuple[str, ...], ...]:
+    """Column shapes accepted at a schema version.
+
+    v4 stores carry the full v4 column set. A legacy store may carry the v3
+    set, the pre-v3 set (with content_lower), or -- after a crash between the
+    migration's two commits -- an already-upgraded v4 table stamped with an
+    older version. A v3 sentinel legitimately carries only v3 or v4 columns;
+    a pre-v3 layout at v3 is not ours.
+    """
+    if version == SCHEMA_VERSION:
+        return (MEMORY_COLUMNS,)
+    if version == 3:
+        return (MEMORY_COLUMNS, V3_MEMORY_COLUMNS)
+    return (MEMORY_COLUMNS, V3_MEMORY_COLUMNS, PRE_V3_MEMORY_COLUMNS)
+
+
 def classify_facts(facts: SchemaFacts, path: str) -> StoreReport:
     """Apply the one policy: what a file is, and why. No I/O."""
     if facts.error is not None:
@@ -300,11 +352,9 @@ def classify_facts(facts: SchemaFacts, path: str) -> StoreReport:
             ),
             schema_version=version,
         )
-    accepted = (
-        (MEMORY_COLUMNS,) if version == SCHEMA_VERSION else (MEMORY_COLUMNS, PRE_V3_MEMORY_COLUMNS)
-    )
-    if facts.columns not in accepted:
-        extra = sorted(set(facts.columns) - set(PRE_V3_MEMORY_COLUMNS))
+    if facts.columns not in _accepted_columns(version):
+        known = set(MEMORY_COLUMNS) | set(PRE_V3_MEMORY_COLUMNS)
+        extra = sorted(set(facts.columns) - known)
         missing = sorted(set(MEMORY_COLUMNS) - set(facts.columns))
         problem = f"unexpected columns {extra}" if extra else f"missing columns {missing}"
         return StoreReport(
@@ -322,7 +372,7 @@ def classify_facts(facts: SchemaFacts, path: str) -> StoreReport:
             state=StoreState.LEGACY,
             detail=(
                 f"{path} is at schema v{version}; the next open backs it up to "
-                f"{path}.pre-v3.<n>.bak and upgrades it to v{SCHEMA_VERSION}."
+                f"{path}.pre-v4.<n>.bak and upgrades it to v{SCHEMA_VERSION}."
             ),
             schema_version=version,
         )
@@ -360,6 +410,8 @@ def _journal_is_wal(path: str) -> bool:
 
 def _read_report(path: str, busy_timeout_ms: int, *, immutable: bool) -> StoreReport:
     """Open read-only and classify. Raises only if the file cannot be opened."""
+    import pathlib
+
     query = "?mode=ro&immutable=1" if immutable else "?mode=ro"
     uri = pathlib.Path(path).resolve().as_uri() + query
     conn = sqlite3.connect(uri, uri=True, timeout=busy_timeout_ms / 1000)
@@ -425,11 +477,10 @@ def inspect(path: str, *, busy_timeout_ms: int = INSPECT_BUSY_TIMEOUT_MS) -> Sto
         except _READ_ERRORS:
             checkpointed = None
         if checkpointed is not None and checkpointed.state is not StoreState.NOT_SQLITE:
-            report = dataclasses.replace(
-                checkpointed,
+            report = checkpointed.replace(
                 detail=(
                     f"{checkpointed.detail} The pending WAL could not be read "
                     f"({report.sqlite_error}), so this state is from the last checkpoint."
-                ),
+                )
             )
-    return dataclasses.replace(report, exists=True, size_bytes=size_bytes)
+    return report.replace(exists=True, size_bytes=size_bytes)

@@ -3,8 +3,7 @@
 #
 # The rule: if a check is a pytest test under tests/, `./test-all.sh` already
 # runs it, and listing it here too would run it twice in CI. Only non-pytest
-# gates (shell/version/secret checks, a test module pytest cannot collect, and
-# the engine-contract wrapper that must honour MNEMOSYNE_REQUIRE_ENGINE) belong
+# gates (shell/version/secret checks and the two unified eval gates) belong
 # in this file. A gate that is in neither place is invisible.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -27,12 +26,12 @@ run() {
 
 run bash scripts/check_version_drift.sh
 run bash scripts/check_no_secrets.sh
-# Every tracked shell entrypoint must be executable in the index (#87).
-# Callers run these by path (cron wrappers, ./scripts/update.sh, the MCP
-# wrapper), so a 100644 mode fails with Permission denied on a fresh checkout
-# while `bash script.sh` masks it locally. The index mode is what ships; a
-# local chmod +x is not evidence. Every *.sh is checked, plus extensionless
-# entrypoints whose shebang names a shell (the MCP wrapper has no extension).
+
+# Every tracked shell entrypoint must be executable in the index.
+# Callers run these by path (cron wrappers, ./install.sh, ./scripts/update.sh,
+# ./test-all.sh), so a 100644 mode fails with Permission denied on a fresh
+# checkout while `bash script.sh` masks it locally. The index mode is what
+# ships; a local chmod +x is not evidence.
 check_exec_bits() {
     local entry mode path first count=0 bad=0
     while IFS= read -r -d '' entry; do
@@ -40,9 +39,7 @@ check_exec_bits() {
         path="${entry#*$'\t'}"
         first="$(head -n 1 -- "$path" 2>/dev/null || true)"
         if [[ "$path" != *.sh ]]; then
-            # Extensionless entrypoints: select by shell shebang only, so the
-            # MCP wrapper is covered without touching python scripts. Every
-            # *.sh stays in scope regardless of its shebang, as before.
+            # Extensionless entrypoints: only files with a shell shebang.
             [[ "$first" == '#!'* ]] || continue
             [[ "$first" =~ [[:space:]/][a-zA-Z0-9._-]*sh([[:space:]]|$) ]] || continue
         fi
@@ -59,27 +56,10 @@ check_exec_bits() {
     return "$bad"
 }
 run check_exec_bits
-# The Self-Improvement Memory ledger (research/sim.json): schema shape, unique
-# ids, aliases that point at real problems, predictions written before their
-# evaluation, and fixed/missed as subsets of the prediction. A ledger the gate
-# cannot parse fails; it is never read as empty. The loop's own mechanics
-# (predict -> evaluate -> record) are pytest cases in tests/test_sim_ledger.py.
-run "$PYTHON_BIN" scripts/sim.py validate
-# Strict when MNEMOSYNE_REQUIRE_ENGINE=1: a missing engine fails instead of
-# skipping. The plain test file is also collected by `pytest tests`; this
-# wrapper is what the engine-contract CI job depends on.
-run "$PYTHON_BIN" scripts/check_engine_contract.py
-# The MCP server imports whatever its own interpreter resolves, not the
-# provider engine doctor gates: hash that engine against the manifest and
-# fail loudly if the wrapper puts the stale overlay back on PYTHONPATH.
-# Skips (loudly) without the engine, like the other engine-backed lanes.
-run "$PYTHON_BIN" scripts/check_mcp_engine.py
-# Memory-quality scorecard: proves the instrument (deterministic corpus, A/A
-# control, admission-floor revert detection) on a small held-out split. It is a
-# gate on the *instrument*, not on product quality; quality is reported weekly
-# by the upstream-drift workflow. Skips (loudly) without the engine, like the
-# other engine-backed lanes.
-run bash scripts/check_scorecard.sh
+
+# Unified eval gate for both targets: the lite surface and the native provider.
+run "$PYTHON_BIN" bench/eval.py --target lite --gate --strict-v4
+run "$PYTHON_BIN" bench/eval.py --target provider --gate --strict-v4
 
 if [ "$failed" -gt 0 ]; then
     echo "FAILED: $failed gate(s)"

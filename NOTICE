@@ -1,34 +1,10 @@
-Mnemosyne Hermes
-================
+mnemosyne-hermes
+Copyright (c) 2026 Juan Mackie and contributors
 
-Vendored third-party code
--------------------------
+Licensed under the MIT License (see LICENSE).
 
-integrations/hermes-provider/hermes_memory_provider/
-    Portions vendored from mnemosyne-memory 3.15.1,
-    Copyright (c) 2026 Abdias J (AxDSan), MIT License.
-    Upstream: https://github.com/AxDSan/mnemosyne
-    Full upstream license text: integrations/hermes-provider/LICENSE.upstream
-
-    Recorded provenance and per-file sha256:
-      integrations/hermes-provider/VENDORED_FROM.json
-    Local modifications (if any) and the upstream sync policy:
-      integrations/hermes-provider/PATCHES.md
-
-    Local modifications are licensed under the MIT License, the same terms as
-    the rest of this repository (see LICENSE).
-
-integrations/engine-patches/
-    Audited diffs against mnemosyne-memory 3.15.1,
-    Copyright (c) 2026 Abdias J (AxDSan), MIT License.
-    Original and patched source hashes: manifest.json
-    Scope and application procedure: README.md
-    Full upstream license text: integrations/hermes-provider/LICENSE.upstream
-
-tests/fixtures/hermes_main_a28a5d03/
-    Contract extracts from Hermes Agent at commit
-    a28a5d03a9fa60418db5f44f3436fa2aa029c8f2,
-    Copyright (c) 2025 Nous Research, MIT License.
-    Upstream: https://github.com/NousResearch/hermes-agent
-    Full upstream license text: tests/fixtures/hermes_main_a28a5d03/LICENSE.upstream
-    Source hashes and local artifact hashes: fixture module headers and manifest.json.
+This repository uses a unified Python standard-library SQLite + FTS5 memory
+core (`src/mnemosyne_lite/`) and native Hermes memory provider
+(`integrations/hermes-provider/`). Historical versions prior to the unified
+rewrite (archived at git tag `archive/pre-50x-beam-3.15`) vendored portions of
+AxDSan/mnemosyne (MIT, Abdias J).

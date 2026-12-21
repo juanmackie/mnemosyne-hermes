@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# T10: one version source. The lite distribution has exactly one version
-# literal — `mnemosyne_lite.__version__` — which pyproject.toml reads
-# dynamically. This gate fails if a second literal appears, if that wiring
-# breaks, or if the README drifts from it. It also pins the engine pin carried
-# in install.sh, the provider pyproject and VENDORED_FROM.json.
+# One version source. The distribution has exactly one version literal —
+# `mnemosyne_lite.__version__` — which pyproject.toml reads dynamically. This
+# gate fails if a second literal appears, if that wiring breaks, or if the
+# README drifts from it.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -40,14 +39,7 @@ if [[ -n "$LITE_VERSION" ]]; then
   [[ -z "$unexpected" ]] || err "second version literal under src/mnemosyne_lite/: $unexpected"
 fi
 
-ENGINE_PIN='mnemosyne-memory[embeddings]>=3.15.1,<3.16'
-grep -qF "$ENGINE_PIN" install.sh || err "install.sh engine pin drifted"
-grep -qF "$ENGINE_PIN" integrations/hermes-provider/pyproject.toml || err "provider pyproject engine pin drifted"
-grep -qF "$ENGINE_PIN" integrations/hermes-provider/VENDORED_FROM.json || err "VENDORED_FROM.json engine pin drifted"
-grep -qF "$ENGINE_PIN" install.ps1 || err "install.ps1 engine pin drifted"
-grep -qF "$ENGINE_PIN" integrations/hermes-provider/hermes_memory_provider/pyproject.toml || err "directory-plugin requirement pin drifted"
-
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi
-echo "version sources agree: v$LITE_VERSION (engine pin $ENGINE_PIN)"
+echo "version sources agree: v$LITE_VERSION"

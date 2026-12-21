@@ -1,10 +1,4 @@
-name: Python CI (Hermes-first)
-
-# The tested contracts: the provider's unit/contract gates, the lite surface's
-# unit tests, lint/type/shell, and a clean-user Hermes install. The matrix
-# mirrors what the README claims: Python 3.11-3.14 on Linux, macOS and Windows
-# for the unit tests, and the onboarding smoke lane on Linux and macOS (it needs
-# real symlinks, so it cannot run on Windows).
+name: Python CI
 
 on:
   pull_request:
@@ -27,9 +21,7 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python: ["3.11", "3.12", "3.13", "3.14"]
     steps:
-      # actions/checkout v7
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      # astral-sh/setup-uv v10.3.2
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
 
       - name: Create venv and install test deps
@@ -43,13 +35,13 @@ jobs:
             py="$PWD/.venv/Scripts/python.exe"
           fi
           echo "PYTHON_BIN=$py" >> "$GITHUB_ENV"
-          uv pip install --python "$py" pytest pytest-cov pyyaml
+          uv pip install --python "$py" -e . ./integrations/hermes-provider pytest pytest-cov
 
-      - name: Provider contract gates + Python unit tests
+      - name: Unit and native provider tests
         shell: bash
-        run: ./test-all.sh
+        run: ./test-all.sh --skip-llm
 
-      - name: Repo gates
+      - name: Repo gates and unified eval (--gate --strict-v4)
         shell: bash
         run: bash scripts/checks.sh
 
@@ -57,105 +49,33 @@ jobs:
     name: lint, types, shell
     runs-on: ubuntu-latest
     steps:
-      # actions/checkout v7
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      # astral-sh/setup-uv v10.3.2
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
 
-      - name: Install the linters (same commands as .pre-commit-config.yaml)
+      - name: Install linters
         run: |
           uv tool install ruff==0.16.0
           uv tool install mypy
           uv tool install shellcheck-py
           uv tool install yamllint
 
-      - name: Build the wheel (proves the dynamic version resolves)
-        run: uv build --wheel --out-dir /tmp/wheel && ls /tmp/wheel
+      - name: Build wheels (proves dynamic version resolves)
+        run: |
+          uv build --wheel --out-dir /tmp/wheel
+          uv build --wheel --out-dir /tmp/wheel ./integrations/hermes-provider
+          ls /tmp/wheel
 
       - name: Ruff lint
-        run: |
-          ruff check src tests scripts bench/mnemobench bench/sim bench/scorecard bench/rehearsal \
-            bench/precisionmembench foundry bench/hermes_prefetch_eval.py
+        run: ruff check src integrations/hermes-provider/hermes_memory_provider bench/eval.py scripts tests
       - name: Ruff format
-        run: |
-          ruff format --check src tests scripts bench/mnemobench bench/sim bench/scorecard \
-            bench/rehearsal bench/precisionmembench foundry bench/hermes_prefetch_eval.py
+        run: ruff format --check src integrations/hermes-provider/hermes_memory_provider bench/eval.py scripts tests
       - name: Types (mypy)
-        run: mypy
+        run: mypy src/mnemosyne_lite integrations/hermes-provider/hermes_memory_provider
       - name: Shell (shellcheck)
         run: |
-          shellcheck -S warning install.sh scripts/*.sh scripts/maintenance/*.sh bench/*.sh \
-            test-all.sh examples/basic-usage/*.sh scripts/mcp-wrapper/mnemosyne-mcp-wrapper
+          shellcheck -S warning install.sh test-all.sh scripts/*.sh scripts/maintenance/*.sh bench/*.sh
       - name: YAML (yamllint)
         run: yamllint .github
-
-  engine-contract:
-    name: engine-contract (${{ matrix.label }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # Keep the Linux compatibility endpoints and exercise the native
-        # Windows install/engine path once at the current supported Python.
-        include:
-          - os: ubuntu-latest
-            python: "3.11"
-            label: py3.11
-          - os: ubuntu-latest
-            python: "3.13"
-            label: py3.13
-          - os: windows-latest
-            python: "3.13"
-            label: windows, py3.13
-    steps:
-      # actions/checkout v7
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      # astral-sh/setup-uv v10.3.2
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
-
-      - name: Create venv and install the pinned engine
-        shell: bash
-        run: |
-          set -euo pipefail
-          uv venv --python ${{ matrix.python }} .venv
-          if [[ -x .venv/bin/python ]]; then
-            py="$PWD/.venv/bin/python"
-            echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
-          else
-            py="$PWD/.venv/Scripts/python.exe"
-            echo "$PWD/.venv/Scripts" >> "$GITHUB_PATH"
-          fi
-          echo "PYTHON_BIN=$py" >> "$GITHUB_ENV"
-          # The pin comes from integrations/hermes-provider/pyproject.toml
-          # (single source); installing the provider pulls the pinned engine.
-          uv pip install --python "$py" ./integrations/hermes-provider pytest
-          # The MCP tools-list contract starts the engine's own MCP server;
-          # its extra is not part of the provider pin, so add it at the
-          # already-resolved version instead of re-resolving the engine.
-          engine_version=$(uv pip show --python "$py" mnemosyne-memory |
-            awk '/^Version:/{print $2}')
-          uv pip install --python "$py" "mnemosyne-memory[mcp]==$engine_version"
-          # The engine wheel also ships a `hermes_memory_provider` copy, so one
-          # combined install races the two sets of the same 11 files and lands a
-          # mixture (the scorecard's provider attestation caught it). Rewrite the
-          # vendored snapshot last, with no dependency resolution, so its files win.
-          uv pip install --python "$py" --no-deps \
-            --reinstall-package mnemosyne-hermes-provider ./integrations/hermes-provider
-          "$py" scripts/apply_engine_patches.py
-
-      - name: Engine-backed provider contract (strict, never skips)
-        shell: bash
-        run: ./test-all.sh --require-engine
-
-      - name: Repo gates (strict engine-contract gate runs against the engine)
-        shell: bash
-        run: bash scripts/checks.sh
-
-      - name: Hermes prefetch precision evaluation (14/14 required)
-        shell: bash
-        run: |
-          "$PYTHON_BIN" bench/hermes_prefetch_eval.py --require-pass \
-            --output .evals/hermes-prefetch/ci.json
 
   hermes-onboarding:
     name: onboarding (${{ matrix.os }}, newest hermes)
@@ -163,12 +83,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # No Hermes version is required: the smoke installs the newest release.
         os: [ubuntu-latest, macos-latest]
     steps:
-      # actions/checkout v7
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      # astral-sh/setup-uv v10.3.2
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
       - name: Smoke test (fresh venv + fresh HERMES_HOME + real Hermes)
         run: bash scripts/smoke-hermes-onboarding.sh

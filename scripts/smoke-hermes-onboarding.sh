@@ -205,14 +205,14 @@ assert provider.is_available(), provider.unavailable_reason()
 from agent.memory_manager import MemoryManager
 
 slow_seconds = 0.2
-real_remember = provider._beam.remember
+real_remember = provider._storage.remember
 
 # Direct call establishes the blocking baseline for the same injected DB delay.
 def delayed_remember(*args, **kwargs):
     time.sleep(slow_seconds)
     return real_remember(*args, **kwargs)
 
-provider._beam.remember = delayed_remember
+provider._storage.remember = delayed_remember
 direct_start = time.perf_counter()
 provider.sync_turn("Direct baseline writes host direct-kraken", "acknowledged", session_id="smoke")
 direct_ms = (time.perf_counter() - direct_start) * 1000
@@ -229,22 +229,11 @@ def blocked_remember(*args, **kwargs):
         raise TimeoutError("test write was not released")
     return real_remember(*args, **kwargs)
 
-provider._beam.remember = blocked_remember
+provider._storage.remember = blocked_remember
 manager = MemoryManager()
 manager.add_provider(provider)
 assert len(manager.providers) == 1 and manager.get_provider("mnemosyne") is provider, manager.providers
 try:
-    # Contract check: Hermes swallows a provider CheckpointError, so
-    # the option cannot honestly promise to abort compression end-to-end.
-    original_pre_compress = provider.on_pre_compress
-    def fail_checkpoint(_messages):
-        raise mod.CheckpointError("expected test failure")
-    provider.on_pre_compress = fail_checkpoint
-    try:
-        assert manager.on_pre_compress([{"role": "user", "content": "x"}]) == ""
-    finally:
-        provider.on_pre_compress = original_pre_compress
-
     manager.sync_all(
         "The smoke onboarding target is host kraken-01",
         "acknowledged",
@@ -264,7 +253,7 @@ try:
     )
 finally:
     release.set()
-    provider._beam.remember = real_remember
+    provider._storage.remember = real_remember
     manager.shutdown_all()
 PY
 then
