@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Python test runner: one pytest run over tests/, which includes the
-# vendored-provider contract gates. Those gate files also run standalone
-# (python tests/test_vendored_provider.py) in a bare venv without pytest;
-# invoking them here as well executed the same 89 tests twice.
-# The retired adapter's API-key-dependent LLM tests are gone; current tests are
-# local/keyless. Any future LLM-marked lane must use the Hermes proxy first.
+# Python test runner: one pytest run over tests/.
+#
+# Sets PYTHONPATH to this checkout's src/ and integrations/hermes-provider/ so
+# the tests exercise the working tree, not an installed copy.
 #
 # Usage:
 #   ./test-all.sh [--skip-llm] [--require-engine]
 #
-# --require-engine exports MNEMOSYNE_REQUIRE_ENGINE=1 so the engine-backed
-# contract lane fails (never skips) when the engine is missing.
+# --skip-llm      apply the pytest `not llm` marker filter (kept for
+#                  backwards compatibility; all current tests are local)
+# --require-engine kept for backwards compatibility; sets
+#                  MNEMOSYNE_REQUIRE_ENGINE=1
 
 set -euo pipefail
 
@@ -32,7 +32,7 @@ while [[ $# -gt 0 ]]; do
     shift
     ;;
   --help | -h)
-    sed -n '2,10p' "$0"
+    sed -n '2,16p' "$0"
     exit 0
     ;;
   *)
@@ -43,40 +43,29 @@ while [[ $# -gt 0 ]]; do
 done
 
 cd "$ROOT"
+if [[ ! -f pyproject.toml ]]; then
+  printf 'Error: pyproject.toml not found at %s\n' "$ROOT" >&2
+  exit 1
+fi
+
 # Build PYTHONPATH with the configured interpreter's native path separator.
 # In Git Bash, the shell is POSIX-like while a Windows Python expects a
 # semicolon-separated path list. Passing ROOT as an argument also lets MSYS
 # convert it for that Python process; exporting the resulting value avoids
 # Git Bash rewriting it as one path when Python is launched later.
 export PYTHONPATH
-PYTHONPATH="$("$PYTHON_BIN" -c 'import os, sys; from pathlib import Path; parts = [str(Path(sys.argv[1]) / "src")]; inherited = os.environ.get("PYTHONPATH", ""); parts.extend(inherited.split(os.pathsep) if inherited else []); print(os.pathsep.join(parts))' "$ROOT")"
+PYTHONPATH="$("$PYTHON_BIN" -c 'import os, sys; from pathlib import Path; root = Path(sys.argv[1]); parts = [str(root / "src"), str(root / "integrations" / "hermes-provider")]; inherited = os.environ.get("PYTHONPATH", ""); parts.extend(inherited.split(os.pathsep) if inherited else []); print(os.pathsep.join(parts))' "$ROOT")"
 export PYTHONPATH
-if [[ ! -f pyproject.toml ]]; then
-  printf 'Error: pyproject.toml not found at %s\n' "$ROOT" >&2
-  exit 1
+
+printf '\n== Python unit tests ==\n'
+pytest_args=(tests -q)
+if [[ "$SKIP_LLM" == true ]]; then
+  pytest_args+=(-m "not llm")
 fi
-
-run_non_llm_tests() {
-  printf '\n== Python unit tests ==\n'
-  # Coverage when pytest-cov is present (CI installs it); the suite is the
-  # same either way, so this is one run, not two.
-  local -a pytest_args=(tests -q)
-  if [[ "$SKIP_LLM" == true ]]; then
-    pytest_args+=(-m "not llm")
-  fi
-  if "$PYTHON_BIN" -c 'import pytest_cov' >/dev/null 2>&1; then
-    "$PYTHON_BIN" -m pytest "${pytest_args[@]}" \
-      --cov=mnemosyne_lite --cov-report=term-missing
-  else
-    "$PYTHON_BIN" -m pytest "${pytest_args[@]}"
-  fi
-}
-
-run_non_llm_tests
+"$PYTHON_BIN" -m pytest "${pytest_args[@]}"
 
 if [[ "$SKIP_LLM" == true ]]; then
   printf '\nLLM-marked test filter applied (--skip-llm).\n'
 else
-  printf '\nLLM-marked tests were not filtered; any LLM lane must use the Hermes proxy first.\n'
+  printf '\nPython test suite completed.\n'
 fi
-printf 'Python test suite completed.\n'

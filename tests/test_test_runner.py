@@ -109,7 +109,8 @@ def test_runner_preserves_native_pythonpath_and_python_path_with_spaces(
 
     actual = capture.read_text(encoding="utf-8")
     expected_src = str((ROOT / "src").resolve())
-    assert actual.split(os.pathsep) == [expected_src, str(engine)]
+    expected_provider = str((ROOT / "integrations" / "hermes-provider").resolve())
+    assert actual.split(os.pathsep) == [expected_src, expected_provider, str(engine)]
 
     probe_env = env.copy()
     probe_env["PYTHONPATH"] = actual
@@ -133,7 +134,10 @@ def test_runner_preserves_native_pythonpath_and_python_path_with_spaces(
         text=True,
         timeout=60,
     )
-    assert capture.read_text(encoding="utf-8").split(os.pathsep) == [expected_src]
+    assert capture.read_text(encoding="utf-8").split(os.pathsep) == [
+        expected_src,
+        expected_provider,
+    ]
 
     engine_capture = tmp_path / "captured require-engine.txt"
     env["TEST_ENGINE_CAPTURE"] = _bash_path(engine_capture)

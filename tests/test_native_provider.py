@@ -156,7 +156,7 @@ def test_provider_loads_from_symlinked_plugin_dir_without_site_packages(tmp_path
         link.symlink_to(PROVIDER_DIR, target_is_directory=True)
     except (OSError, NotImplementedError):
         pytest.skip("directory symlinks are unavailable on this host")
-    code = f'''
+    code = f"""
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location(
     "_hermes_user_memory.mnemosyne", {str(link / "__init__.py")!r},
@@ -166,7 +166,7 @@ sys.modules["_hermes_user_memory.mnemosyne"] = mod
 spec.loader.exec_module(mod)
 assert mod.MnemosyneMemoryProvider().is_available() is True
 print("ok")
-'''
+"""
     completed = subprocess.run(
         [sys.executable, "-S", "-c", code],
         cwd=str(ROOT),
@@ -282,9 +282,7 @@ def test_malformed_config_fails_before_opening_database(tmp_path: Path):
     (home / "config.yaml").write_text("memory: []\n", encoding="utf-8")
     db_path = tmp_path / "never-created.db"
     with pytest.raises(ValueError):
-        MnemosyneMemoryProvider().initialize(
-            "s1", hermes_home=str(home), db_path=str(db_path)
-        )
+        MnemosyneMemoryProvider().initialize("s1", hermes_home=str(home), db_path=str(db_path))
     assert not db_path.exists()
 
 

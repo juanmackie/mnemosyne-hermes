@@ -89,11 +89,36 @@ def test_unified_crud_visibility_prefetch_and_supersedes():
     with tempfile.TemporaryDirectory() as d:
         s = PythonMemoryStorage(str(Path(d) / "u.db"))
         try:
-            g = s.remember("User is Juan", "ns", 9, kind="identity", scope="global", session_id="s1")
+            g = s.remember(
+                "User is Juan", "ns", 9, kind="identity", scope="global", session_id="s1"
+            )
             p1 = s.remember("Private draft in s1", "ns", 5, scope="session", session_id="s1")
-            s.remember("Open task: finish migration", "ns", 7, kind="open_loop", scope="session", session_id="s1")
-            s.remember("Raw tool dump", "ns", 5, kind="turn", scope="session", session_id="s1", source="conversation_tool")
-            s.remember("User turn about migration", "ns", 5, kind="turn", scope="session", session_id="s1", source="conversation")
+            s.remember(
+                "Open task: finish migration",
+                "ns",
+                7,
+                kind="open_loop",
+                scope="session",
+                session_id="s1",
+            )
+            s.remember(
+                "Raw tool dump",
+                "ns",
+                5,
+                kind="turn",
+                scope="session",
+                session_id="s1",
+                source="conversation_tool",
+            )
+            s.remember(
+                "User turn about migration",
+                "ns",
+                5,
+                kind="turn",
+                scope="session",
+                session_id="s1",
+                source="conversation",
+            )
 
             # Cross-session isolation
             assert s.get_memory(p1["id"], session_id="s2") is None
@@ -101,9 +126,17 @@ def test_unified_crud_visibility_prefetch_and_supersedes():
             assert s.forget_memory(p1["id"], session_id="s2") is False
 
             # Update & supersede
-            upd = s.update_memory(p1["id"], content="Updated draft in s1", importance=8, session_id="s1")
-            assert upd is not None and upd["content"] == "Updated draft in s1" and upd["importance"] == 8
-            p2 = s.remember("Final draft in s1", "ns", 9, scope="session", session_id="s1", supersedes=p1["id"])
+            upd = s.update_memory(
+                p1["id"], content="Updated draft in s1", importance=8, session_id="s1"
+            )
+            assert (
+                upd is not None
+                and upd["content"] == "Updated draft in s1"
+                and upd["importance"] == 8
+            )
+            p2 = s.remember(
+                "Final draft in s1", "ns", 9, scope="session", session_id="s1", supersedes=p1["id"]
+            )
             assert p2["success"] is True
             recalled = s.recall("draft", namespace="ns", session_id="s1")
             assert [r["id"] for r in recalled] == [p2["id"]]
@@ -138,9 +171,7 @@ def test_vectors_are_lazy_and_read_only_when_absent():
             assert s.vector_search([1.0, 0.0, 0.0], namespace="ns") == []
             assert (
                 s._conn()
-                .execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_vectors'"
-                )
+                .execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_vectors'")
                 .fetchone()
                 is None
             )

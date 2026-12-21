@@ -146,9 +146,7 @@ def _known_spans(content: str) -> list[tuple[int, int]]:
     if not ascii_only or "bearer" in lowered:
         spans.extend((m.start(), m.end()) for m in _BEARER_RE.finditer(content))
     if "://" in content:
-        spans.extend(
-            (m.start(1), m.end(2)) for m in _URL_USERINFO_RE.finditer(content)
-        )
+        spans.extend((m.start(1), m.end(2)) for m in _URL_USERINFO_RE.finditer(content))
     if not ascii_only or any(trigger in lowered for trigger in _LABEL_TRIGGERS):
         spans.extend(_assignment_spans(content))
     return spans

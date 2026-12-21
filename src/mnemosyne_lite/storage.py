@@ -73,9 +73,8 @@ def _dump_metadata(metadata: object) -> str | None:
         return None
     import json
 
-    return json.dumps(
-        redact_metadata(metadata), sort_keys=True, separators=(",", ":"), default=str
-    )
+    return json.dumps(redact_metadata(metadata), sort_keys=True, separators=(",", ":"), default=str)
+
 
 # A character FTS5's unicode61 tokenizer would keep: a letter or a digit. `_` is
 # deliberately excluded because that tokenizer treats it as a separator.
@@ -1130,8 +1129,7 @@ class PythonMemoryStorage:
                     row[1] for row in init_conn.execute("PRAGMA table_info(recall_keys)")
                 )
                 if existing and (
-                    existing != self.RECALL_KEYS_COLUMNS
-                    or classified_version < self.SCHEMA_VERSION
+                    existing != self.RECALL_KEYS_COLUMNS or classified_version < self.SCHEMA_VERSION
                 ):
                     for name in ("recall_keys_ai", "recall_keys_ad", "recall_keys_au"):
                         init_conn.execute(f"DROP TRIGGER IF EXISTS {name}")
@@ -1168,9 +1166,7 @@ class PythonMemoryStorage:
     def _validate_kind_scope(self, kind: str, scope: str) -> tuple[str, str]:
         kind_value = kind.lower() if isinstance(kind, str) else kind
         if kind_value not in self.MEMORY_KINDS:
-            raise ValueError(
-                f"unknown kind {kind!r}; choose one of {', '.join(self.MEMORY_KINDS)}"
-            )
+            raise ValueError(f"unknown kind {kind!r}; choose one of {', '.join(self.MEMORY_KINDS)}")
         scope_value = scope.lower() if isinstance(scope, str) else scope
         if scope_value not in self.MEMORY_SCOPES:
             raise ValueError(
@@ -1730,9 +1726,7 @@ class PythonMemoryStorage:
             updates.append("metadata_json = ?")
             params.append(_dump_metadata(metadata))
         if not updates:
-            return self.get_memory(
-                memory_id, session_id=session_id, include_global=include_global
-            )
+            return self.get_memory(memory_id, session_id=session_id, include_global=include_global)
         updates.append("updated_at = ?")
         params.append(time.time())
         sql = f"UPDATE memories SET {', '.join(updates)} WHERE id = ?"
@@ -1881,9 +1875,7 @@ class PythonMemoryStorage:
         )
         conn = self._conn()
         try:
-            rows = conn.execute(
-                sql, (*where_params, *branch_params, recent_limit)
-            ).fetchall()
+            rows = conn.execute(sql, (*where_params, *branch_params, recent_limit)).fetchall()
         except sqlite3.Error as e:
             _log().exception("Prefetch query failed")
             raise StorageError(f"prefetch failed on {self.db_path}: {e}") from e

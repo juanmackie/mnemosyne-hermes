@@ -70,9 +70,7 @@ def _identifier_appears(token: str, haystack: str) -> bool:
     non-alphanumeric boundary counts: "copper12-01" and "srv_copper12" match,
     "copper120" and "x_copper1200" do not.
     """
-    return (
-        re.search(rf"(?<![0-9a-z]){re.escape(token)}(?![0-9a-z])", haystack) is not None
-    )
+    return re.search(rf"(?<![0-9a-z]){re.escape(token)}(?![0-9a-z])", haystack) is not None
 
 
 def extract_identifiers(query: str) -> tuple[str, ...]:
@@ -106,9 +104,7 @@ def matches_all_identifiers(query: str, texts: Iterable[object]) -> bool:
 # ---------------------------------------------------------------------------
 # Temporal capture
 # ---------------------------------------------------------------------------
-_DATE_PATTERN = (
-    r"(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4})"
-)
+_DATE_PATTERN = r"(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4})"
 # Only an explicit end-date phrase sets an expiry. A plain date in prose
 # ("the release is on 2026-06-01") is not an expiry and must not match.
 _UNTIL_RE = re.compile(
@@ -154,9 +150,7 @@ def extract_valid_until(content: str) -> float | None:
     parsed = _parse_date(match.group(1))
     if parsed is None:
         return None
-    return datetime(
-        parsed.year, parsed.month, parsed.day, 23, 59, 59, tzinfo=UTC
-    ).timestamp()
+    return datetime(parsed.year, parsed.month, parsed.day, 23, 59, 59, tzinfo=UTC).timestamp()
 
 
 # ---------------------------------------------------------------------------
@@ -281,7 +275,9 @@ def extract_nl_content_terms(query: str) -> tuple[str, ...]:
     has_nl_framing = "?" in query or any(tok in _NL_STOPWORDS for tok in tokens)
     if not has_nl_framing:
         return ()
-    content = tuple(dict.fromkeys(tok for tok in tokens if tok not in _NL_STOPWORDS and len(tok) >= 2))
+    content = tuple(
+        dict.fromkeys(tok for tok in tokens if tok not in _NL_STOPWORDS and len(tok) >= 2)
+    )
     return content
 
 

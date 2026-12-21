@@ -196,11 +196,15 @@ def test_schema_migration_table_covers_supported_version_edges():
         (3, 4),
     )
     assert SCHEMA_VERSION == PythonMemoryStorage.SCHEMA_VERSION == 4
-    assert MIGRATABLE_SCHEMA_VERSIONS == PythonMemoryStorage.MIGRATABLE_SCHEMA_VERSIONS == (
-        0,
-        1,
-        2,
-        3,
+    assert (
+        MIGRATABLE_SCHEMA_VERSIONS
+        == PythonMemoryStorage.MIGRATABLE_SCHEMA_VERSIONS
+        == (
+            0,
+            1,
+            2,
+            3,
+        )
     )
     assert actions_from(0) == (
         "create_memories",

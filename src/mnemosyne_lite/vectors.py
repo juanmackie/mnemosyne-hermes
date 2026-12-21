@@ -51,9 +51,7 @@ def pack_int8(vec: Iterable[float]) -> tuple[bytes, float]:
     if scale == 0.0:
         quantized = [0] * len(values)
     else:
-        quantized = [
-            max(-127, min(127, int(round(value / scale)))) for value in values
-        ]
+        quantized = [max(-127, min(127, int(round(value / scale)))) for value in values]
     return struct.pack(f"<{len(quantized)}b", *quantized), scale
 
 
@@ -110,9 +108,7 @@ def cosine_int8(
     return max(-1.0, min(1.0, score))
 
 
-def _cosine_numpy(
-    q_bytes: bytes, q_scale: float, d_bytes: bytes, d_scale: float
-) -> float | None:
+def _cosine_numpy(q_bytes: bytes, q_scale: float, d_bytes: bytes, d_scale: float) -> float | None:
     """Optional numpy fast path. Returns None when numpy is not installed."""
     try:
         import numpy as np
