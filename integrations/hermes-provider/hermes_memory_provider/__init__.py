@@ -182,59 +182,23 @@ def _resolve_tools(raw: Any) -> tuple[str, ...]:
     return tuple(dict.fromkeys(values))
 
 
+def _ops() -> Any:
+    _config.ensure_lite_importable()
+    from mnemosyne_lite import ops
+
+    return ops
+
+
 def _normalize_importance(value: Any) -> int:
-    if value is None:
-        return 5
-    if isinstance(value, bool):
-        raise ValueError("importance must be a number")
-    if isinstance(value, int):
-        if 0 <= value <= 10:
-            return value
-        raise ValueError(f"importance must be 0-10 or 0.0-1.0, got {value!r}")
-    try:
-        number = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"importance must be a number, got {value!r}") from exc
-    if 0.0 <= number <= 1.0:
-        return int(round(number * 10))
-    if 0.0 <= number <= 10.0:
-        return int(round(number))
-    raise ValueError(f"importance must be 0-10 or 0.0-1.0, got {value!r}")
+    return _ops().normalize_importance(value)
 
 
 def _parse_valid_until(value: Any) -> float | None:
-    if value is None or value == "":
-        return None
-    if isinstance(value, bool):
-        raise ValueError("valid_until must be ISO-8601 or epoch seconds")
-    if isinstance(value, (int, float)):
-        return float(value)
-    text = str(value).strip()
-    if not text:
-        return None
-    try:
-        return float(text)
-    except ValueError:
-        pass
-    from datetime import UTC, datetime
-
-    iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
-    try:
-        if len(iso) == 10 and iso[4] == "-" and iso[7] == "-":
-            day = datetime.strptime(iso, "%Y-%m-%d").replace(tzinfo=UTC)
-            return day.replace(hour=23, minute=59, second=59).timestamp()
-        moment = datetime.fromisoformat(iso)
-    except ValueError as exc:
-        raise ValueError(f"valid_until must be ISO-8601 or epoch seconds, got {value!r}") from exc
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=UTC)
-    return moment.timestamp()
+    return _ops().parse_valid_until(value)
 
 
 def _normalize_kinds(value: Any) -> Any:
-    if isinstance(value, str):
-        return [part.strip() for part in value.split(",") if part.strip()] or None
-    return value
+    return _ops().normalize_kinds(value)
 
 
 def _is_raw_row(row: dict[str, Any]) -> bool:
@@ -710,24 +674,17 @@ class MnemosyneMemoryProvider(_MemoryProviderBase):
     def _capture_turn(
         self, text: Any, *, session_id: str, source: str = "sync_turn", importance: int = 5
     ) -> bool:
-        from mnemosyne_lite.redact import redact_capture_secrets
-
-        if not isinstance(text, str) or not text.strip() or self._should_filter(text):
-            return False
-        redacted = redact_capture_secrets(text)
-        if self._storage.find_sync_turn(redacted, DEFAULT_NAMESPACE) is not None:
-            return False
-        self._storage.remember(
-            redacted,
-            DEFAULT_NAMESPACE,
-            importance,
-            context="sync_turn",
-            kind="turn",
-            scope=self._default_scope,
+        result = _ops().capture_turn(
+            self._storage,
+            text,
+            namespace=DEFAULT_NAMESPACE,
             session_id=session_id,
+            scope=self._default_scope,
             source=source,
+            importance=importance,
+            ignore_patterns=self._ignore_patterns,
         )
-        return True
+        return result["status"] == "captured"
 
     def sync_turn(
         self,

@@ -21,7 +21,6 @@ import sqlite3
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[2]
 for _path in (ROOT / "src", ROOT / "integrations" / "hermes-provider"):
@@ -30,7 +29,6 @@ for _path in (ROOT / "src", ROOT / "integrations" / "hermes-provider"):
 
 BACKUP_PREFIX = "mnemosyne-"
 DEFAULT_KEEP = 14
-SQLITE_HEADER = b"SQLite format 3\x00"
 
 
 class ConfigError(RuntimeError):
@@ -66,29 +64,16 @@ def resolve_db_path(explicit: str | None, home: Path) -> Path:
         raise ConfigError(str(exc)) from exc
 
 
-def ro_uri(path: Path) -> str:
-    resolved = path.resolve().as_posix()
-    if not resolved.startswith("/"):
-        resolved = "/" + resolved
-    return f"file:{quote(resolved, safe='/:')}?mode=ro"
+def _ops():
+    from mnemosyne_lite import ops
 
-
-def connect_readonly(db: Path, timeout: float = 30.0) -> sqlite3.Connection:
-    if not db.exists():
-        raise FileNotFoundError(db)
-    return sqlite3.connect(ro_uri(db), uri=True, timeout=timeout)
+    return ops
 
 
 def inspect_store(db: Path):
     from mnemosyne_lite import state
 
     return state.inspect(str(db))
-
-
-def check_integrity(con: sqlite3.Connection, pragma: str = "integrity_check") -> tuple[bool, str]:
-    row = con.execute(f"PRAGMA {pragma}").fetchone()
-    result = row[0] if row else "no result"
-    return result == "ok", str(result)
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
@@ -102,11 +87,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         warn(report.detail)
         return 1
     try:
-        con = connect_readonly(db)
-        try:
-            ok, result = check_integrity(con, "integrity_check")
-        finally:
-            con.close()
+        ok, result = _ops().check_integrity(str(db), pragma="integrity_check")
     except sqlite3.Error as exc:
         warn(f"verify FAILED: {db}: {exc}")
         return 1
@@ -129,12 +110,12 @@ def cmd_report(args: argparse.Namespace) -> int:
         warn(report.detail)
         return 1
     try:
-        con = connect_readonly(db)
+        con = _ops().open_readonly_sqlite(str(db))
         try:
             rows = int(con.execute("SELECT COUNT(*) FROM memories").fetchone()[0])
-            ok, result = check_integrity(con, "quick_check")
         finally:
             con.close()
+        ok, result = _ops().check_integrity(str(db), pragma="quick_check")
     except sqlite3.Error as exc:
         warn(f"report FAILED: {db}: {exc}")
         return 1
@@ -149,34 +130,6 @@ def cmd_report(args: argparse.Namespace) -> int:
         f"rows={rows} size={size}B wal={wal}B integrity=ok"
     )
     return 0
-
-
-def _is_complete_snapshot(path: Path) -> bool:
-    try:
-        if path.is_symlink() or not path.is_file():
-            return False
-        size = path.stat().st_size
-        if size < 512:
-            return False
-        for suffix in ("-wal", "-journal"):
-            sidecar = Path(f"{path}{suffix}")
-            if sidecar.exists() and sidecar.stat().st_size > 0:
-                return False
-        with path.open("rb") as handle:
-            header = handle.read(100)
-    except OSError:
-        return False
-    if len(header) < 100 or not header.startswith(SQLITE_HEADER):
-        return False
-    page_size = int.from_bytes(header[16:18], "big")
-    if page_size == 1:
-        page_size = 65536
-    page_count = int.from_bytes(header[28:32], "big")
-    if page_size < 512 or page_size & (page_size - 1) or page_count == 0:
-        return False
-    if header[24:28] != header[92:96]:
-        return False
-    return size == page_count * page_size
 
 
 def _reserve_snapshot(target_dir: Path, stamp: str) -> Path:
@@ -195,14 +148,15 @@ def _reserve_snapshot(target_dir: Path, stamp: str) -> Path:
 def _prune(target_dir: Path, keep: int) -> list[Path]:
     if keep <= 0:
         return []
+    ops = _ops()
     owned = sorted(
-        (p for p in target_dir.glob(f"{BACKUP_PREFIX}*.db") if _is_complete_snapshot(p)),
+        (p for p in target_dir.glob(f"{BACKUP_PREFIX}*.db") if ops.verify_snapshot_file(str(p))),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
     removed = []
     for path in owned[keep:]:
-        if not _is_complete_snapshot(path):
+        if not ops.verify_snapshot_file(str(path)):
             continue
         path.unlink(missing_ok=True)
         removed.append(path)
@@ -228,29 +182,12 @@ def cmd_backup(args: argparse.Namespace) -> int:
     partial = target_dir / f".{BACKUP_PREFIX}{stamp}.{os.getpid()}.partial"
     partial.unlink(missing_ok=True)
     try:
-        src = connect_readonly(db)
-        try:
-            dst = sqlite3.connect(partial)
-            try:
-                src.backup(dst)
-                dst.execute("PRAGMA journal_mode=DELETE")
-            finally:
-                dst.close()
-        finally:
-            src.close()
-        con = connect_readonly(partial)
-        try:
-            ok, result = check_integrity(con, "quick_check")
-        finally:
-            con.close()
-        if not ok:
-            warn(f"backup FAILED: snapshot quick_check returned {result}")
-            return 1
+        _ops().backup_store(str(db), str(partial), verify=True)
         with contextlib.suppress(OSError):
             os.chmod(partial, 0o600)
         final = _reserve_snapshot(target_dir, stamp)
         os.replace(partial, final)
-    except (sqlite3.Error, OSError) as exc:
+    except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
         warn(f"backup FAILED: {exc}")
         return 1
     finally:

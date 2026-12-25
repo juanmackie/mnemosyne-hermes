@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
 import sys
 
 TYPE_CHECKING = False
@@ -125,33 +124,11 @@ def _resolved_db_path(args: Any) -> str:
     )
 
 
-def _db_writable(db_path: str) -> tuple[bool, str]:
-    """Check writability without creating anything; walks up to an existing ancestor."""
-    if not db_path:
-        return False, "DB path could not be resolved"
-    path = os.path.expanduser(str(db_path))
-    try:
-        if os.path.exists(path):
-            if os.path.isdir(path):
-                return False, f"{path} is a directory, not a SQLite file"
-            return os.access(path, os.W_OK), f"{path} (existing file)"
-        parent = os.path.dirname(os.path.abspath(path)) or os.path.sep
-        ancestor = parent
-        while not os.path.exists(ancestor):
-            next_parent = os.path.dirname(ancestor)
-            if next_parent == ancestor:
-                break
-            ancestor = next_parent
-        if not os.path.exists(ancestor):
-            return False, f"{path} (no existing ancestor directory)"
-        if not os.path.isdir(ancestor):
-            return False, f"{path} (nearest existing ancestor {ancestor} is not a directory)"
-        writable = os.access(ancestor, os.W_OK)
-        if ancestor == parent:
-            return writable, f"{path} (parent directory {parent} writable; not created yet)"
-        return writable, f"{path} (will be created; nearest existing ancestor {ancestor})"
-    except (OSError, ValueError) as exc:
-        return False, f"{path} (not writable: {exc})"
+def _ops() -> Any:
+    _config.ensure_lite_importable()
+    from mnemosyne_lite import ops
+
+    return ops
 
 
 def cmd_doctor(args: Any) -> int:
@@ -163,7 +140,7 @@ def cmd_doctor(args: Any) -> int:
     report = inspect_store(db_path)
     state_name = report.state.value
     exit_code = DOCTOR_EXIT_CODES.get(state_name, 2)
-    writable, writable_detail = _db_writable(db_path)
+    writable, writable_detail = _ops().check_db_writable(db_path)
     if not writable:
         exit_code = 2
     provider_package = os.path.dirname(os.path.abspath(__file__))
@@ -197,23 +174,7 @@ def cmd_doctor(args: Any) -> int:
 
 
 def _open_storage(db_path: str) -> Any:
-    _config.ensure_lite_importable()
-    from mnemosyne_lite.state import StoreState
-    from mnemosyne_lite.state import inspect as inspect_store
-    from mnemosyne_lite.storage import PythonMemoryStorage, StorageError
-
-    report = inspect_store(db_path)
-    if report.state is StoreState.MISSING:
-        raise StorageError(f"no Mnemosyne database at {db_path} (nothing was created)")
-    if report.state in (
-        StoreState.NEWER,
-        StoreState.UNRECOGNISED,
-        StoreState.FOREIGN,
-        StoreState.NOT_SQLITE,
-        StoreState.LOCKED,
-    ):
-        raise StorageError(report.detail)
-    return PythonMemoryStorage(db_path)
+    return _ops().open_existing(db_path)
 
 
 def cmd_stats(args: Any) -> int:
@@ -242,24 +203,7 @@ def cmd_stats(args: Any) -> int:
 
 
 def _render_rows(rows: list[dict[str, Any]]) -> str:
-    if not rows:
-        return "No memories found."
-    columns = ("id", "importance", "kind", "scope", "content")
-    headers = [column.upper() for column in columns]
-    values = [
-        [
-            " ".join(str(row.get(c) if row.get(c) not in (None, "") else "-").split())
-            for c in columns
-        ]
-        for row in rows
-    ]
-    widths = [max(len(headers[i]), *(len(row[i]) for row in values)) for i in range(5)]
-    lines = [
-        "  ".join(headers[i].ljust(widths[i]) for i in range(5)),
-        "  ".join("-" * widths[i] for i in range(5)),
-    ]
-    lines.extend("  ".join(row[i].ljust(widths[i]) for i in range(5)) for row in values)
-    return "\n".join(lines)
+    return _ops().format_rows_table(rows, columns=("id", "importance", "kind", "scope", "content"))
 
 
 def cmd_recall(args: Any) -> int:
@@ -355,28 +299,7 @@ def cmd_backup(args: Any) -> int:
     if not os.path.isdir(parent):
         print(f"mnemosyne: output directory does not exist: {parent}", file=sys.stderr)
         return 1
-    import pathlib
-
-    source_uri = pathlib.Path(db_path).expanduser().resolve().as_uri() + "?mode=ro"
-    source = sqlite3.connect(source_uri, uri=True)
-    try:
-        target = sqlite3.connect(destination)
-        try:
-            source.backup(target)
-        finally:
-            target.close()
-    finally:
-        source.close()
-    print(
-        json.dumps(
-            {
-                "ok": True,
-                "source": db_path,
-                "backup": destination,
-                "bytes": os.path.getsize(destination),
-            }
-        )
-    )
+    print(json.dumps(_ops().backup_store(db_path, destination, verify=True)))
     return 0
 
 
