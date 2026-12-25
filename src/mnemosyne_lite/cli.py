@@ -13,12 +13,15 @@ import os
 import sys
 import time
 
-from . import __version__  # one version source; never importlib.metadata("mnemosyne")
+from . import (
+    __version__,  # one version source; never importlib.metadata("mnemosyne")
+    ops,
+)
 from .db_path import DEFAULT_DB, resolve_db_path  # (that name is the engine's distribution)
 from .schema import SCHEMA_VERSION
 from .state import StoreState
 from .state import inspect as inspect_store
-from .storage import PythonMemoryStorage, StorageError
+from .storage import PythonMemoryStorage, StorageError, StorageSchemaError
 
 # Commands that may create a store. Every other command must NOT fabricate an
 # empty database at a mistyped path and then report "0 memories".
@@ -27,7 +30,9 @@ CREATING_COMMANDS = {"init", "remember"}
 
 def _storage(args):
     db_path = _resolve_existing_db(args)
-    return PythonMemoryStorage(db_path)
+    if getattr(args, "command", None) in CREATING_COMMANDS:
+        return PythonMemoryStorage(db_path)
+    return ops.open_existing(db_path)
 
 
 def _resolve_existing_db(args):
@@ -80,26 +85,7 @@ def _emit_rows(args, rows):
     if getattr(args, "format", "text") == "json":
         print(json.dumps(rows, default=str))
         return
-    if not rows:
-        print("No memories found.")
-        return
-
-    columns = list(rows[0])
-    labels = [column.replace("_", " ").upper() for column in columns]
-    values = [
-        [
-            str(row.get(column) if row.get(column) not in (None, "") else "-")
-            .replace("\n", " ")
-            .replace("\t", " ")
-            for column in columns
-        ]
-        for row in rows
-    ]
-    widths = [max(len(label), max(len(row[i]) for row in values)) for i, label in enumerate(labels)]
-    print("  ".join(label.ljust(width) for label, width in zip(labels, widths, strict=True)))
-    print("  ".join("-" * width for width in widths))
-    for row in values:
-        print("  ".join(value.ljust(width) for value, width in zip(row, widths, strict=True)))
+    print(ops.format_rows_table(rows))
 
 
 def cmd_init(args):
@@ -226,18 +212,12 @@ def cmd_backup(args):
         return 1
     dest = args.output or (db_path + f".backup.{int(time.time())}")
     try:
-        import sqlite3
-
-        src = sqlite3.connect(db_path)
-        dst = sqlite3.connect(dest)
-        src.backup(dst)
-        dst.close()
-        src.close()
-        _emit_value(args, {"ok": True, "backup": dest, "source": db_path})
-        return 0
+        result = ops.backup_store(db_path, dest, verify=True)
     except Exception as e:
         print(f"ERROR: backup failed: {e}", file=sys.stderr)
         return 1
+    _emit_value(args, {"ok": True, "backup": result["backup"], "source": result["source"]})
+    return 0
 
 
 def cmd_mcp(args):
@@ -252,39 +232,6 @@ def cmd_mcp(args):
 
 # PRAGMA synchronous returns an int.
 SYNCHRONOUS_NAMES = {0: "OFF", 1: "NORMAL", 2: "FULL", 3: "EXTRA"}
-
-
-def _install_staged_database(staged: str, dest: str) -> None:
-    """Install a validated stage while preserving SQLite live-connection semantics."""
-    import sqlite3
-
-    if not os.path.exists(dest):
-        os.replace(staged, dest)
-        return
-    src = sqlite3.connect(staged)
-    dst = sqlite3.connect(dest)
-    try:
-        target_page_size = dst.execute("PRAGMA page_size").fetchone()[0]
-        if src.execute("PRAGMA page_size").fetchone()[0] != target_page_size:
-            # SQLite cannot change the page size of a WAL destination. Convert
-            # the disposable stage and rebuild rowid-dependent indexes.
-            src.execute("PRAGMA journal_mode=DELETE")
-            src.execute(f"PRAGMA page_size={target_page_size}")
-            src.execute("VACUUM")
-            src.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
-            from .schema import RECALL_KEYS_COLUMN_LIST
-
-            src.execute("DELETE FROM recall_keys")
-            src.execute(
-                f"INSERT INTO recall_keys ({RECALL_KEYS_COLUMN_LIST}) "
-                f"SELECT {RECALL_KEYS_COLUMN_LIST} FROM memories"
-            )
-            src.commit()
-        # The backup API coordinates replacement with active SQLite connections.
-        src.backup(dst)
-    finally:
-        dst.close()
-        src.close()
 
 
 def cmd_restore(args):
@@ -330,72 +277,20 @@ def cmd_restore(args):
             print("Cancelled; nothing changed.")
         return 1
 
-    import gzip
-    import sqlite3
-
-    safety_backup = None
-    if os.path.exists(dest):
-        safety_backup = f"{dest}.pre-restore.{int(time.time())}"
-        try:
-            src = sqlite3.connect(dest)
-            dst = sqlite3.connect(safety_backup)
-            try:
-                src.backup(dst)
-            finally:
-                dst.close()
-                src.close()
-        except Exception as e:
-            print(f"ERROR: could not write the safety backup {safety_backup}: {e}", file=sys.stderr)
-            return 1
-        if getattr(args, "format", "text") != "json":
-            print(f"Safety backup: {safety_backup}")
-
-    staged = f"{dest}.restore-tmp.{os.getpid()}"
     try:
-        with open(backup_path, "rb") as fh:
-            gzipped = fh.read(2) == b"\x1f\x8b"
-        if gzipped or backup_path.endswith(".gz"):
-            with gzip.open(backup_path, "rt", encoding="utf-8", errors="replace") as fh:
-                sql = fh.read()
-            conn = sqlite3.connect(staged)
-            try:
-                # A `sqlite3 .dump` file carries BEGIN/COMMIT, so the script is
-                # applied atomically; a truncated dump rolls back.
-                conn.executescript(sql)
-                conn.commit()
-            finally:
-                conn.close()
-        else:
-            # mode=ro: validating must not rewrite the backup itself.
-            src = sqlite3.connect(f"file:{backup_path}?mode=ro", uri=True)
-            dst = sqlite3.connect(staged)
-            try:
-                src.backup(dst)
-            finally:
-                dst.close()
-                src.close()
-
-        # Proves the staged file is a store this project can open: a foreign or
-        # truncated source is refused here, before the destination is touched.
-        # Older stores still get their required pre-upgrade backup. Name it
-        # after the permanent destination so it survives as a useful backup,
-        # rather than an orphan named after the temporary staging file.
-        PythonMemoryStorage(staged, migration_backup_base=dest).close()
-        _install_staged_database(staged, dest)
-    except StorageError as e:
+        result = ops.restore_store(backup_path, dest, create_safety_backup=True)
+    except StorageSchemaError as e:
         print(f"ERROR: {backup_path} is not a Mnemosyne store: {e}", file=sys.stderr)
+        return 1
+    except StorageError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
         return 1
     except Exception as e:
         print(f"ERROR: restore failed: {e}", file=sys.stderr)
         return 1
-    finally:
-        # Best effort: a leftover staged file is not worth failing the restore
-        # for, and the next run reuses the same name only after this process
-        # exits (the name carries the pid).
-        try:  # noqa: SIM105 - avoid importing contextlib on cold startup
-            os.remove(staged)
-        except OSError:
-            pass
+    safety_backup = result["safety_backup"]
+    if safety_backup and getattr(args, "format", "text") != "json":
+        print(f"Safety backup: {safety_backup}")
     if getattr(args, "format", "text") == "json":
         _emit_value(
             args,

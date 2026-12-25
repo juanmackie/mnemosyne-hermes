@@ -1,11 +1,11 @@
 """Tools exposed by the standalone lite MCP server (backed by the unified v4 core)."""
 
+from . import ops
 from .plan import fallback_terms
-from .redact import redact_capture_secrets
 from .storage import PythonMemoryStorage
 from .tooltable import ALIASES, TOOL_BY_NAME, schemas
 
-SKIP_CONTEXTS = {"cron", "flush", "subagent", "background", "skill_loop"}
+SKIP_CONTEXTS = set(ops.DEFAULT_SKIP_CONTEXTS)
 
 
 def tool_schemas():
@@ -39,57 +39,17 @@ def _remember(storage, args, namespace):
     return {"ok": True, "results": [result], "count": 1, "namespace": namespace}
 
 
-def _skip(reason, detail=None):
-    """A capture that policy declined, with the rule that declined it.
-
-    `status` stays "skipped" (the contract existing clients match on); `reason`
-    names which rule fired, so an agent can tell a deterministic policy skip
-    (never retry) from a transient failure (it would not see this shape).
-    """
-    payload = {"ok": True, "synced": False, "status": "skipped", "reason": reason}
-    if detail is not None:
-        payload["detail"] = detail
-    return payload
-
-
 def _sync_turn(storage, args, namespace):
-    text = args["user_text"]
-    # Checked in this order and reported one at a time: a turn with two skip
-    # causes always reports the first, so the answer is stable across runs.
-    context = args.get("execution_context")
-    if context in SKIP_CONTEXTS:
-        return _skip("execution_context", context)
-    speaker = args.get("speaker", "user")
-    if speaker != "user":
-        return _skip("speaker", speaker)
-    # "mnemosyne-rust" was the retired Rust policy owner; accepting it would let
-    # a client that no longer exists capture turns here.
-    owner = args.get("policy_owner", "mnemosyne")
-    if owner not in ("", "mnemosyne"):
-        return _skip("policy_owner", owner)
-    if not text.strip():
-        return _skip("blank_text")
-    # A retried turn must not become a second memory. The stored row holds the
-    # redacted text, so the comparison runs in that form; the same turn written
-    # to another namespace is a different row, as it was before.
-    existing = storage.find_sync_turn(redact_capture_secrets(text), namespace)
-    if existing is not None:
-        return {
-            "ok": True,
-            "synced": False,
-            "status": "duplicate",
-            "source_memory_id": existing,
-        }
-    result = storage.remember(
-        text,
-        namespace,
-        5,
-        context="sync_turn",
-        kind="turn",
+    return ops.capture_turn(
+        storage,
+        args["user_text"],
+        namespace=namespace,
         session_id=args.get("session_id", ""),
-        source="sync_turn",
+        execution_context=args.get("execution_context"),
+        skip_contexts=SKIP_CONTEXTS,
+        speaker=args.get("speaker", "user"),
+        policy_owner=args.get("policy_owner", "mnemosyne"),
     )
-    return {"ok": True, "synced": True, "status": "captured", "source_memory_id": result["id"]}
 
 
 def _search(storage, args, namespace, *, prefetch):

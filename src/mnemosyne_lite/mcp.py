@@ -1,11 +1,10 @@
 """Newline-delimited MCP stdio server for the implemented memory tools."""
 
 import json
-import os
 import sys
 
-from . import __version__
-from .storage import PythonMemoryStorage, StorageError
+from . import __version__, ops
+from .storage import PythonMemoryStorage
 from .tools import call_tool, tool_schemas
 
 
@@ -40,12 +39,7 @@ def serve(db_path, stdin=None, stdout=None):
     mutated); run `mnemosyne-lite init` to create a new store deliberately.
     """
     stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
-    if not os.path.exists(db_path):
-        raise StorageError(
-            f"no Mnemosyne database at {db_path} (nothing was created). "
-            "Run 'mnemosyne-lite init' first, or point --db-path at an existing store."
-        )
-    storage = PythonMemoryStorage(db_path)
+    storage = ops.open_existing(db_path)
     try:
         for line in stdin:
             request = None
