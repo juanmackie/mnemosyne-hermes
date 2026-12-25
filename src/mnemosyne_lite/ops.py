@@ -79,6 +79,18 @@ def _missing_store_message(path: str) -> str:
     )
 
 
+def _raise_if_blocked(report: Any) -> None:
+    from . import state
+    from .storage import StorageError, StorageSchemaError
+
+    if report.state is state.StoreState.MISSING:
+        raise StorageError(_missing_store_message(report.path))
+    if report.severity is state.Severity.BLOCKED:
+        if report.state is state.StoreState.LOCKED:
+            raise StorageError(report.detail)
+        raise StorageSchemaError(report.detail)
+
+
 def open_existing(db_path: str) -> PythonMemoryStorage:
     """Open an existing store for use without fabricating one.
 
@@ -86,14 +98,10 @@ def open_existing(db_path: str) -> PythonMemoryStorage:
     before `PythonMemoryStorage` could create, migrate or rewrite anything.
     """
     from . import state
-    from .storage import PythonMemoryStorage, StorageError
+    from .storage import PythonMemoryStorage
 
     path = os.path.expanduser(str(db_path))
-    report = state.inspect(path)
-    if report.state is state.StoreState.MISSING:
-        raise StorageError(_missing_store_message(path))
-    if report.severity is state.Severity.BLOCKED:
-        raise StorageError(report.detail)
+    _raise_if_blocked(state.inspect(path))
     return PythonMemoryStorage(path)
 
 
@@ -197,11 +205,7 @@ def backup_store(db_path: str, destination: str, *, verify: bool = True) -> dict
 
     source_path = os.path.expanduser(str(db_path))
     destination_path = os.path.expanduser(str(destination))
-    report = state.inspect(source_path)
-    if report.state is state.StoreState.MISSING:
-        raise StorageError(_missing_store_message(source_path))
-    if report.severity is state.Severity.BLOCKED:
-        raise StorageError(report.detail)
+    _raise_if_blocked(state.inspect(source_path))
     if os.path.abspath(destination_path) == os.path.abspath(source_path):
         raise ValueError("backup destination must differ from the database path")
     parent = os.path.dirname(os.path.abspath(destination_path)) or os.path.sep

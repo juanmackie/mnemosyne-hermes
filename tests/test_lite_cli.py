@@ -342,8 +342,10 @@ def test_failed_restore_v2_backup_leaves_destination_and_no_staging_files():
             conn.executescript((ROOT / "tests/fixtures/lite-v2.sql").read_text(encoding="utf-8"))
         assert _run(["--db-path", str(dest), "remember", "--content", "original"])[0] == 0
         before = dest.read_bytes()
+        from mnemosyne_lite import ops as OPS
+
         with mock.patch.object(
-            CLI, "_install_staged_database", side_effect=OSError("install refused")
+            OPS, "_install_staged_database", side_effect=OSError("install refused")
         ):
             code, _, err = _run(
                 ["--db-path", str(dest), "restore", "--backup", str(source), "--yes"]
