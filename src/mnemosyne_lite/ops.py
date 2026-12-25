@@ -85,9 +85,7 @@ def _raise_if_blocked(report: Any) -> None:
 
     if report.state is state.StoreState.MISSING:
         raise StorageError(_missing_store_message(report.path))
-    if report.severity is state.Severity.BLOCKED:
-        if report.state is state.StoreState.LOCKED:
-            raise StorageError(report.detail)
+    if report.severity is state.Severity.BLOCKED and report.state is not state.StoreState.LOCKED:
         raise StorageSchemaError(report.detail)
 
 
@@ -211,11 +209,11 @@ def backup_store(db_path: str, destination: str, *, verify: bool = True) -> dict
     parent = os.path.dirname(os.path.abspath(destination_path)) or os.path.sep
     if not os.path.isdir(parent):
         raise FileNotFoundError(f"backup directory does not exist: {parent}")
-    existing_destination = os.path.exists(destination_path)
+    staged = f"{destination_path}.backup-tmp.{os.getpid()}"
     try:
         source = open_readonly_sqlite(source_path)
         try:
-            target = sqlite3.connect(destination_path)
+            target = sqlite3.connect(staged)
             try:
                 source.backup(target)
                 # Snapshots are standalone files: leave no -wal/-shm beside
@@ -225,27 +223,26 @@ def backup_store(db_path: str, destination: str, *, verify: bool = True) -> dict
                 target.close()
         finally:
             source.close()
-    except Exception:
-        if not existing_destination:
-            _remove_quietly(destination_path)
-        raise
-    if verify:
-        ok = False
-        detail = ""
-        try:
-            if not verify_snapshot_file(destination_path):
-                detail = "snapshot header/size verification failed"
-            else:
-                integrity_ok, result = check_integrity(destination_path, pragma="quick_check")
-                if integrity_ok:
-                    ok = True
+        if verify:
+            ok = False
+            detail = ""
+            try:
+                if not verify_snapshot_file(staged):
+                    detail = "snapshot header/size verification failed"
                 else:
-                    detail = f"quick_check returned {result}"
-        except Exception as exc:
-            detail = str(exc)
-        if not ok:
-            _remove_quietly(destination_path)
-            raise StorageError(f"backup verification failed for {destination_path}: {detail}")
+                    integrity_ok, result = check_integrity(staged, pragma="quick_check")
+                    if integrity_ok:
+                        ok = True
+                    else:
+                        detail = f"quick_check returned {result}"
+            except Exception as exc:
+                detail = str(exc)
+            if not ok:
+                raise StorageError(f"backup verification failed for {destination_path}: {detail}")
+        os.replace(staged, destination_path)
+    finally:
+        for leftover in (staged, staged + "-wal", staged + "-shm", staged + "-journal"):
+            _remove_quietly(leftover)
     return {
         "ok": True,
         "source": source_path,
@@ -308,6 +305,8 @@ def restore_store(
     dest_path = os.path.expanduser(str(dest))
     if not os.path.exists(backup_file):
         raise FileNotFoundError(backup_file)
+    if os.path.abspath(backup_file) == os.path.abspath(dest_path):
+        raise ValueError("restore source must differ from the destination path")
     if os.path.exists(dest_path):
         PythonMemoryStorage.validate_existing_file(dest_path)
     dest_dir = os.path.dirname(dest_path)
@@ -315,53 +314,56 @@ def restore_store(
         os.makedirs(dest_dir, exist_ok=True)
 
     safety_backup: str | None = None
-    if create_safety_backup and os.path.exists(dest_path):
-        safety_backup = f"{dest_path}.pre-restore.{int(time.time())}"
-        try:
-            source = open_readonly_sqlite(dest_path)
-            try:
-                target = sqlite3.connect(safety_backup)
-                try:
-                    source.backup(target)
-                finally:
-                    target.close()
-            finally:
-                source.close()
-        except Exception as exc:
-            raise StorageError(f"could not write the safety backup {safety_backup}: {exc}") from exc
-
     staged = f"{dest_path}.restore-tmp.{os.getpid()}"
     try:
         with open(backup_file, "rb") as handle:
             gzipped = handle.read(2) == b"\x1f\x8b"
-        if gzipped or backup_file.endswith(".gz"):
-            with gzip.open(backup_file, "rt", encoding="utf-8", errors="replace") as handle:
-                sql = handle.read()
-            conn = sqlite3.connect(staged)
-            try:
-                # A `sqlite3 .dump` file carries BEGIN/COMMIT, so the script is
-                # applied atomically; a truncated dump rolls back.
-                conn.executescript(sql)
-                conn.commit()
-            finally:
-                conn.close()
-        else:
-            # mode=ro: validating must not rewrite the backup itself.
-            source = open_readonly_sqlite(backup_file)
-            try:
-                target = sqlite3.connect(staged)
+        try:
+            if gzipped or backup_file.endswith(".gz"):
+                with gzip.open(backup_file, "rt", encoding="utf-8", errors="replace") as handle:
+                    sql = handle.read()
+                conn = sqlite3.connect(staged)
                 try:
-                    source.backup(target)
+                    # A `sqlite3 .dump` file carries BEGIN/COMMIT, so the script is
+                    # applied atomically; a truncated dump rolls back.
+                    conn.executescript(sql)
+                    conn.commit()
                 finally:
-                    target.close()
-            finally:
-                source.close()
+                    conn.close()
+            else:
+                # mode=ro: validating must not rewrite the backup itself.
+                source = open_readonly_sqlite(backup_file)
+                try:
+                    target = sqlite3.connect(staged)
+                    try:
+                        source.backup(target)
+                    finally:
+                        target.close()
+                finally:
+                    source.close()
+        except (sqlite3.Error, gzip.BadGzipFile, EOFError, OSError) as exc:
+            raise StorageError(f"{backup_file} is not a valid Mnemosyne backup: {exc}") from exc
         # Proves the staged file is a store this project can open: a foreign or
-        # truncated source is refused here, before the destination is touched.
-        # Older stores still get their required pre-upgrade backup. Name it
-        # after the permanent destination so it survives as a useful backup,
-        # rather than an orphan named after the temporary staging file.
+        # truncated source is refused here, before the destination or safety
+        # backup is touched. Older stores still get their required pre-upgrade
+        # backup named after the permanent destination.
         PythonMemoryStorage(staged, migration_backup_base=dest_path).close()
+        if create_safety_backup and os.path.exists(dest_path):
+            safety_backup = f"{dest_path}.pre-restore.{int(time.time())}"
+            try:
+                source = open_readonly_sqlite(dest_path)
+                try:
+                    target = sqlite3.connect(safety_backup)
+                    try:
+                        source.backup(target)
+                    finally:
+                        target.close()
+                finally:
+                    source.close()
+            except Exception as exc:
+                raise StorageError(
+                    f"could not write the safety backup {safety_backup}: {exc}"
+                ) from exc
         _install_staged_database(staged, dest_path)
     finally:
         for leftover in (staged, staged + "-wal", staged + "-shm", staged + "-journal"):
@@ -542,6 +544,7 @@ def format_rows_table(
     values = [
         [
             str(row.get(column) if row.get(column) not in (None, "") else "-")
+            .replace("\r", " ")
             .replace("\n", " ")
             .replace("\t", " ")
             for column in column_list

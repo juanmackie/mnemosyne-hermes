@@ -715,3 +715,78 @@ def test_format_rows_table_infers_columns_and_normalizes_headers_and_values() ->
     falsy = ops.format_rows_table([{"zero": 0, "flag": False, "empty": ""}])
     assert "0" in falsy and "False" in falsy
     assert "-" in falsy.splitlines()[2]
+
+    cr = ops.format_rows_table([{"content": "line1\roverwrite"}])
+    assert "\r" not in cr and "line1 overwrite" in cr
+
+
+def test_backup_store_preserves_existing_destination_on_verify_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = tmp_path / "src.db"
+    dst = tmp_path / "existing.db"
+    _seed_store(src, "keep me")
+    dst.write_bytes(b"pre-existing destination bytes")
+
+    monkeypatch.setattr(ops, "verify_snapshot_file", lambda _p: False)
+    with pytest.raises(StorageError, match="backup verification failed"):
+        ops.backup_store(str(src), str(dst), verify=True)
+
+    assert dst.read_bytes() == b"pre-existing destination bytes"
+    assert not list(tmp_path.glob("existing.db.backup-tmp.*"))
+
+
+def test_open_existing_waits_through_transient_lock(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    db = tmp_path / "locked.db"
+    _seed_store(db, "locked memory")
+    locked = threading.Event()
+
+    def hold_lock() -> None:
+        conn = sqlite3.connect(str(db))
+        try:
+            conn.execute("BEGIN EXCLUSIVE")
+            locked.set()
+            time.sleep(0.5)
+        finally:
+            conn.rollback()
+            conn.close()
+
+    holder = threading.Thread(target=hold_lock)
+    holder.start()
+    try:
+        assert locked.wait(timeout=5.0)
+        store = ops.open_existing(str(db))
+        try:
+            assert store.count() == 1
+        finally:
+            store.close()
+    finally:
+        holder.join()
+
+
+def test_restore_store_refuses_same_path_and_corrupt_source_without_orphan_safety_backup(
+    tmp_path: Path,
+) -> None:
+    dest = tmp_path / "dest.db"
+    _seed_store(dest, "precious")
+    before = dest.read_bytes()
+
+    with pytest.raises(ValueError, match="differ"):
+        ops.restore_store(str(dest), str(dest))
+
+    corrupt = tmp_path / "corrupt.db"
+    corrupt.write_bytes(b"not a sqlite database at all")
+    with pytest.raises(StorageError, match="not a valid Mnemosyne backup"):
+        ops.restore_store(str(corrupt), str(dest), create_safety_backup=True)
+
+    bad_gz = tmp_path / "bad.sql.gz"
+    bad_gz.write_bytes(b"\x1f\x8bnot-actually-gzip")
+    with pytest.raises(StorageError, match="not a valid Mnemosyne backup"):
+        ops.restore_store(str(bad_gz), str(dest), create_safety_backup=True)
+
+    assert dest.read_bytes() == before
+    assert not list(tmp_path.glob("dest.db.pre-restore.*"))
+    assert not list(tmp_path.glob("dest.db.restore-tmp.*"))
