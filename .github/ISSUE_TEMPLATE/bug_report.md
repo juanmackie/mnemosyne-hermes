@@ -13,7 +13,7 @@ A clear and concise description of the bug.
 ## Environment
 
 - **Component**: [Hermes provider / lite CLI / lite MCP server]
-- **Version**: output of `hermes mnemosyne version` or `mnemosyne-lite --version`
+- **Version**: output of `mnemosyne-lite --version` (and the checkout commit if built from source)
 - **OS**: [e.g. macOS 14.0, Ubuntu 22.04, Windows 11]
 - **Python Version**: [e.g. 3.11.9]
 - **Hermes Version**: [output of `hermes --version`]
@@ -55,8 +55,8 @@ ls -l ~/.mnemosyne-lite/
 
 `mnemosyne-lite diagnostics` prints the resolved database path and counts even
 when the store is missing, which is usually enough to identify the problem.
-Both surfaces print single-line errors to stderr; there is no log level to raise
-and no API key involved in memory storage or search.
+The CLIs print single-line errors to stderr; there is no log level to raise and
+no API key involved in memory storage or search.
 
 ## MCP Integration (if applicable)
 

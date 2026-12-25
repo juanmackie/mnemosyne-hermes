@@ -76,9 +76,9 @@ Everything runs on one self-maintaining SQLite schema v4 database:
     query bypass (`previously`, `before`, `originally`, `used to`).
   - Zero DB writes during reads (per-thread buffered access accounting +
     `PRAGMA data_version` memoization + bounded WAL checkpoint & incremental FTS5 merge).
-- **Measured on this repo (`python bench/eval.py --target provider --gate --strict-v4`):**
-  - Cold provider import: **~3 ms** | `VmRSS`: **~18 MB** | Cold DB init: **~2.8 ms**
-  - Durable write: **~0.19 ms/row** | Recall SQL miss p50: **~0.37 ms** | Memo hit: **~0.015 ms** (core)
+- **Measured on this repo (`python3 bench/eval.py --target provider --gate --strict-v4`):**
+  - Cold provider import: **~2 ms** | `VmRSS`: **~21 MB** | Cold DB init: **~4 ms**
+  - Durable write: **~0.24 ms/row** | Recall SQL miss p50: **~0.47 ms** | Memo hit: **~0.15 ms** (core)
   - Quality gates: `answerable_recall=1.0`, `fabricated_abstention=1.0`,
     `expired_served=0`, `correction_priority=1.0`, `secrets_stored=0`.
 

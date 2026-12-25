@@ -2,14 +2,17 @@
 
 This directory holds the unified benchmark and quality gate (`eval.py`) plus the
 low-level recall microbenchmark (`measure.sh`). Both require only Python 3.11+
-stdlib — no external engine, no Hermes install, no network.
+stdlib — no Hermes install, no network.
 
-## `eval.py` — Unified Latency, Memory & Quality Gate (~1.4 s)
+## `eval.py` — Unified Latency, Memory & Quality Gate
 
 ```bash
-PYTHONPATH=src python3 bench/eval.py --target lite --gate --strict-v4
-PYTHONPATH=src:integrations/hermes-provider python3 bench/eval.py --target provider --gate --strict-v4
+python3 bench/eval.py --target lite --gate --strict-v4
+python3 bench/eval.py --target provider --gate --strict-v4
 ```
+
+`eval.py` adds the checkout's `src/` and `integrations/hermes-provider/` to
+`sys.path` itself; no `PYTHONPATH` is needed.
 
 Measures in one deterministic run:
 - Cold import p50 (fresh subprocesses) and `VmRSS` (`/proc/self/status`)

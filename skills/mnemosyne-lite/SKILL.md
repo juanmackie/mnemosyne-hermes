@@ -52,7 +52,8 @@ mnemosyne-lite describe
 ```
 
 `init` and `remember` may create the store. Every other command refuses
-a missing path instead of fabricating an empty database. A foreign file
+a missing store path instead of fabricating an empty database (`restore`
+can install a new `--db-path` from an explicit backup). A foreign file
 is refused byte-identically: a mistyped `--db-path` never becomes an
 empty store that reports "0 memories".
 
@@ -89,8 +90,8 @@ cause, so a later search groups the attempts instead of splitting them.
 
 ## MCP
 
-The stdio server speaks newline-delimited JSON-RPC 2.0 on stdin/stdout,
-logs on stderr. Four tools: `mnemosyne_memory_search`,
+The stdio server speaks newline-delimited JSON-RPC 2.0 on stdin/stdout.
+Four tools: `mnemosyne_memory_search`,
 `mnemosyne_memory_remember`, `mnemosyne_prefetch`, `mnemosyne_sync_turn`
 (`mnemosyne.recall` / `mnemosyne.remember` are accepted as aliases).
 `tools/list` descriptions carry a one-line store summary; `search` and

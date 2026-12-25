@@ -1,16 +1,15 @@
 # Examples
 
-Small, runnable examples for the lite surface (`mnemosyne-lite`). They assume
-the lite package is installed in its own virtualenv:
+Small, runnable examples for the lite surface (`mnemosyne-lite`). Install the
+package in the environment where you run them (`./install.sh` installs it
+editable into the Hermes venv together with the provider):
 
 ```bash
 pip install -e .
 mnemosyne-lite init          # creates ~/.mnemosyne-lite/mnemosyne.db
 ```
 
-Do **not** install it into a Hermes venv: the engine (`mnemosyne-memory`) owns
-the `mnemosyne` distribution name, import package and console script, and the
-two must not merge. See [../README.md](../README.md).
+See [../README.md](../README.md).
 
 ```text
 examples/
@@ -36,10 +35,9 @@ Each script takes optional arguments and prints what it is doing. They all read
 
 ## `hermes/`
 
-`HERMES.md` is an example of the convention file a Hermes agent reads to decide
-which namespace a memory belongs in. `mcp-config.json` is the MCP client entry
-for the lite server — copy it into your client's MCP settings and replace the
-absolute paths.
+`HERMES.md` is an example memory-workspace convention file for choosing scopes
+and namespaces. `mcp-config.json` is the MCP client entry for the lite server —
+copy it into your client's MCP settings and replace the absolute paths.
 
 The lite MCP server exposes `mnemosyne_memory_search`,
 `mnemosyne_memory_remember`, `mnemosyne_prefetch` and `mnemosyne_sync_turn`.

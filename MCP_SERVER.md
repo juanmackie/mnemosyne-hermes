@@ -134,12 +134,12 @@ Otherwise it stores the text and returns `status: "captured"` with
 `source_memory_id`. Repeating the same text in the same namespace returns
 `status: "duplicate"` with the original `source_memory_id` and writes nothing.
 
-Namespaces default to `default`. `agent:hermes` is accepted but is the Hermes
-provider's namespace, not this server's default.
+Namespaces default to `default`. The Hermes provider also uses `default`.
 
 Aliases: the tool name has its first `.` rewritten to `_`, so `mnemosyne.recall`
 maps to `mnemosyne_memory_search` and `mnemosyne.remember` maps to
-`mnemosyne_memory_remember`. Any other name is an error.
+`mnemosyne_memory_remember`; `mnemosyne_recall` and `mnemosyne_remember` are
+also accepted. Any other name is an error.
 
 ## Errors
 

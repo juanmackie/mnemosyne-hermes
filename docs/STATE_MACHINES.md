@@ -1,14 +1,10 @@
-# State machines investigation
+# State machines
 
-This report inventories the principal state machines and confirmed reachable
-failures in the repository. The engine is external; its internal state machine
-and every process-crash interleaving have not been audited.
-
-Two of these machines are declared in code, not only described here: the lite
-store's lifecycle (`src/mnemosyne_lite/state.py`, enforced by
-`tests/test_lite_state.py`) and the lite turn capture (`sync_turn`'s `status` and
-`reason`). The rest are real behaviour that still has no single named table; the
-observability map below says how to see each one without reading the source.
+This report inventories the state machines in this repository. Two are declared
+in code: the lite store's lifecycle (`src/mnemosyne_lite/state.py`, enforced by
+`tests/test_lite_state.py`) and turn capture (`ops.capture_turn`'s `status` and
+`reason`). The rest are behaviour spread across storage, the MCP server, the
+native provider, the installers, the updater and the maintenance script.
 
 ## Observing a machine
 
@@ -17,14 +13,12 @@ observability map below says how to see each one without reading the source.
 | Lite store state | `mnemosyne-lite doctor --format json` |
 | Lite store internals | `mnemosyne-lite diagnostics --format json` |
 | Lite WAL drain | the same diagnostics (`wal` flag); the drain itself has no report — see below |
-| Lite turn capture | the `mnemosyne_sync_turn` result: `status` + `reason` |
+| Lite turn capture | `mnemosyne_sync_turn` result: `status` + `reason` |
 | Lite MCP server | the JSON-RPC reply; `isError` separates "no match" from "store broken" |
 | Provider install / deployment | `./install.sh --dry-run`, then `hermes mnemosyne doctor --no-fix` |
-| Provider runtime health | `hermes mnemosyne doctor --no-fix` (exit code and critical checks) |
-| Provider engine patches | the same doctor, plus `python tests/test_engine_patches.py` |
-| Vendored snapshot drift | `python tests/test_vendored_provider.py` |
-| Update | `scripts/update.sh --check` (exit 10 means an update exists) |
-| Maintenance backup / compact | `python scripts/maintenance/mnemosyne-maintain.py verify` |
+| Provider runtime health | `hermes mnemosyne doctor --no-fix` (exit code, state and writable check) |
+| Update | `scripts/update.sh --check` (exit 10 means an update or install is pending) |
+| Maintenance backup / verify / report | `python3 scripts/maintenance/mnemosyne-maintain.py verify` |
 
 ## Lite store lifecycle (declared)
 
@@ -39,11 +33,11 @@ checks that classification changes no bytes and creates no files.
 | --- | --- | --- | --- |
 | `missing` | attention | no file at the path | `mnemosyne-lite init` |
 | `empty` | attention | a SQLite file with no tables | `mnemosyne-lite init` |
-| `legacy` | attention | ours at v0-v2; the next open backs it up and upgrades it | `mnemosyne-lite init` |
-| `current` | ok | ours at v3, the shipped schema | `describe`, `recall` |
+| `legacy` | attention | ours at v0-v3; the next open backs it up to `<path>.pre-v4.<n>.bak` and upgrades it to v4 | `mnemosyne-lite init` |
+| `current` | ok | ours at v4, the shipped schema | `describe`, `recall` |
 | `newer` | blocked | stamped by a newer release; never downgraded | update the checkout: `scripts/update.sh --apply` |
 | `unrecognised` | blocked | a sentinel this release neither writes nor migrates (for example a negative value) | point `--db-path` at a lite store |
-| `foreign` | blocked | valid SQLite, not this store's schema (an engine bank or another tool) | point `--db-path` at a lite store |
+| `foreign` | blocked | valid SQLite, not this store's schema (another tool or schema) | point `--db-path` at a lite store |
 | `not-sqlite` | blocked | cannot be read as SQLite: wrong file, damaged file, or a directory | point `--db-path` at a SQLite file, or restore a backup into a new path |
 | `locked` | blocked, transient | another connection holds the file | retry; do not diagnose |
 
@@ -64,7 +58,8 @@ report falls back to the last checkpoint and says the WAL was not read.
 Opening for use is a separate sequence with its own states: construct and
 classify, refuse before any write, back up an older store, migrate inside one
 transaction, configure, then commit. A lock during that sequence is retried
-`OPEN_ATTEMPTS` times before it fails. See `PythonMemoryStorage._init_schema`.
+`OPEN_ATTEMPTS` times before it fails. See `PythonMemoryStorage._init_schema`
+and `_init_schema_resilient`.
 
 SQLite serializes migration writes; classification and backup occur before the
 write lock, so concurrent migration and retry behavior needs further
@@ -78,7 +73,7 @@ investigation.
 | Insert collision | Integrity error | Raises; a 64-bit random id makes a collision negligible |
 | Present | Recall | Return matching rows and buffer access IDs per thread |
 | Buffered | Flush succeeds | Commit counts, clear buffer and patch local cache |
-| Buffered | Flush fails | Drop batch, roll back its partial updates, invalidate cache |
+| Buffered | Flush fails | Drop batch, roll back its partial updates (savepoint), invalidate cache |
 
 Each thread owns its connection, pending buffer and recall cache. Other
 connections' commits invalidate cached search results through SQLite's
@@ -103,77 +98,65 @@ writer's fold is the hard bound; the drain only moves work off the write path.
 | Folding | Deadline expires | Log stays where it was; next write re-tests the size |
 | Drain running | `close()` | Signal stop, wake, join up to 30 s; daemon thread cannot wedge exit |
 
-Guards: `_drain_guard` double-checks thread creation. `_stop_drain` clears the
-thread fields before joining, so a write racing `close()` can start a fresh
-drain on a closing store; no test establishes that interleaving safe. The
-signal is cleared before the write counter is read, so a write landing during
-a pass is not slept through. See `_drain_wal`, `_fold`, `_maybe_checkpoint`
-in `src/mnemosyne_lite/storage.py`.
+`_maybe_checkpoint` runs from write paths; every 100th check per thread folds
+when the WAL is at least 20 MiB. `_drain_guard`
+double-checks thread creation. `_stop_drain` clears the thread fields before
+joining, so a write racing `close()` can start a fresh drain on a closing store;
+no test establishes that interleaving safe. The signal is cleared before the
+write counter is read, so a write landing during a pass is not slept through.
+See `_drain_wal`, `_fold`, `_maybe_checkpoint` in `src/mnemosyne_lite/storage.py`.
 
 ## Lite sync turn
 
+`ops.capture_turn` decides every turn captured by the lite MCP server and the
+provider. Skip rules run in fixed order; the first match is reported.
+
 | State | Event | Next state / effect |
 | --- | --- | --- |
-| Received | `execution_context` is a skip context (`cron`, `flush`, `subagent`, ...) | `status: skipped`, `reason: execution_context`, no write |
+| Received | `execution_context` is a skip context (`cron`, `flush`, `subagent`, `background`, `skill_loop`) | `status: skipped`, `reason: execution_context`, no write |
 | Received | `speaker` is not `user` | `status: skipped`, `reason: speaker`, no write |
 | Received | `policy_owner` is neither `mnemosyne` nor empty | `status: skipped`, `reason: policy_owner`, no write |
 | Received | blank text | `status: skipped`, `reason: blank_text`, no write |
-| Received | Otherwise | `status: captured`; one memory with `context: sync_turn` |
-| Captured | The same redacted text in the same namespace repeats | `status: duplicate` and `source_memory_id`; no second row |
+| Received | an `ignore_patterns` regex matches (provider path) | `status: skipped`, `reason: ignore_pattern`, no write |
+| Surviving | redacted text already stored in the namespace | `status: duplicate` and `source_memory_id`; no second row |
+| Surviving | otherwise | `status: captured`; one memory with `context: sync_turn` and redacted content |
 
-Input validation precedes dispatch. The skip rules are checked in that order, and
-the first match is the one reported, so a turn with two causes answers the same
-way every time. The deduplication key is the redacted text plus the namespace;
-`session_id` is accepted but is not part of the key. See `tools._sync_turn`.
-
-## Confirmed issue and disposition
-
-**Access batch atomicity (fixed; limited impact: incorrect popularity counts).**
-If the second UPDATE in a buffered batch fails, SQLite leaves the first UPDATE
-in an open transaction. A later `remember` commits that partial batch, despite
-the stated drop-on-error behavior; other connections can also encounter a
-held write lock until that later commit. `tests/test_access_transaction.py`
-reproduced the incorrect count (1 instead of 0) before the fix. The batch now
-uses a savepoint and rolls back its partial work on error. The test exercises a
-subsequent write; broader concurrent fault injection remains outstanding.
+Input validation precedes dispatch. The deduplication key is the redacted text
+plus the namespace; `session_id` is accepted but is not part of the key. MCP
+callers do not pass `ignore_patterns`, so the lite MCP server reports the first
+four reasons only. See `ops.capture_turn` and `tools._sync_turn`.
 
 ## Lite restore
 
+`mnemosyne-lite restore` confirms, then calls `ops.restore_store`.
+
 | State | Event | Next state / effect |
 | --- | --- | --- |
-| Requested | Source missing or existing destination fails classification | Refused; destination unchanged |
-| Preflight passed | Confirmation declined | Cancelled; destination unchanged |
-| Confirmed | Destination exists | Take SQLite safety backup |
-| Staging | Copy SQLite backup or replay gzip SQL, open and migrate staging store | Validated stage, or error and staging cleanup |
-| Validated | Destination exists | Copy stage through SQLite backup API, coordinating with live connections |
+| Requested | Source missing, or existing destination fails classification | Refused; destination unchanged |
+| Requested | Confirmation declined | Cancelled; destination unchanged |
+| Preflight passed | Source replayed/copied into a staged temp file next to the destination | Staging; SQLite backup or gzip SQL dump accepted |
+| Staging | Staged file opens as a Mnemosyne store | Valid stage (legacy stores get their pre-v4 backup named after the destination) |
+| Staging | Validation fails | Error; staging cleaned up; destination unchanged |
+| Validated | Destination exists | Write `<dest>.pre-restore.<epoch>` safety backup via SQLite backup API |
+| Validated | Destination exists | Copy stage into destination with SQLite backup API (converting page size and rebuilding FTS/recall-key indexes if needed) |
 | Validated | Destination absent | Rename stage to destination |
-| Installed | Success | Return destination and safety backup path |
+| Installed | Success | Return destination, backup and safety backup path |
 
-The destination must be classified before persistent writes; the source must be
-validated before installation. The safety snapshot is taken before staging, so
-writes committed between snapshot and installation can be overwritten by the
-restore and are not in that snapshot. Restore is an explicit replacement, not a
-merge. It has no cross-process application-level lock preventing two restores
-or a destination path replacement during preflight; those interleavings are not
-established safe by the regression test.
-
-**Live restore loses restored state — high impact, fixed.** Before the
-fix, `os.replace` swapped the main file under existing SQLite connections while
-their WAL remained in use. With an open store containing `old`, restore of a
-backup containing `restored` returned success; a write through the old
-connection followed by a new connection yielded `old` and the new write, not
-`restored`. `tests/test_restore_live.py` fails on the old implementation and
-passes with SQLite backup into an existing destination. It also covers a 4096-byte
-live database and a differently sized source: the staging copy is converted and
-its rowid-dependent indexes rebuilt before backup. Writes concurrent with the
-restore can be superseded by the replacement; the test does not establish a
-point-in-time recovery guarantee for those writes.
+The destination must classify as a store before persistent writes; the source is
+validated before installation. The safety snapshot is taken after staging and
+validation, before installation, so writes committed between the snapshot and
+installation can be overwritten by the restore and are not in that snapshot.
+Restore is an explicit replacement, not a merge. It has no cross-process
+application-level lock preventing two restores or a destination path replacement
+during preflight; those interleavings are not established safe by the
+regression tests. `tests/test_restore_live.py` covers live-destination restore;
+`tests/test_lite_cli.py` covers refusals, confirmation and gzip dumps.
 
 ## Lite MCP server
 
 | State | Event | Next state / effect |
 | --- | --- | --- |
-| Starting | Database missing | Raise `StorageError`; create nothing |
+| Starting | Database missing or blocked | Raise `StorageError`; create nothing |
 | Starting | Existing store opens | Enter request loop with one storage object |
 | Request line | Invalid JSON-RPC envelope or params | Return invalid-request / parse error when an ID can be read |
 | Request line | Notification without ID | Ignore without response |
@@ -184,251 +167,125 @@ point-in-time recovery guarantee for those writes.
 | EOF or loop exit | Finally | Close storage and its connection |
 
 The stdio channel carries only newline-delimited JSON; storage exceptions stay
-separate from “no match,” and shutdown closes the thread-local storage
+separate from "no match," and shutdown closes the thread-local storage
 connection. See `src/mnemosyne_lite/mcp.py` and `tests/test_lite_mcp.py`.
 
-## Provider lifecycle
+## Native provider lifecycle
 
-Source: `MnemosyneMemoryProvider.initialize`, `_initialize_session`,
-`shutdown`, `_start_consolidation` in the vendored provider.
-
-| State | Event | Next state / effect |
-| --- | --- | --- |
-| New / inactive | Initialize primary | Clear prior state, resolve configuration, construct beam; active on success |
-| New / inactive | Initialize skipped context | Skipped; no beam or active provider contribution |
-| Initializing | Config failure | Inactive; error recorded and raised |
-| Initializing | Beam failure | Unavailable; error recorded, provider not activated |
-| Active | Reinitialize while consolidation running | Refused |
-| Active / unavailable | Shutdown | Stop worker admission, wait bounded time, close foreground resources and deactivate |
-| Stopping with worker | Worker exceeds timeout | Defer owned host-backend cleanup until worker finishes |
-
-Active-provider accounting is per instance; reinitialization must not retain a
-prior session's beam or audit writer. The consolidation lifecycle lock serializes
-admission and reinitialization; the beam lock serializes foreground access and
-worker database operations. The engine's own internal lifecycle is outside this
-repository's implementation and has not been independently audited here.
-
-## Provider consolidation
+Source: `MnemosyneMemoryProvider` in
+`integrations/hermes-provider/hermes_memory_provider/__init__.py`.
 
 | State | Event | Next state / effect |
 | --- | --- | --- |
-| Idle / succeeded / failed | Eligible trigger and budget available | Running; isolated worker with separate connection |
-| Running | Another trigger | Reuse worker; increment reuse count |
-| Stopping, no beam, ineligible, or budget exhausted | Trigger | Skip and record count |
-| Running | `TypeError` in sleep | Retry once with local-only backend |
-| Running | Worker completes / raises | Succeeded / failed; close worker connection and publish status |
-| Running | Shutdown timeout | Continue worker; cleanup deferred |
+| New / inactive | `is_available()` | Imports `mnemosyne_lite` and `PythonMemoryStorage`; records `unavailable_reason` on failure |
+| New / inactive | `initialize()` | Closes prior storage, resets flags/prefetch state, loads settings, resolves tools and DB path, validates `ignore_patterns` regex; then marks initialized |
+| Initializing | Config/tool/regex/db-path error | Raises `ConfigError`/`ValueError`; storage not opened |
+| Initialized | `agent_context` in `skip_contexts` | Returns without opening storage (`_storage is None`) |
+| Initialized | Otherwise | Opens `PythonMemoryStorage(db_path)`; on failure records `_init_error` and leaves storage unavailable |
+| Active | `shutdown()` | Closes storage, suppressing close errors |
+| Active | Re-`initialize()` | Prior storage is closed first; new state is loaded and opened (or recorded unavailable) |
+| Unavailable | Tool call | Returns `{"ok": false, "error": "Mnemosyne is unavailable: ..."}` |
+| Unavailable | `system_prompt_block()` | Names the initialization error or reports unavailable configuration |
 
-At most one worker is admitted per provider instance. A TypeError retry relies
-on the engine skipping rows already consolidated; it is not a general-purpose
-exactly-once guarantee. Tests in `tests/test_provider_consolidation.py` cover
-lifecycle behavior and pass in the local unit suite. The real engine is not
-installed here, so its integration lane remains unverified locally.
+`queue_prefetch()` is a no-op; the provider has no consolidation worker or
+background writer thread. `identity_signature()` hashes the effective config,
+and `backup_paths()` resolves the configured store path read-only without
+opening the database.
 
-## Provider prefetch and exact-query cache
-
-| State | Event | Next state / effect |
-| --- | --- | --- |
-| Call begins | No active beam or skipped context | Empty context |
-| Cache disabled / key unavailable | Query | Assemble sources without cache |
-| Cache enabled | Valid key, fresh entry and recall-stat bump succeeds | Return cached context |
-| Cache enabled | Miss, stale entry, or bump failure | Remove invalid entry and assemble sources |
-| Assembling | Source raises | Record source error and continue with other sources |
-| Assembling | Database generation unchanged | Store bounded entry with query-specific recall IDs and counts |
-| Assembling | Database generation changed | Return current result without caching |
-
-Cache keys bind query, session, profile, database path and generation,
-visibility, source revisions, render knobs, and owner. Entries are bounded to
-eight and expire by TTL. Cache-hit recall accounting updates the IDs recorded
-for that entry. Calls may run concurrently; per-call cache payload must not be
-stored in shared last-result diagnostics.
-
-**Prefetch cache associates recall IDs with the wrong query — medium impact, fixed.** Concurrent `prefetch` calls could overwrite shared
-`_prefetch_last_recall_ids` after one call's recall but before its cache insert.
-The resulting cached content belonged to query A while the recall-stat IDs
-belonged to query B. P37 keeps recall IDs and bank counts per thread/call. The
-controlled interleaving in `tests/test_provider_pending.py::test_prefetch_cache_payload_keeps_recall_ids_per_call`
-asserts each query caches its own IDs.
-
-## Provider turn capture and pending writes
+## Provider prefetch
 
 | State | Event | Next state / effect |
 | --- | --- | --- |
-| Turn received | No beam or skipped context | No capture |
-| Eligible turn | Acquire per-provider BEAM lock; connection is idle and supports deferred commits | Begin one transaction for selected roles and identity capture |
-| Capture underway | All selected writes succeed | Commit the full turn; record completion |
-| Capture underway | Any write or final commit fails | Roll back the whole turn; record failure |
-| Capture underway | Concurrent turn arrives | Wait for the lock, then start its own transaction |
-| Capture requested | Connection is missing, already in a transaction, or lacks deferred commits | Fail closed before writing |
-| Pending approval file | Exclusive claim succeeds | Apply through beam; remove record and claim on success |
-| Pending approval file | Another apply owns claim | Refuse concurrent replay |
-| Claimed approval | Ambiguous error or process crash | Keep claim for manual recovery; do not auto-replay |
+| Call begins | No storage or skipped context | Return empty string |
+| Call begins | Otherwise | Read `storage.prefetch_context(...)` (read-only), render Identity / Open Loops / Relevant Memories / Recent Context, bound to `prefetch_total_chars` with `… [truncated]` |
+| Assembling | Raw tool/delegation rows | Filtered out unless `include_raw_tool_capture` is true |
+| Assembling | Source returns rows | Skip rows already shown in other sections (deduplicate by id) |
+| Assembling | Exception | Increment `errors`, set last error, return empty string |
+| Complete | `get_prefetch_diagnostics()` | Reports `calls`, `returned_chars`, `truncated`, `last_ms`, `errors` |
+| Complete | `recall_status()` | Returns `Mnemosyne: <count> memories` only when the last context was non-empty, had items and no error |
 
-**Partial turn capture — medium impact, fixed.** Previously, `sync_turn`
-committed each role through a separate `BeamMemory.remember()` call. An
-assistant or tool write failure after a successful user write left an incomplete
-turn, and retry behavior depended on per-row deduplication and enrichment. P38
-uses the pinned engine's `_deferred_commits` context while holding the existing
-per-provider BEAM lock. The transaction spans user, assistant, opt-in tool, and
-derived identity writes; a write or final commit failure rolls back the whole
-turn. The connection is checked for the engine's deferred-commit protocol and
-an idle transaction before any role is written. Unit regressions inject a
-second-role failure, assert the first role is absent, retry successfully, and
-force two concurrent calls to serialize. Real-engine regressions in
-`tests/test_provider_engine_contract.py` cover the pinned connection behavior;
-the engine is unavailable in this environment, so those tests only run in the
-strict engine lane. See `sync_turn` and `_atomic_sync_turn_writes`.
+## Provider turn capture and native mirrors
 
-Pending application creates an exclusive `.applying` claim before the write;
-concurrent requests fail closed. A process crash or ambiguous write failure
-leaves the claim for manual recovery, avoiding an automatic duplicate at the
-cost of requiring intervention. This does not make the engine write and claim
-removal one atomic transaction. See `_handle_apply_pending`.
+| State | Event | Next state / effect |
+| --- | --- | --- |
+| `sync_turn` | No storage or skipped `agent_context` | No capture |
+| `sync_turn` | Configured `sync_roles` include `user`/`assistant` | Capture via `ops.capture_turn` (`source: sync_turn`, importance 5/4) |
+| `sync_turn` | `tool` role enabled and `messages` present | Last 5 non-empty tool/function messages captured (8000-char cap, `source: conversation_tool`, importance 2) |
+| `sync_turn` | Capture raises | Logged at debug, not propagated to the caller |
+| `on_delegation` | `delegation` role enabled and context not skipped | Task/result captured only if not `ignore_patterns`-matched; bounded to 4096 chars, `source: conversation_delegation` |
+| `on_memory_write` | `add` or `replace` | Store a mirror with marker metadata (`target`, `session_id`, `entry_id`, `content_sha256`); `remove` retires matching owned mirrors |
+| `on_memory_write` | `replace` with `previous_content` or `entry_id` | Retire owned mirrors matching that entry/hash or session+previous-content hash, excluding the new row |
+| Native mirror | Retire attempt | Only rows carrying `hermes_native_mirror` metadata are considered; other memories are untouched |
+| `on_pre_compress` | Messages list | Return bounded excerpt of last up to 6 user/assistant contents (4000 chars) |
+| `on_session_switch` | New session | Update id, clear last prefetch context/count; reset turn count on reset/rewound |
+| `on_session_end` | End | No-op |
 
-**Concurrent approval duplicates — high impact, fixed.**
-`_handle_apply_pending` read the shared JSON and called `beam.remember` before
-unlinking it. Two simultaneous apply calls could both read the record and write
-the same approved memory. P36 creates an exclusive `.applying` claim first;
-the losing caller returns a claimed error without writing. The regression blocks
-the first fake BEAM write while invoking the second call and asserts exactly one
-write. A crash or ambiguous error retains the claim for manual inspection,
-which trades automatic retry for duplicate avoidance.
+Mirror examples: user native memory is stored with prefix `[HERMES NATIVE USER]`,
+importance 7 and global scope; memory mirror uses importance 5 and session scope.
+See `MnemosyneMemoryProvider` in the provider package and
+`tests/test_native_provider.py`.
 
 ## Provider installer deployment
 
+Both installers never create or open the memory database; only
+`--uninstall --purge` removes it.
+
 | State | Event | Next state / effect |
 | --- | --- | --- |
-| Preflight | Invalid or unverified existing plugin | Refuse before replacing it |
-| Confirmation accepted | Acquire per-Hermes-home lock or recover it if the owner died | Serialize install/uninstall mutation |
-| Dependencies installed | Prepare link or copy in a sibling staging directory | Existing deployment remains in place |
-| Staged plugin valid | Move existing verified plugin aside, promote stage, retain backup | Verify dependencies, config, registration and loader selection |
-| Activation checks pass | Commit deployment | Remove previous plugin backup |
-| Activation check fails | Restore previous plugin and prior provider selection | Preserve recovery copy if plugin rollback fails |
-| Uninstall preflight | Link or verified copy | Remove plugin; purge option separately removes engine/data |
+| Preflight | Provider package, venv/python or plugin path invalid; missing Hermes CLI with existing config | Refuse before mutation (`--dry-run` prints the plan and exits) |
+| Installing | Bash: install `mnemosyne-lite` editable and provider into venv | Failure fails install |
+| Staging | Bash: stage plugin link (or copy with `--copy`/fallback) in sibling temp directory; move existing plugin aside; promote stage | Previous plugin kept as recovery copy until commit |
+| Selecting | Configure `memory.provider=mnemosyne` via Hermes CLI (or create config when absent) | Verify config selects provider; existing config backed up by Bash |
+| Verifying | Check one `mnemosyne` provider registration, one CLI command, provider `is_available()`; run `hermes mnemosyne doctor --no-fix` when CLI exists | Pass -> commit; Bash failure restores previous plugin/config (or preserves recovery copy if restore fails) |
+| Scheduled jobs | Bash install (unless `--no-crons`) | Register daily backup job; failure warns but install succeeds |
+| PowerShell install | Any failure after copy/doctor | Exits non-zero; previous plugin/config is not restored (PowerShell installs by copying directly) |
+| Uninstall | Preflight valid plugin link/provider directory | Remove plugin, uninstall packages; keep memory unless `--purge` |
+| Uninstall `--purge` | Confirmed | Remove data directory and resolved DB files (Bash checks safe path; PowerShell removes `DbPath`, `-wal`, `-shm`) |
 
-Both installers serialize mutation for a Hermes home. The Bash installer
-records a PID lock and reclaims dead-owner locks; PowerShell holds an exclusive
-file handle, released by process termination. Copies are verified before
-promotion, and the previous deployment remains available until final activation
-checks pass. On failure, both installers restore the previous plugin and
-attempt to restore the selected provider; the Bash regression injects a failed
-provider verification after promotion. Hermes PM dependency changes and engine
-patches are external side effects: PM selection is asked to restore, while
-package installation or patch changes can remain after failure.
-
-**Verified-copy replacement on copy failure — high impact, fixed.** Previously
-`install.sh --copy` removed the verified installed directory before copying its
-replacement. A failed `cp` therefore left Hermes without the provider. The
-installer now stages the copy and provenance first, then promotes it while
-preserving the old verified directory until promotion succeeds. The regression
-`tests/test_install.py::test_failed_copy_preserves_existing_verified_provider`
-injects a copy failure and verifies the old package and provenance remain byte
-identical.
-
-**Failed activation leaves the replacement selected — medium impact, fixed.**
-The installer previously deleted its saved plugin immediately after promotion.
-A later engine-patch, config, provider-registration or loader check could fail
-while leaving the candidate plugin selected and the previous plugin gone. Both
-installers now retain the previous deployment through verification and restore
-it on failure, while attempting to restore the prior `memory.provider`
-selection. If restoring a plugin fails, the installer preserves the recovery
-copy and reports its path.
-`tests/test_install.py::test_failed_post_promotion_verification_restores_previous_provider_and_config`
-forces registration verification to fail after promotion, then asserts the old
-copy and prior config are restored. PowerShell source checks pin the same
-rollback ordering; its runtime is unavailable here.
+Bash holds no lock across install; the PowerShell installer is a direct copy
+flow and has no runtime test suite in this checkout. Installer test coverage is
+`tests/test_install.py` (Bash).
 
 ## Update and maintenance
 
 | Machine / state | Event | Next state / effect |
 | --- | --- | --- |
-| Update unlocked | Start | Acquire checkout lock; recover it if its recorded owner is dead |
-| Update running | Another live owner | Refuse concurrent run |
-| Update running | Process exits normally | Remove owned lock |
-| Update checking | Fetch failure / divergence | Error |
-| Update checking | Equal or local ahead | Up to date |
-| Update checking | Remote ahead, check mode | Report and exit 10 |
-| Update applying | Wrong branch or tracked changes | Refuse |
-| Update applying | Fast-forward, install and doctor succeed | Updated |
-| Update applying | Install or doctor fails | Reset checkout and attempt old installation; report failure |
-| Backup | Database missing | Skip |
-| Backup | Snapshot integrity passes | Publish snapshot then prune |
-| Backup | Integrity fails | Remove partial and fail |
-| Compact | Below threshold / insufficient space / busy | Skip |
-| Compact | Verified checkpoint then VACUUM and integrity check | Completed, or error with checkpoint retained |
+| Update lock | Start | Acquire `<git-dir>/mnemosyne-update.lock` directory with pid file; refuse a live owner; reclaim a dead owner after verification; remove on exit |
+| Update check | Fetch failure or divergence | Error (exit 1) |
+| Update check | Equal/local ahead | Up to date (exit 0); exit 10 when the install-state stamp records a different commit (a missing stamp counts as up to date for `--check`) |
+| Update check | Remote ahead | Print commits; exit 10; changes nothing |
+| Update apply | Wrong branch or tracked changes | Refuse |
+| Update apply | Fast-forward, install and doctor succeed | Updated; write `<git-dir>/mnemosyne-install-state.json` |
+| Update apply | Install or doctor fails | Reset checkout to previous HEAD, attempt previous install/verify, report failure (exit 1) |
+| Backup | Database missing | Warn `backup FAILED` and exit 1; create nothing |
+| Backup | Snapshot passes verification | Publish atomically named snapshot (`mnemosyne-<UTC>.db`), prune old verified snapshots beyond `--keep` |
+| Backup | Snapshot fails verification or write error | Remove partial snapshot; exit 1 |
+| Verify / report | Database missing or state not `current` | Fail with warning |
+| Verify | `integrity_check` passes | Exit 0 (read-only) |
+| Report | Count + `quick_check` pass | Print size/WAL/rows; exit 0 (read-only) |
 
-`update.sh` serializes its own invocations with a directory lock, but external
-git operations are not covered by that lock. Maintenance snapshot names are reserved atomically, preventing backup and
-compaction from selecting the same file. See `scripts/update.sh` and
-`scripts/maintenance/mnemosyne-maintain.py`.
-
-**Updater stranded by a killed process — medium impact, fixed.**
-The updater created a lock directory and relied on an `EXIT` trap to remove it.
-A kill or host crash skips that trap, making every later update refuse to run.
-The lock now records its PID, refuses a live owner, and reclaims the directory
-when that owner is gone; acquisition verifies ownership to handle concurrent
-reclaimers. `tests/test_update.py::test_check_recovers_lock_left_by_dead_process`
-leaves a dead-owner lock and asserts the check proceeds and removes it.
-
-**Maintenance snapshot name collision — medium impact, fixed.**
-`unique_path` previously checked `exists()` and returned an unclaimed filename.
-Concurrent backup/compaction processes could both receive the same path, then
-overwrite the same snapshot. It now reserves candidates atomically with
-`O_CREAT | O_EXCL`; failed snapshot creation removes its reservation. A
-12-thread regression test checks that callers receive distinct paths.
+`update.sh` serializes its own runs with the directory lock and never touches
+the memory database; external git operations are not covered by that lock.
+Maintenance snapshot names are reserved atomically with `O_CREAT | O_EXCL`,
+preventing concurrent backup processes from overwriting the same file. See
+`scripts/update.sh`, `scripts/maintenance/mnemosyne-maintain.py` and
+`tests/test_update.py`, `tests/test_maintenance_script.py`.
 
 ## Verification and scope
 
-Focused pytest suites were run with pytest and its pure-Python dependencies
-extracted under `/tmp`, and temporary test data under an executable workspace
-path:
+Documentation-level verification runs the standard checks:
 
-```text
-PYTHONPATH=/tmp/mnemosyne-pytest-site:src python -m pytest \
-  tests/test_vendored_provider.py tests/test_install.py \
-  tests/test_install_powershell.py tests/test_update.py \
-  tests/test_provider_pending.py tests/test_lite_cli.py \
-  tests/test_recall_freshness.py tests/test_access_transaction.py \
-  tests/test_restore_live.py tests/test_provider_prefetch.py \
-  tests/test_provider_lifecycle.py tests/test_provider_engine_contract.py \
-  tests/test_lite_mcp.py tests/test_python_hardening.py \
-  tests/test_maintenance_script.py -q
-142 passed, 10 skipped
+```bash
+./test-all.sh --skip-llm      # full pytest suite (lite, provider, installer, updater, maintenance, eval)
+bash scripts/checks.sh        # version drift, secrets, exec bits, unified eval gates
+pre-commit run --all-files    # ruff check/format, mypy, shellcheck, yamllint
 ```
 
-The broader project suite also passed:
-
-```text
-PYTHONPATH=/tmp/mnemosyne-pytest-site:src \
-PYTEST_ADDOPTS="--basetemp=$(mktemp -d "./mnemosyne-pytest.XXXXXX")" \
-bash test-all.sh --skip-llm
-341 passed, 14 skipped
-```
-
-`bash -n install.sh scripts/update.sh`, Python compilation, `git diff --check`,
-the 20-way update-lock stress probe, 12-way atomic snapshot reservation test,
-and 16-way cold-open test passed. The provider pending, partial-turn, and
-prefetch-race regressions pass, including rollback and retry after a role failure
-and concurrent turn serialization. A real-engine test for the same paths is included in
-`tests/test_provider_engine_contract.py`, but skipped locally because the engine
-is not installed. The pinned engine wheel source was inspected; live Hermes
-checks were not run. The vendored-provider gate exposed
-a stale metadata digest for the P25 directory-plugin `pyproject.toml`: its
-contents already carried the declared Android dependency marker patch, but its
-manifest still recorded the earlier 237-byte file. The metadata hash, byte
-count, and line count now match the 676-byte, 13-line file. The same gate had an
-outdated assertion that rejected P25's Android-specific dependency split; it
-now verifies both platform branches against the manifest's engine version pin.
-All four vendored-provider checks pass. The installer failure regression also
-confirms that post-promotion verification restores the former copy and config.
-The complete `bash scripts/checks.sh` registry also reports `ALL PASS` when
-run with pytest's temporary directory placed under the workspace
-(`PYTHONPATH=/tmp/mnemosyne-pytest-site:src` and
-`PYTEST_ADDOPTS="--basetemp=$(mktemp -d "./mnemosyne-pytest.XXXXXX")"`). Engine-backed
-checks that require an installed engine were skipped, as expected in this
-environment.
-
-The remaining limits are engine runtime behavior, live Hermes, crash recovery
-of a pending `.applying` record, package and patch side effects if activation
-fails, Windows runtime behavior, and other untested installer interleavings.
-The report does not claim those unverified paths safe.
+State-machine regressions live in `tests/test_lite_state.py`,
+`tests/test_access_transaction.py`, `tests/test_restore_live.py`,
+`tests/test_lite_mcp.py`, `tests/test_native_provider.py`,
+`tests/test_install.py`, `tests/test_update.py` and
+`tests/test_maintenance_script.py`. Remaining limits are live Hermes gateway
+behaviour, Windows PowerShell execution and concurrent migration/restore
+interleavings not covered by those tests. The report does not claim those
+unverified paths safe.

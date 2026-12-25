@@ -19,7 +19,7 @@ memory:
 | `profile_isolation` | `MNEMOSYNE_PROFILE_ISOLATION` | `false` | Per-profile bank under `banks/<profile>/mnemosyne.db`. |
 | `default_scope` | `MNEMOSYNE_DEFAULT_SCOPE` | `session` | Default scope (`session` or `global`) for writes. |
 | `tools` | `MNEMOSYNE_TOOLS` | 4 core defaults | `["*"]` exposes all 6 tools; `[]` exposes none. |
-| `sync_roles` | `MNEMOSYNE_SYNC_ROLES` | `["user"]` | Roles captured by `sync_turn` (`assistant`/`tool`/`delegation` opt-in). |
+| `sync_roles` | `MNEMOSYNE_SYNC_ROLES` | `["user"]` | Capture roles (`user` default; `assistant`/`tool`/`delegation` opt-in; delegation is captured by `on_delegation`). |
 | `skip_contexts` | `MNEMOSYNE_SKIP_CONTEXTS` | `cron,flush,subagent,background,skill_loop` | Contexts that skip capture and injection. |
 | `ignore_patterns` | `MNEMOSYNE_IGNORE_PATTERNS` | `[]` | Regex filters excluded from automatic capture. |
 | `prefetch_total_chars` | `MNEMOSYNE_PREFETCH_TOTAL_CHARS` | `8000` | Aggregate character ceiling for injected prefetch blocks. |

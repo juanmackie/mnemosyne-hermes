@@ -1,8 +1,9 @@
 # Troubleshooting
 
-Two products ship here and they fail differently:
+Two surfaces ship here and they fail differently:
 
-- the **Hermes provider** (provider id `mnemosyne`, installed by `./install.sh`)
+- the **Hermes provider** (provider id `mnemosyne`, installed by `./install.sh`
+  or `install.ps1`)
 - the **lite surface** (`mnemosyne-lite` CLI and its MCP stdio server)
 
 Neither one needs a cloud API key to store or search memory. If a step here
@@ -13,11 +14,11 @@ tells you to set one, that is a bug — report it.
 ### `hermes mnemosyne` is not a known command
 
 The provider is not loaded. Either it is not installed, or the running gateway
-was started before the install.
+was started before the install/update.
 
 ```bash
-./install.sh --dry-run    # shows the venv, symlink target and DB path
-./install.sh              # install provider + engine, link/copy the plugin
+./install.sh --dry-run    # shows the venv, plugin target and resolved DB path
+./install.sh --yes        # install packages, link/copy the plugin, select provider, run doctor
 hermes memory status      # provider installed / available / active
 ```
 
@@ -25,139 +26,89 @@ Restart the gateway after installing or updating provider code: Hermes caches
 the loaded module in `sys.modules` for the life of the process, so a running
 gateway keeps executing the old code while a fresh CLI probe looks healthy.
 
-### `hermes mnemosyne doctor` exits non-zero
+### `hermes mnemosyne doctor` exits 1 or 2
 
-Read the first `FAIL` line. The most common cause is a missing engine import in
-the Hermes venv: the provider imports `mnemosyne.core.*` and friends, and
-deliberately reports itself unavailable instead of pretending to work.
+`hermes mnemosyne doctor --no-fix` is read-only (plain `doctor` is also
+read-only; there is no repair mode or `--dry-run`). It reports the resolved
+`memory DB`, `provider package`, `State`, `Schema`, `Writable`, `Detail` and
+`Next` commands:
 
 ```bash
-hermes mnemosyne doctor --no-fix     # diagnose only
-hermes mnemosyne doctor --dry-run    # show the fixes without applying them
-hermes mnemosyne doctor              # diagnose and fix
+hermes mnemosyne doctor --no-fix     # text report
+hermes mnemosyne doctor --no-fix --format json
 ```
 
-`./install.sh` installs the provider and the pinned engine together; re-run it
-rather than hand-installing one half.
+Exit codes: `0` for `current`, `missing` or `empty` with a writable path (a
+fresh install has no DB yet and is healthy); `1` for `legacy` (the next open
+backs it up to `<path>.pre-v4.<n>.bak` and upgrades it to v4); `2` for blocked
+states (`foreign`, `not-sqlite`, `newer`, `unrecognised`, `locked`) or a path
+that is not writable. Read `Detail` and follow `Next`; a blocked store is never
+modified by the report.
+
+`./install.sh` installs `mnemosyne-lite` editable and the provider together
+into the Hermes venv; re-run it with `--python`/`--venv`/`--hermes-home` rather
+than hand-installing one half.
 
 ### The provider loads but is unavailable
 
-Check the plugin entry at `$HERMES_HOME/plugins/mnemosyne`. A symlink must
-point at the directory containing `__init__.py`, not at the repository root. On
-systems where directory symlinks are unavailable, the installer falls back to
-a copy; run `./install.sh --copy` to force that mode.
+Check the plugin entry at `$HERMES_HOME/plugins/mnemosyne`. A symlink must point
+at the directory containing `__init__.py` and `plugin.yaml` (for this checkout,
+`integrations/hermes-provider/hermes_memory_provider`), not at the repository
+root. On systems where directory symlinks are unavailable, the installer falls
+back to a copy; run `./install.sh --copy` on Bash to force that mode.
 
 ```bash
 ls -ld "$HERMES_HOME/plugins/mnemosyne"
-# symlink: resolves to integrations/hermes-provider/hermes_memory_provider
-# copy: contains PROVENANCE.json
 hermes mnemosyne doctor --no-fix
 ```
 
-A copied install is accepted only while format-v1 provenance covers every
-package file (excluding runtime bytecode caches and the marker) and the exact
-inventory and SHA-256 digests still match. Re-run the installer after editing a
-copy. The installer refuses to overwrite/uninstall an unverified directory;
-legacy unversioned copies need to be moved aside or removed manually. Hermes
-discovery
-prefers a bundled provider over a same-name user plugin and deduplicates that
-name; the clean-user smoke tests this collision and one-provider registration.
-Do not add another manual registration entry point.
+The provider reports itself unavailable when `mnemosyne_lite` cannot be imported
+in the Hermes interpreter. Re-run `./install.sh` with the intended Hermes
+interpreter (`--python PATH --hermes-home DIR` or `--venv DIR`) so packages and
+plugin deploy to the same environment. If a copied plugin was edited, re-run
+the installer to refresh it.
 
 ### Memory is written somewhere unexpected
 
-Print the resolved path and pin it if needed.
+Print the resolved path and pin it if needed:
 
 ```bash
-hermes mnemosyne doctor --no-fix   # prints the resolved DB path
-hermes mnemosyne stats             # counts, per session
+hermes mnemosyne doctor --no-fix   # prints memory DB path and writable state
+hermes mnemosyne stats             # counts and namespaces
+hermes mnemosyne stats --format json
 ```
 
-Path precedence is `memory.mnemosyne.db_path` > `MNEMOSYNE_DB_PATH` > engine
-default. The provider warns, and `doctor` reports it, when the store sits outside
-`$HERMES_HOME`, because logs and memory are then split across two roots. The lite
-surface's store (`~/.mnemosyne-lite/mnemosyne.db`) is a different file — seeing
-one and not the other is expected.
+Path precedence is `memory.mnemosyne.db_path` (or `db_path` passed to
+`initialize()`) > `MNEMOSYNE_DB_PATH` > `MNEMOSYNE_DATA_DIR` >
+`$HERMES_HOME/mnemosyne/data/mnemosyne.db` (`$HERMES_HOME` defaults to
+`~/.hermes`). With `profile_isolation` enabled and a non-default profile,
+`banks/<profile>/mnemosyne.db` is used under the data directory; an explicit
+`db_path` always wins over isolation. The lite surface's store
+(`~/.mnemosyne-lite/mnemosyne.db`) is a different file — seeing one and not the
+other is expected.
 
 ### Hermes version
 
-There is no supported `hermes-agent` range and no startup warning: `doctor`
-prints the detected Hermes version for information only. An upgrade problem
-shows up as a provider or engine error, not as a version warning.
+There is no supported `hermes-agent` range and no startup warning; the provider
+has no Hermes version requirement. An upgrade problem shows up as a provider or
+config error, not as a version warning.
 
-### A tool returns `memory_unavailable`
+### A tool returns `{"ok": false, "error": ...}`
 
-The engine import failed after startup. The response carries the reason; the
-fixes are the same as for a non-zero `doctor`.
+Provider tool calls return a JSON string; a failure is `{"ok": false, "error":
+"..."}`. Common causes are a tool name not exposed by the configured `tools`
+list, an unavailable store (`system_prompt_block()` names an initialization
+error), or a skipped `agent_context`. Run `hermes mnemosyne doctor --no-fix`
+first, then restart the gateway after fixing the cause.
 
-### `BeamMemory.__init__() got an unexpected keyword argument 'seed_config'`
+### `mnemosyne: configuration error: ...`
 
-The session banner names this exact error. It means the interpreter that loads
-the provider resolved a `mnemosyne` engine that does not have the audited
-patches — the provider and the engine it talks to belong to different
-site-packages. Typical causes:
-
-- the engine was installed (or `patch`-applied by hand, leaving `.rej` debris
-  beside the targets) in a **different venv** than the one Hermes runs — e.g. a
-  dedicated engine venv while the desktop profile runs another;
-- the engine was reinstalled (upgrade/re-`uv pip install`) without re-running
-  `./install.sh`, silently reverting the audited patches;
-- a Hermes PM dependency rebuild installed a fresh engine wheel into the
-  selected generation, which reverts the audited patches the same way;
-- a second `mnemosyne` copy ahead of the engine on the import path (`.pth`
-  file, `PYTHONPATH`, or this repo's `src/`).
-
-**Supported binding:** the engine and the provider must live in the same
-interpreter Hermes executes — the Hermes venv (or the Hermes PM-selected
-generation), patched by `./install.sh` / `./install.ps1`. An engine in a
-separate venv is not a supported binding for the plugin; cron jobs using that
-venv can keep it, but the plugin cannot.
-
-At [gateway startup](integrations/hermes-provider/README.md#gateway-startup-after-a-pm-rebuild),
-the symlinked plugin repairs a fresh audited wheel before importing it.
-If the log shows `gateway engine preflight failed`, check the engine path
-in the gateway environment. A successful recall from a separate MCP venv
-does not verify the gateway. For a copied plugin, use the installer below.
-
-**In-band repair** — to repair the selected generation manually, run
-
-```bash
-hermes mnemosyne doctor
-```
-
-Without `--no-fix`, when a patch check fails and the engine still matches the
-installed distribution, doctor re-applies the audited patches through the
-hash-verified applier (`scripts/apply_engine_patches.py`), keeping verified
-originals beside each target, then re-checks the files and reports PASS with a
-restart note. It never writes an engine file whose source hash it does not
-recognize, and it refuses to patch an engine that is not the installed
-distribution — that path needs the installer below. `--dry-run` prints the
-plan without writing; `--no-fix` never repairs.
-
-**Repair via the installer, without touching the memory database** (the
-installer never opens or creates it):
-
-```bash
-./install.sh --python /path/to/the/hermes/python --hermes-home /path/to/hermes-home
-# e.g. HERMES_PYTHON from the desktop environment:
-./install.sh --python /opt/hermes/.venv/bin/python --hermes-home /opt/data
-```
-
-Then restart the gateway and check:
-
-```bash
-hermes mnemosyne doctor --no-fix
-```
-
-`doctor` reports the resolved engine file on the `engine importable` line, and
-an `engine matches audited patches` critical check that hashes the engine
-files this interpreter actually resolves against
-`integrations/engine-patches/manifest.json`. That check fails the doctor with
-the differing file names if the engine is not the audited source — for
-example after an engine reinstall, or when a hand-applied patch left a
-`.rej` reject next to a partially patched file. The installer also refuses to
-report a successful install when the resolved engine rejects `seed_config`.
-`.rej` debris itself is informational — the digest check is the gate.
+`$HERMES_HOME/config.yaml` is malformed or has an invalid `memory.mnemosyne`
+value (for example a bad profile name, `default_scope` other than `session` or
+`global`, a non-list for a list key, or an invalid `ignore_patterns` regex).
+Config files are read as UTF-8 and never created or rewritten by a read. Fix the
+key using [docs/HERMES_CONFIGURATION.md](docs/HERMES_CONFIGURATION.md), then
+restart the gateway.
 
 ## Lite surface
 
@@ -173,7 +124,7 @@ mnemosyne-lite doctor --format json   # same report, stable keys, for a script o
 
 The state names are the contract: `missing`, `empty`, `legacy`, `current`,
 `newer`, `unrecognised`, `foreign`, `not-sqlite`, `locked`. `attention` means
-`init` (create or upgrade); `blocked` means this release will not open the file
+create or upgrade (`init`); `blocked` means this release will not open the file
 and the report's `detail` says what was and was not modified. `diagnostics` adds
 live counts and PRAGMAs to the same report; it never creates a store and never
 upgrades one. See [docs/STATE_MACHINES.md](docs/STATE_MACHINES.md).
@@ -201,11 +152,11 @@ the URL.
 
 ### The store is refused as foreign or unreadable
 
-The path holds a database this project did not write — for example the provider's
-engine store, which has a different schema. Use a path you created with
-`mnemosyne-lite init`, or a backup made by `mnemosyne-lite backup`.
-`mnemosyne-lite doctor` reports `foreign`, `not-sqlite` or `locked`, which are
-different problems with different fixes.
+The path holds a database this project did not write (another tool's SQLite
+database, or a file from a schema this release does not recognize). Use a path
+you created with `mnemosyne-lite init`, or a backup made by `mnemosyne-lite
+backup`. `mnemosyne-lite doctor` reports `foreign`, `not-sqlite` or `locked`,
+which are different problems with different fixes.
 
 ### The MCP server exits immediately
 
@@ -218,9 +169,9 @@ will show it as a protocol error.
 ### I need structured output
 
 Pass `--format json` (before or after the subcommand). `init`, `remember`,
-`bootstrap`, `backup`, `restore`, `maintenance` and `diagnostics` print one JSON
-object; `recall` and `list` print one JSON array. Text mode preserves existing
-command-specific output.
+`describe`, `bootstrap`, `backup`, `restore`, `maintenance`, `diagnostics` and
+`doctor` print one JSON object; `recall` and `list` print one JSON array. Text
+mode preserves existing command-specific output.
 
 ```bash
 mnemosyne-lite recall --query "race condition" --format json | jq -r '.[].content'
@@ -228,10 +179,12 @@ mnemosyne-lite recall --query "race condition" --format json | jq -r '.[].conten
 
 ### `restore` did not do what I expected
 
-`restore` replaces the file at `--db-path` (default `~/.mnemosyne-lite/mnemosyne.db`),
-asks for confirmation unless `--yes` is given, writes a
-`<db>.pre-restore.<timestamp>` copy first, and stages the new file before moving
-it into place. A refused or truncated backup leaves the old store untouched; look
+`restore` replaces the file at `--db-path` (default
+`~/.mnemosyne-lite/mnemosyne.db`), asks for confirmation unless `--yes` is given,
+stages and validates the backup as a store, writes a
+`<db>.pre-restore.<timestamp>` copy when the destination exists, then installs
+the new store (`sqlite3.backup()` for an existing live destination, rename for a
+new path). A refused or truncated backup leaves the old store untouched; look
 for the pre-restore copy if you want to go back.
 
 ### `maintenance --auto-apply` deleted nothing
@@ -241,30 +194,31 @@ closed or piped stdin counts as "no". Near-duplicate proposals are only reported
 
 ### `mnemosyne-lite: command not found`
 
-It is the console script of this repository's package, not the engine's
-`mnemosyne` script:
+It is the console script of this repository's package. Install it in the
+environment you are using:
 
 ```bash
 pip install -e .
 python -m mnemosyne_lite.cli --help
 ```
 
-Keep the lite surface out of the Hermes virtualenv: install it in its own
-environment. The name collision that used to break the engine is described in
-[integrations/hermes-provider/README.md](integrations/hermes-provider/README.md).
+`./install.sh` installs it editable into the Hermes venv with the provider; a
+standalone CLI/MCP environment can use `pip install -e .`. See
+[integrations/hermes-provider/README.md](integrations/hermes-provider/README.md)
+for provider setup.
 
 ## Repository checks
 
 ```bash
-./test-all.sh --skip-llm     # provider contract gates + local pytest suite
-bash scripts/checks.sh       # repo gates: version drift, secrets, exec bits, SIM ledger, engine contract, MCP engine, scorecard
-pre-commit run --all-files   # ruff, mypy, shellcheck
+./test-all.sh --skip-llm     # unit + native provider pytest suite
+bash scripts/checks.sh       # repo gates: version drift, secrets, exec bits, unified eval gates
+pre-commit run --all-files   # ruff check/format, mypy, shellcheck, yamllint
 ```
 
-`pre-commit` uses tools on `PATH`, not pinned downloads: install `ruff`,
-`mypy`, `shellcheck-py` and `pre-commit` first, or the hooks fail with "command
-not found". `scripts/checks.sh` runs the gates listed in
-`tests/` and `scripts/`; if one is missing from that runner it is invisible in CI.
+`pre-commit` uses tools on `PATH`, not pinned downloads: install `ruff`, `mypy`,
+`shellcheck-py`, `yamllint` and `pre-commit` first, or the hooks fail with
+"command not found". `scripts/checks.sh` is the registry for gates that
+`pytest tests` does not run; a gate in neither place is invisible in CI.
 
 ## Getting help
 

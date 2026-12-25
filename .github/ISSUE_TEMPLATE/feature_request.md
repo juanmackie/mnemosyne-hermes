@@ -34,16 +34,9 @@ or
 from mnemosyne_lite.storage import PythonMemoryStorage
 ```
 
-or
-
-```
-# Claude Code slash command example
-/memory-new-feature arguments
-```
-
 ### Expected Behavior
 
-What should happen when this feature is used?
+What should happen when this feature is used.
 
 ## Alternatives Considered
 
@@ -58,9 +51,9 @@ What should happen when this feature is used?
 **Who would benefit from this feature?**
 
 - [ ] CLI users
-- [ ] Claude Code users
+- [ ] MCP client users
+- [ ] Hermes provider users
 - [ ] Python API users
-- [ ] Rust library users
 - [ ] Contributors/developers
 
 **Describe your use case(s):**
@@ -85,26 +78,15 @@ What should happen when this feature is used?
 
 If you have ideas about implementation:
 
-- Affected components: [storage / enrichment / MCP / CLI / API]
+- Affected components: [storage / provider / MCP / CLI / docs / scripts]
 - Backwards compatibility: [breaking / compatible]
-- Dependencies: [new crates / tools needed]
+- Dependencies: [new Python packages needed]
 - Estimated complexity: [low / medium / high]
-
-## Roadmap Alignment
-
-Does this align with existing roadmap items?
-
-- [ ] v1.x (bug fixes, minor enhancements)
-- [ ] v2.0 (vector search, multi-modal)
-- [ ] Future versions
-- [ ] Independent enhancement
-
-See [ROADMAP.md](../../ROADMAP.md) for current plans.
 
 ---
 
 **Before submitting:**
-- [ ] I've checked [ROADMAP.md](../../ROADMAP.md) to see if this is already planned
+- [ ] I've checked [README.md](../../README.md) and [TROUBLESHOOTING.md](../../TROUBLESHOOTING.md)
 - [ ] I've searched existing issues and discussions
 - [ ] I've described the problem, not just the solution
 - [ ] I've included use cases and examples

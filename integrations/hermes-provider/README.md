@@ -19,11 +19,15 @@ provider is symlinked from a checkout).
 
 ## Install
 
-```bash
-# Install the provider (and mnemosyne-lite) into the Hermes venv
-uv pip install --python "$HERMES_VENV/bin/python" ./integrations/hermes-provider
+`./install.sh` (or `install.ps1` on native Windows) automates the install,
+provider selection, registration check, doctor run and optional daily backup.
+The equivalent manual steps are:
 
-# Make Hermes discover it (directory containing __init__.py)
+```bash
+# Install mnemosyne-lite (editable) and the provider into the Hermes venv
+uv pip install --python "$HERMES_VENV/bin/python" -e . ./integrations/hermes-provider
+
+# Make Hermes discover it (target the directory containing __init__.py)
 ln -sfn "$(pwd)/integrations/hermes-provider/hermes_memory_provider" \
         "$HERMES_HOME/plugins/mnemosyne"
 
@@ -54,7 +58,7 @@ When `profile_isolation` is true and `profile != "default"`, step 3/4 use
 | `profile_isolation` | `false` | Per-profile bank directory under the data dir |
 | `default_scope` | `session` | `session` or `global` when `remember` omits `scope` |
 | `tools` | four core tools | `["*"]` for all six, `[]` for none, or an explicit list |
-| `sync_roles` | `[user]` | Roles captured by `sync_turn` (`user`, `assistant`, `tool`, `delegation`) |
+| `sync_roles` | `[user]` | Capture roles (`user` default; `assistant`, `tool`, `delegation` opt-in; delegation via `on_delegation`) |
 | `skip_contexts` | `[cron, flush, subagent, background, skill_loop]` | Contexts that skip DB open/capture |
 | `ignore_patterns` | `[]` | Regexes that exclude automatic capture |
 | `prefetch_total_chars` | `8000` | Hard ceiling for `prefetch()` output (`MNEMOSYNE_PREFETCH_TOTAL_CHARS`) |
@@ -103,4 +107,5 @@ hermes mnemosyne migrate-from-beam --source <legacy.db> [--dry-run] [--format js
 
 `doctor` exits `0` for `current`/`missing`/`empty`, `1` for `legacy`, and `2`
 for blocked states (`foreign`, `not-sqlite`, `newer`, `unrecognised`,
-`locked`). It never creates a database, directory or config file.
+`locked`) or when the resolved store path is not writable. It never creates a
+database, directory or config file.

@@ -2,22 +2,21 @@
 
 ## What this repository is
 
-A Hermes memory-provider distribution. Two things ship:
+A zero-dependency memory system for Hermes, built on one Python stdlib SQLite +
+FTS5 core (`src/mnemosyne_lite/`). Two surfaces ship:
 
-- **The provider** — `integrations/hermes-provider/`. A vendored, engine-backed
-  Hermes memory provider, provider id `mnemosyne`, installed by `./install.sh`.
+- **The Hermes provider** — `integrations/hermes-provider/`, provider id
+  `mnemosyne`, installed by `./install.sh` or `install.ps1`.
 - **The lite surface** — `src/mnemosyne_lite/`. A standalone SQLite store with a
-  CLI and an MCP stdio server. Not a Hermes provider.
+  CLI (`mnemosyne-lite`) and an MCP stdio server. Not a Hermes provider.
 
 ## Reporting a vulnerability
 
 Use GitHub's [private vulnerability reporting][report] on this repository.
 Please do not open a public issue for anything exploitable.
 
-Include: what you ran, what happened, the version (`mnemosyne-lite --version`,
-or `hermes mnemosyne doctor --no-fix` output), your OS, and the smallest
-reproduction you have. If the issue is in the memory engine or in the upstream
-provider code rather than this repository's plumbing, say so — see below.
+Include: what you ran, what happened, the version (`mnemosyne-lite --version`),
+your OS, and the smallest reproduction you have.
 
 [report]: https://github.com/juanmackie/mnemosyne-hermes/security/advisories/new
 
@@ -25,20 +24,11 @@ provider code rather than this repository's plumbing, say so — see below.
 
 In scope:
 
-- `src/mnemosyne_lite/` — the store, the CLI, the MCP stdio server.
-- `install.sh` — the installer and its `--uninstall`/`--purge` paths.
-- The gates in `scripts/` and `tests/`.
-- The local patches in `integrations/hermes-provider/PATCHES.md`.
-
-Out of scope here, but worth reporting upstream:
-
-- The memory engine (`mnemosyne-memory`) and the upstream
-  `hermes_memory_provider` — [AxDSan/mnemosyne][upstream]. This repository
-  vendors a byte-hashed snapshot of the latter; a defect that exists in the
-  upstream file as shipped belongs upstream. Local patches are listed in
-  `PATCHES.md`, and a defect *introduced* by one of those is in scope here.
-
-[upstream]: https://github.com/AxDSan/mnemosyne
+- `src/mnemosyne_lite/` — the store, CLI, MCP stdio server and shared `ops` seam.
+- `integrations/hermes-provider/` — the native Hermes provider and its CLI.
+- `install.sh` and `install.ps1` — installers and their `--uninstall`/`--purge`
+  paths.
+- The gates in `scripts/`, `tests/` and `bench/`.
 
 ## Properties this repository relies on
 
@@ -56,21 +46,20 @@ you think you broke:
 - **Fail loud.** A store that cannot be read raises rather than returning an
   empty result. A silent empty result where an error was due is a bug worth
   reporting.
-- **The vendored snapshot is hash-gated.** `tests/test_vendored_provider.py`
-  must fail on any edit that is not declared in `PATCHES.md` with an updated
-  `VENDORED_FROM.json` hash. A way to change the shipped provider without that
-  gate firing is a vulnerability.
-- **Local-first by default.** Storage and keyword retrieval are local. If a user
-  invokes optional model-backed engine features, the engine may send the needed
-  prompt/content through the Hermes proxy and model they configured. This repo
-  must not add an unconfigured destination or bypass that consent boundary.
+- **Validated restore.** `restore` stages and validates the source as a store
+  before touching an existing destination, and writes a safety copy of that
+  destination before replacing it. A path that replaces or truncates a
+  destination without those checks is a vulnerability.
+- **Local-first by default.** Storage, keyword retrieval and provider prefetch
+  are local and need no API key. This repository must not add an unconfigured
+  network destination or credential.
 
 ## Supported versions
 
 The `main` branch is the supported version. The lite distribution's version is
-in `pyproject.toml` (dynamic, read from `mnemosyne_lite.__version__`), and the
-CHANGELOG records what changed. Entries up to `2.4.0` describe the retired Rust
-product and are not supported.
+in `src/mnemosyne_lite/__init__.py` (dynamic in `pyproject.toml`), and the
+CHANGELOG records what changed. Earlier CHANGELOG entries describe retired
+implementations and are not supported.
 
 No Hermes version is required. Reports against any Hermes version are welcome;
 include the output of `hermes --version`.

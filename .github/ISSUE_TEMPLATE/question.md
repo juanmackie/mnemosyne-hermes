@@ -23,9 +23,9 @@ Describe your goal or use case:
 
 ## Environment (if relevant)
 
-- **Mnemosyne Version**: [e.g., 1.0.0]
-- **OS**: [e.g., macOS, Linux]
-- **Usage Context**: [CLI / Claude Code / Python API / Rust library]
+- **Mnemosyne Version**: [output of `mnemosyne-lite --version`, e.g. 3.1.0]
+- **OS**: [e.g. macOS, Linux, Windows]
+- **Usage Context**: [Hermes provider / lite CLI / lite MCP server / Python API]
 
 ## What I've Tried
 
@@ -33,9 +33,8 @@ Describe your goal or use case:
 
 - [ ] [README.md](../../README.md)
 - [ ] [TROUBLESHOOTING.md](../../TROUBLESHOOTING.md)
-- [ ] [DOCUMENTATION.md](../../DOCUMENTATION.md) - Full docs index
-- [ ] [Common Workflows](../../docs/guides/workflows.md)
-- [ ] [MCP Integration](../../examples/mcp-integration/claude-code-setup.md)
+- [ ] [MCP_SERVER.md](../../MCP_SERVER.md)
+- [ ] [Agent setup runbook](../../docs/AGENT_SETUP.md)
 - [ ] [Examples](../../examples/README.md)
 
 **What have you already tried?**
@@ -68,12 +67,6 @@ Any other information that might be helpful:
 - Performance needs
 
 ---
-
-**Alternative Support Channels:**
-
-- **[GitHub Discussions](https://github.com/rand/mnemosyne/discussions)** - Great for open-ended questions and community discussion
-- **[Troubleshooting Guide](../../TROUBLESHOOTING.md)** - Solutions to common problems
-- **[Examples](../../examples/README.md)** - Practical usage patterns
 
 **Before submitting:**
 - [ ] I've checked the documentation listed above

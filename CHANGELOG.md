@@ -5,88 +5,31 @@ Notable changes to this repository.
 **This repository is a Hermes provider distribution.** Entries up to `2.4.0`
 belong to the Rust product it used to be and are kept as history: they describe
 a binary, a LibSQL/Turso store, an ICS editor and an actor runtime that do not
-ship here. `3.0.0` is the pivot release, and it is breaking.
+ship here. `3.0.0` was the pivot release; `3.1.0` and earlier also describe the
+retired engine-backed provider. Later entries describe the unified v4 stdlib
+core.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Fixed
-
-- Credential capture redaction now covers the provider-owned persistent text
-  boundaries, not
-  only `BeamMemory.remember()` content: nested remember metadata,
-  `remember_batch`, `update_working` (and batch updates), the scratchpad,
-  canonical slots, `task:progress` state and metadata, staged pending records,
-  update/validation text, the persona promotion/demotion reasons and the
-  `Mnemosyne` wrapper's legacy mirror and update event. Metadata keys and
-  non-string values are preserved except that a credential-bearing key is
-  redacted; ordinary identifiers and declared id shapes (UUID, ULID,
-  numeric/snowflake, short hex, separator slug) are preserved, while a bare
-  base64 or mixed-case blob is treated as a possible secret (the engine's full
-  credential table applies before any id allowance), recognizable credentials
-  are still redacted under any key, structural identity fields refuse one
-  instead of collapsing it, caller input is not mutated, the fallback never
-  writes plaintext when the engine helper is absent, and the provider reuses
-  the engine's existing policy instead of a second pattern set. A hex-shaped
-  value is a documented residual: its sample entropy stays below the threshold,
-  which keeps commit SHAs and also a same-shaped hex secret.
-- The capture policy no longer stops inside an assignment value: a short
-  unquoted value (`DB_PASS=hunter2`, `password=abcdefg`), a quoted value with
-  spaces (including one spanning lines) and an inline or `export`-prefixed
-  label are redacted through the end of the value. URL userinfo is recognized
-  for every scheme (`https`, `http`, `ftp`, `amqp`, `mongodb+srv`, …) and for an
-  empty user name (`redis://:pass@host`), while a URL without `user:pass@` is
-  untouched. Overlapping matches are merged before replacement, so a longer
-  overlapping match cannot leave the tail of a shorter one exposed. The engine
-  falls back to compiling its declared label table when the private compiled
-  getter is renamed.
-- `working_memory.source` and the audit log's `source_type`/`source_id` take
-  the same capture policy instead of storing a credential raw. Two distinct
-  credential-bearing metadata keys no longer collapse into one dropped entry:
-  the second becomes `[REDACTED_2]` (skipping a suffix already present).
-- Pending staging is recoverable: a write failure part-way through a batch
-  unlinks the records already written, a replay with non-string content
-  releases its claim (the record stays for inspection) so a corrected retry
-  can run, and the read-race message now says the record was already handled
-  or removed rather than claimed.
-- Batch pending approval keeps each validated operation and its target:
-  update, forget and invalidate replay as themselves through the normal batch
-  path instead of becoming new memories, legacy remember records stay
-  compatible, an ambiguous record (a target without an action) is rejected
-  without mutating anything, and a claim is released when nothing ran.
-- A failed pending replay no longer wedges its approval: a returned operation
-  error, an unreadable record or a validation failure releases the
-  `.applying` claim so the corrected record can be retried; the claim is kept
-  only for an unexpected exception where a commit may already have happened.
-- Batch staging is all-or-nothing: every pending record is built and
-  serialized before the first file is written, and an update without content
-  stages with an empty summary instead of crashing on a slice of `None`.
-- Tool replies no longer echo raw credentials from a write that was stored
-  redacted: remember previews and metadata, shared-surface previews and the
-  engine's batch result previews are redacted.
-- Structured-label recall narrowing no longer drops a correction group's
-  newest engine-ranked row when the query matches only the label of the
-  statement it replaced. The rank-0 row takes the matched slot (the result
-  count is unchanged), unrelated rows stay put, history queries still answer
-  the superseded value, and a group with no matched member still abstains.
-
 ### Changed
 
-- Working-memory recall orders score ties by row id as a secondary key, so the
-  `top_k` cutoff returns the same tied rows regardless of the SQLite fetch
-  order chosen by the query plan.
-- Working-memory recall candidate fetches force the unique index on
-  `working_memory(id)` when the schema has one, resolved by its columns rather
-  than by the literal autoindex name. On the 5-session x 10,000-row fixture
-  (60 ids, p50) the default-scope fetch fell from 37.5 ms to 0.24 ms, channel
-  from 14.2 to 0.12 ms and author from 38.5 to 0.24 ms, with an identical row
-  multiset. A store without such an index, or a planner that rejects the hint,
-  runs the previous SQL; no index is added and the identity read is unchanged.
-- `.github/workflows/release.yml` runs after the CI workflow succeeds, checks
-  out the commit CI verified, and pins its checkout action; the docs no longer
-  claim there are no releases.
+- Unified the Hermes provider and lite surface on one zero-dependency stdlib
+  SQLite + FTS5 core (`src/mnemosyne_lite/`, schema v4). The legacy
+  `mnemosyne-memory 3.15.1` engine wheel, `engine-patches/` and vendored
+  provider snapshot are retired (archived at git tag `archive/pre-50x-beam-3.15`).
+- Replaced the vendored provider with a native Hermes `MemoryProvider`
+  (`integrations/hermes-provider/`, provider id `mnemosyne`) backed directly by
+  the v4 store. Legacy BEAM 3.15.1 databases migrate read-only via
+  `hermes mnemosyne migrate-from-beam` or `python -m mnemosyne_lite.migrate_beam`.
+- Shared CLI, MCP, provider and maintenance workflows delegate to
+  `src/mnemosyne_lite/ops.py`; `mnemosyne-lite doctor`/`diagnostics` report the
+  declared store lifecycle states, and `ops.backup_store`/`restore_store` stage
+  and validate snapshots before replacing a store.
+- Docs, installers, maintenance and tests were reduced to the unified core and
+  native provider.
 
 ## [3.1.0] - 2026-12-14
 
@@ -1213,7 +1156,7 @@ Updated documentation:
 
 ## Future Releases
 
-See [ROADMAP.md](ROADMAP.md) for planned features:
+See the planned features below:
 
 ### v1.1 (Planned - 1 week)
 - Configurable database path

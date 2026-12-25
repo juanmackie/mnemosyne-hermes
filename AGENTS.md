@@ -22,9 +22,9 @@ provide read-only lossless migration from legacy 3.15.1 BEAM stores.
 
 | Path | Owns |
 | --- | --- |
-| `src/mnemosyne_lite/` | Unified schema v4 SQLite+FTS5 engine: `storage.py`, `schema.py`, `state.py`, `plan.py`, `records.py`, `guards.py`, `redact.py`, `vectors.py` (lazy), `migrate_beam.py`, `cards.py`, `db_path.py`, `cli.py`, `tools.py`, `tooltable.py`, `mcp.py` |
+| `src/mnemosyne_lite/` | Unified schema v4 SQLite+FTS5 engine: `storage.py`, `schema.py`, `state.py`, `plan.py`, `records.py`, `guards.py`, `redact.py`, `vectors.py` (lazy), `migrate_beam.py`, `cards.py`, `db_path.py`, `cli.py`, `tools.py`, `tooltable.py`, `mcp.py`, `ops.py` |
 | `integrations/hermes-provider/` | Native Hermes `MemoryProvider` (`__init__.py`), config/DB resolver (`config.py`), CLI (`cli.py`), `plugin.yaml`, `pyproject.toml`, `README.md` |
-| `install.sh`, `install.ps1` | Provider install, `--copy`, `--uninstall`, `--purge`, `--dry-run` |
+| `install.sh`, `install.ps1` | Provider install/uninstall (`--dry-run`, `--yes`, `--uninstall`, `--purge`, venv/home/DB overrides; Bash adds `--copy` and `--no-crons`) |
 | `scripts/` | Repo gates and ops: `checks.sh`, `check_version_drift.sh`, `check_no_secrets.sh`, `smoke-hermes-onboarding.sh`, `update.sh`/`update.ps1`, `maintenance/mnemosyne-maintain.py`, `maintenance/install-crons.sh` |
 | `bench/` | Unified fast benchmark & quality gate (`eval.py`), microbenchmark (`measure.sh`), `README.md` |
 | `tests/` | Core, hardening, migration, native provider, eval, install, and maintenance suites |

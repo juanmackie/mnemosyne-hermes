@@ -1,10 +1,15 @@
 # MCP client configuration examples
 
-`mnemosyne-lite` is a local MCP stdio server for the standalone lite store. It
-is not the Hermes provider: install it in its own virtualenv, never in a Hermes
-venv, where the engine owns the `mnemosyne` name. Every client launches the same
-command and sets the same database environment variable; no client-specific
-protocol adapter is required.
+`mnemosyne-lite` is a local MCP stdio server for the standalone lite SQLite
+store. It is not the Hermes provider. Install it with `pip install -e .` in the
+environment the client launches, and initialize the store once:
+
+```bash
+mnemosyne-lite init
+```
+
+Every client launches the same command and sets the same database environment
+variable; no client-specific protocol adapter is required.
 
 ```json
 {
@@ -42,8 +47,8 @@ MNEMOSYNE_DB_PATH = "~/.mnemosyne-lite/mnemosyne.db"
 ## Generic MCP clients
 
 For clients that expose the standard MCP server map, use the JSON example
-above. The server writes JSON-RPC only to stdout and sends diagnostics to
-stderr, which keeps the stdio transport clean.
+above. The server writes only JSON-RPC to stdout, keeping the stdio transport
+clean.
 
 The advertised tools are `mnemosyne_memory_search`, `mnemosyne_memory_remember`,
 `mnemosyne_prefetch` and `mnemosyne_sync_turn`. The dotted aliases
@@ -61,44 +66,4 @@ mnemosyne-lite diagnostics        # the same state plus live counts and PRAGMAs
 
 For the provider, the database path precedence and the setup runbook, see
 [AGENT_SETUP.md](AGENT_SETUP.md), [HERMES_INTEGRATION.md](HERMES_INTEGRATION.md)
-and `integrations/hermes-provider/README.md`.
-
-## Engine MCP server (not lite)
-
-The engine's standalone `mnemosyne mcp` server is a different server
-from the lite server above: it is backed by the BEAM store Hermes uses,
-not by `~/.mnemosyne-lite/mnemosyne.db`.
-
-Mnemosyne provides 36 tools in total. Over MCP (stdio or SSE) only 28
-are callable. The remaining 8 — `mnemosyne_persona_demote`,
-`mnemosyne_persona_list`, `mnemosyne_persona_promote`,
-`mnemosyne_persona_reinforce`, `mnemosyne_sync_pull`,
-`mnemosyne_sync_push`, `mnemosyne_sync_status`, and
-`mnemosyne_triple_end` — are implemented exclusively in the Hermes
-provider and cannot be called through the MCP server. Since this fix,
-`tools/list` advertises only the 28 callable tools, so a client that
-trusts the list never offers a call that fails with "Unknown tool".
-
-Use the same `mcpServers` shape as the lite examples above, with
-command `mnemosyne-mcp-wrapper`, args `["mcp"]`, and the engine's data
-directory in the environment. The wrapper keeps the
-engine import path and process settings consistent across restarts.
-
-The shipped wrapper is `scripts/mcp-wrapper/mnemosyne-mcp-wrapper`.
-`./install.sh` installs it next to the `mnemosyne` console script in the
-Hermes venv; set `MNEMOSYNE_MCP_WRAPPER_DIR` when the MCP server runs from
-a separate venv — for example TrueNAS, where the MCP venv is
-`/opt/data/mnemosyne-venv/bin` — and re-run the installer, or copy it there
-by hand and restart the MCP process. It strips `/opt/data/runtime-overlay`
-from `PYTHONPATH`, so the MCP process imports the venv's patched engine — a
-single copy, not the stale mixed-revision overlay that used to shadow it.
-`scripts/check_mcp_engine.py` (registered in `scripts/checks.sh`) gates
-this: it hashes the engine the MCP interpreter actually imports against
-`integrations/engine-patches/manifest.json` and fails loudly on a mismatch.
-
-The patched engine enables identifier checks, expiry capture and correction
-priority by default. The shipped wrapper explicitly sets all three to `1`,
-overriding inherited values. See the [engine guard settings](../integrations/engine-patches/README.md)
-for behavior and opt-outs when running directly.
-`MNEMOSYNE_RECALL_SCORE_FLOOR` stays off: its threshold retuning is
-still pending (see `bench/PRECISION_RECALL_RESULTS.md`).
+and [integrations/hermes-provider/README.md](../integrations/hermes-provider/README.md).

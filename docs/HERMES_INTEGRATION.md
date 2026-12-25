@@ -32,7 +32,7 @@ Restart the Hermes gateway after installing or updating.
 
 | Order | Source | Notes |
 | --- | --- | --- |
-| 1 | `memory.mnemosyne.db_path` in `$HERMES_HOME/config.yaml` | Wins over `profile_isolation` |
+| 1 | `memory.mnemosyne.db_path` in `$HERMES_HOME/config.yaml` (or `db_path` passed to `initialize()`) | Wins over `profile_isolation` |
 | 2 | `MNEMOSYNE_DB_PATH` | Environment override |
 | 3 | `MNEMOSYNE_DATA_DIR` | `<data_dir>/mnemosyne.db` (or `banks/<profile>/mnemosyne.db`) |
 | 4 | `$HERMES_HOME/mnemosyne/data/mnemosyne.db` | Default (`~/.hermes/mnemosyne/data/mnemosyne.db`) |
