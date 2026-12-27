@@ -93,13 +93,15 @@ done
 # Reads the provider's own config, so the installer cannot disagree with the
 # provider's database-path precedence.
 config_py() {
-  PYTHONPATH="$PROVIDER_SRC:$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$VENV_PY" - "$HERMES_HOME" "$1" <<'PY'
+  # Git Bash converts individual path arguments for native Windows Python.
+  "$VENV_PY" - "$HERMES_HOME" "$1" "$PROVIDER_SRC" "$ROOT/src" <<'PY'
 import sys
+sys.path[:0] = sys.argv[3:]
 from hermes_memory_provider.config import read_config, resolve_db_path
 home, mode = sys.argv[1], sys.argv[2]
 if mode == "check":
     raise SystemExit(0 if ((read_config(home).get("memory") or {}).get("provider") == "mnemosyne") else 1)
-print(resolve_db_path(home))
+sys.stdout.write(resolve_db_path(home))
 PY
 }
 

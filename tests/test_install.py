@@ -67,7 +67,7 @@ def installer(tmp_path):
         (dist_dir / dist).mkdir(parents=True)
         name = "mnemosyne-hermes-provider" if "hermes" in dist else "mnemosyne-lite"
         (dist_dir / dist / "METADATA").write_text(
-            f"Metadata-Version: 2.1\nName: {name}\nVersion: 3.1.0\n", encoding="utf-8"
+            f"Metadata-Version: 2.1\nName: {name}\nVersion: 3.1.0\n", encoding="utf-8", newline="\n"
         )
     commands = tmp_path / "commands"
     install_log = tmp_path / "uv.log"
@@ -85,13 +85,10 @@ def installer(tmp_path):
     )
     venv = tmp_path / "venv"
     shutil.copytree(ROOT / "src" / "mnemosyne_lite", tmp_path / "src" / "mnemosyne_lite")
-    sep = os.pathsep
-    prefix = f"{dist_dir}{sep}{(tmp_path / 'src').resolve()}"
+    # Model installed packages only. Source discovery must survive a stripped PYTHONPATH.
     _write_exec(
         venv / "bin/python",
-        'if [[ -n "${PYTHONPATH:-}" ]]; then export PYTHONPATH="$TEST_PREFIX$TEST_SEP$PYTHONPATH"; '
-        'else export PYTHONPATH="$TEST_PREFIX"; fi\n'
-        'exec "$TEST_PYTHON" -S "$@"\n',
+        'export PYTHONPATH="$TEST_PREFIX"\nexec "$TEST_PYTHON" -S "$@"\n',
     )
     (venv / "pyvenv.cfg").write_text("home = fixture\n", encoding="utf-8")
     home = tmp_path / "home"
@@ -119,15 +116,20 @@ def installer(tmp_path):
     ):
         env.pop(name, None)
     env.update(
-        TEST_PREFIX=prefix,
-        TEST_SEP=sep,
+        TEST_PREFIX=f"{dist_dir}{os.pathsep}{tmp_path / 'src'}",
         TEST_PYTHON=sys.executable.replace("\\", "/"),
         TEST_DIST_DIR=dist_dir.as_posix(),
         TEST_UV_LOG=install_log.as_posix(),
         TEST_HERMES_LOG=hermes_log.as_posix(),
         TEST_DOCTOR_FAIL=doctor_fail.as_posix(),
-        PATH=f"{commands.as_posix()}{sep}{env['PATH']}",
+        PATH=f"{commands.as_posix()}{os.pathsep}{env['PATH']}",
     )
+    can_link = True
+    if os.name == "nt":
+        env["MSYS"] = "winsymlinks:nativestrict"
+        probe = tmp_path / "link-probe"
+        subprocess.run([bash, "-c", "ln -s repo link-probe"], cwd=tmp_path, env=env, timeout=10)
+        can_link = probe.is_symlink()
     db_path = home / "memory.db"
 
     def run(*args, extra_env=None):
@@ -151,7 +153,8 @@ def installer(tmp_path):
 
     return SimpleNamespace(
         run=run,
-        repo=repo,
+        can_link=can_link,
+        shell_repo=subprocess.check_output([bash, "-c", "pwd"], cwd=repo, text=True).strip(),
         venv=venv,
         home=home,
         config=config,
@@ -188,7 +191,7 @@ def test_dry_run_plans_without_writing(installer):
     result = installer.run("--dry-run")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Hermes provider install plan" in result.stdout
-    assert str(installer.db_path) in result.stdout
+    assert installer.db_path.as_posix() in result.stdout
     assert "daily backup job" in result.stdout
     assert installer.config.read_bytes() == before
     assert not installer.plugin.exists()
@@ -200,12 +203,16 @@ def test_dry_run_plans_without_writing(installer):
 def test_symlink_install_installs_packages_and_selects_provider(installer):
     result = installer.run("--yes")
     assert result.returncode == 0, result.stdout + result.stderr
-    assert installer.plugin.is_symlink()
-    assert installer.plugin.resolve() == installer.provider_src.resolve()
+    assert installer.plugin.is_symlink() == installer.can_link
+    if installer.can_link:
+        assert installer.plugin.resolve() == installer.provider_src.resolve()
+    else:
+        assert (installer.plugin / "__init__.py").is_file()
+        assert "copied " in result.stdout
     uv_args = installer.install_log.read_text(encoding="utf-8")
     assert "pip install" in uv_args and "-e" in uv_args
-    assert str(installer.repo) in uv_args
-    assert str(installer.repo / "integrations/hermes-provider") in uv_args
+    assert installer.shell_repo in uv_args
+    assert f"{installer.shell_repo}/integrations/hermes-provider" in uv_args
     assert "mnemosyne-memory" not in uv_args and "3.15.1" not in uv_args
     hermes_calls = installer.hermes_log.read_text(encoding="utf-8")
     assert "config set memory.provider mnemosyne" in hermes_calls
@@ -279,6 +286,16 @@ def test_uninstall_keeps_db_and_purge_removes_it(installer):
     assert not custom.exists()
 
 
+def test_purge_resolves_configured_db_without_path_override(installer):
+    installer.config.write_text(
+        f"memory:\n  mnemosyne:\n    db_path: {installer.db_path.as_posix()}\n", encoding="utf-8"
+    )
+    installer.db_path.write_bytes(b"configured memory")
+    result = installer.run("--uninstall", "--purge", "--yes", "--db-path", "")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not installer.db_path.exists()
+
+
 def test_uninstall_dry_run_changes_nothing(installer):
     installed = installer.run("--yes", "--no-crons")
     assert installed.returncode == 0, installed.stdout + installed.stderr
@@ -288,5 +305,6 @@ def test_uninstall_dry_run_changes_nothing(installer):
     result = installer.run("--uninstall", "--purge", "--dry-run")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "--dry-run: no changes made." in result.stdout
-    assert installer.plugin.is_symlink()
+    assert installer.plugin.is_symlink() == installer.can_link
+    assert (installer.plugin / "__init__.py").is_file()
     assert db.read_bytes() == b"keep me"
