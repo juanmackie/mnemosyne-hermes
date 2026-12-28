@@ -19,6 +19,7 @@ CONFIG_KEYS = (
     "skip_contexts",
     "ignore_patterns",
     "prefetch_total_chars",
+    "prefetch_identity_chars",
     "include_raw_tool_capture",
     "open_loops_max_age_days",
 )
@@ -31,6 +32,7 @@ DEFAULTS: dict[str, Any] = {
     "skip_contexts": ["cron", "flush", "subagent", "background", "skill_loop"],
     "ignore_patterns": [],
     "prefetch_total_chars": 8000,
+    "prefetch_identity_chars": 3200,
     "include_raw_tool_capture": False,
     "open_loops_max_age_days": 30,
 }
@@ -43,13 +45,14 @@ ENV_KEYS = {
     "skip_contexts": "MNEMOSYNE_SKIP_CONTEXTS",
     "ignore_patterns": "MNEMOSYNE_IGNORE_PATTERNS",
     "prefetch_total_chars": "MNEMOSYNE_PREFETCH_TOTAL_CHARS",
+    "prefetch_identity_chars": "MNEMOSYNE_PREFETCH_IDENTITY_CHARS",
     "include_raw_tool_capture": "MNEMOSYNE_INCLUDE_RAW_TOOL_CAPTURE",
     "open_loops_max_age_days": "MNEMOSYNE_PREFETCH_OPEN_LOOPS_MAX_AGE_DAYS",
 }
 _PROFILE_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
 _BOOL_KEYS = frozenset({"profile_isolation", "include_raw_tool_capture"})
 _LIST_KEYS = frozenset({"tools", "sync_roles", "skip_contexts", "ignore_patterns"})
-_INT_KEYS = frozenset({"prefetch_total_chars", "open_loops_max_age_days"})
+_INT_KEYS = frozenset({"prefetch_total_chars", "prefetch_identity_chars", "open_loops_max_age_days"})
 
 
 class ConfigError(ValueError):
@@ -319,7 +322,7 @@ def _coerce(key: str, value: Any) -> Any:
 def load_settings(
     hermes_home: str | None = None, overrides: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    """Resolve all 10 config keys: kwargs > config.yaml > env > defaults."""
+    """Resolve all config keys: kwargs > config.yaml > env > defaults."""
     section, overrides = provider_section(hermes_home), overrides or {}
     settings: dict[str, Any] = {
         key: list(value) if isinstance(value, list) else value for key, value in DEFAULTS.items()
@@ -338,5 +341,6 @@ def load_settings(
             f"default_scope must be 'session' or 'global', got {settings['default_scope']!r}"
         )
     settings["prefetch_total_chars"] = max(0, int(settings["prefetch_total_chars"]))
+    settings["prefetch_identity_chars"] = max(0, int(settings["prefetch_identity_chars"]))
     settings["open_loops_max_age_days"] = int(settings["open_loops_max_age_days"])
     return settings
