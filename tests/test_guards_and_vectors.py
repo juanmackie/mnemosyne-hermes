@@ -79,6 +79,19 @@ def test_url_userinfo_and_metadata_redaction():
     assert "hunter2_secret" not in json_out and "db1" in json_out
     camel = "ThisIsAVeryLongCamelCaseIdentifierNameForTesting"
     assert redact_capture_secrets(camel) == camel
+    # A digit later on the same line must not make a pure-alpha token redact.
+    camel_with_later_digit = f"{camel} 1"
+    assert redact_capture_secrets(camel_with_later_digit) == camel_with_later_digit
+    # High-entropy mixed token with digits/symbols is still redacted.
+    mixed = "aB3dE5gH7jK9mN1pQ3rS5tU7vW9xY1zA+/"
+    assert redact_capture_secrets(f"blob {mixed} end") == f"blob {REDACTED} end"
+    # Linear-time guard: repeated long pure-alpha chunks must not backtrack O(n^2).
+    import time
+
+    long_alpha = ("a" * 40 + " ") * 1200
+    t0 = time.perf_counter()
+    assert redact_capture_secrets(long_alpha) == long_alpha
+    assert (time.perf_counter() - t0) < 0.1
     meta = {
         "opaque_id": "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8",
         "password": "hunter2_direct_value",
