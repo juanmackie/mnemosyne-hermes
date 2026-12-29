@@ -52,7 +52,9 @@ ENV_KEYS = {
 _PROFILE_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
 _BOOL_KEYS = frozenset({"profile_isolation", "include_raw_tool_capture"})
 _LIST_KEYS = frozenset({"tools", "sync_roles", "skip_contexts", "ignore_patterns"})
-_INT_KEYS = frozenset({"prefetch_total_chars", "prefetch_identity_chars", "open_loops_max_age_days"})
+_INT_KEYS = frozenset(
+    {"prefetch_total_chars", "prefetch_identity_chars", "open_loops_max_age_days"}
+)
 
 
 class ConfigError(ValueError):
