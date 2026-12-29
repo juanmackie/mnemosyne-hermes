@@ -51,9 +51,7 @@ _UNQUOTED_VALUE_RE = re.compile(r"[^\s'\",}\]]+")
 # A bare token-shaped blob of 32+ characters carrying at least one digit or
 # base64 symbol (+, /, =). Requiring a digit/symbol prevents ordinary pure-alpha
 # CamelCase identifiers from false-positiving while catching hex/base64 secrets.
-_HIGH_ENTROPY_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?=[A-Za-z0-9+/=]{32,})(?=.*[0-9+/=])[A-Za-z0-9+/=]{32,}(?![A-Za-z0-9])"
-)
+_HIGH_ENTROPY_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9+/=]{32,}(?![A-Za-z0-9])")
 _ENTROPY_MIN = 4.0
 
 # Necessary-condition gates for the patterns above, checked with plain
@@ -158,7 +156,9 @@ def _entropy_spans(content: str) -> list[tuple[int, int]]:
     return [
         (m.start(), m.end())
         for m in _HIGH_ENTROPY_TOKEN_RE.finditer(content)
-        if _shannon_entropy(m.group()) >= _ENTROPY_MIN
+        # All matched chars are ASCII [A-Za-z0-9+/=], so not isalpha() is an
+        # exact, linear-time check for at least one digit or base64 symbol.
+        if not (token := m.group()).isalpha() and _shannon_entropy(token) >= _ENTROPY_MIN
     ]
 
 
