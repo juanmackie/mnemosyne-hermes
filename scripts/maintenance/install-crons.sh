@@ -29,8 +29,8 @@ DELIVER_ARGS=()
 
 JOB_NAME="mnemosyne-backup"
 JOB_SCHEDULE="30 2 * * *"
-JOB_SUBCOMMAND="backup --keep 14"
-JOB_DESCRIPTION="daily verified snapshot, 14 retained"
+JOB_SUBCOMMAND="backup --keep 3"
+JOB_DESCRIPTION="daily verified snapshot, 3 retained"
 WRAPPER="$SCRIPTS_DIR/$JOB_NAME.sh"
 
 DRY_RUN=false

@@ -28,7 +28,7 @@ for _path in (ROOT / "src", ROOT / "integrations" / "hermes-provider"):
         sys.path.insert(0, str(_path))
 
 BACKUP_PREFIX = "mnemosyne-"
-DEFAULT_KEEP = 14
+DEFAULT_KEEP = 3
 
 
 class ConfigError(RuntimeError):
@@ -229,7 +229,7 @@ def build_parser() -> argparse.ArgumentParser:
     backup = sub.add_parser("backup", help="snapshot + quick_check + retention")
     add_common(backup)
     backup.add_argument(
-        "--keep", type=int, default=DEFAULT_KEEP, help="snapshots to retain (default: 14)"
+        "--keep", type=int, default=DEFAULT_KEEP, help="snapshots to retain (default: 3)"
     )
     backup.add_argument(
         "--backup-dir", help="snapshot directory (default: HERMES_HOME/backups/mnemosyne)"
