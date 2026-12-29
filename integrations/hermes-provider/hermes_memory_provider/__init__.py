@@ -223,6 +223,37 @@ def _render_sections(sections: list[tuple[str, list[dict[str, Any]]]]) -> tuple[
     return "\n\n".join(blocks), total
 
 
+def _bound_identity_rows(rows: list[dict[str, Any]], max_chars: int) -> list[dict[str, Any]]:
+    """Keep the highest-signal identity rows within a char budget.
+
+    Identity renders before every other prefetch section, so an over-grown
+    identity set (v3 migration leftovers, duplicated canon) fills the whole
+    budget and starves Relevant Memories / Open Loops. Order by importance
+    then recency and stop before the budget is exceeded; the first row is
+    kept even when oversized so identity never silently empties.
+    """
+    if max_chars <= 0:
+        return []
+    ordered = sorted(
+        rows,
+        key=lambda row: (
+            -int(row.get("importance") or 0),
+            -(float(row.get("created_at") or 0)),
+        ),
+    )
+    kept: list[dict[str, Any]] = []
+    used = 0
+    for row in ordered:
+        text = _flat(row.get("content", ""))
+        if not text:
+            continue
+        if kept and used + len(text) > max_chars:
+            break
+        kept.append(row)
+        used += len(text)
+    return kept
+
+
 def _bound_text(text: str, budget: int) -> tuple[str, bool]:
     if not text:
         return "", False
@@ -251,6 +282,7 @@ class MnemosyneMemoryProvider(_MemoryProviderBase):
     _sync_roles = frozenset({"user"})
     _skip_contexts = SKIP_CONTEXTS
     _prefetch_total_chars = 8000
+    _prefetch_identity_chars = 3200
     _include_raw_tool_capture = False
     _open_loops_max_age_days = 30
 
@@ -317,6 +349,7 @@ class MnemosyneMemoryProvider(_MemoryProviderBase):
             except Exception as exc:
                 raise ValueError(f"invalid ignore_patterns regex {pattern!r}: {exc}") from exc
         self._prefetch_total_chars = max(0, int(settings["prefetch_total_chars"]))
+        self._prefetch_identity_chars = max(0, int(settings["prefetch_identity_chars"]))
         self._include_raw_tool_capture = bool(settings["include_raw_tool_capture"])
         self._open_loops_max_age_days = int(settings["open_loops_max_age_days"])
         self._turn_count = 0
@@ -604,7 +637,9 @@ class MnemosyneMemoryProvider(_MemoryProviderBase):
                 open_loops_max_age_days=self._open_loops_max_age_days,
                 recent_user_limit=2,
             )
-            identity = context.get("identity", [])
+            identity = _bound_identity_rows(
+                context.get("identity", []), self._prefetch_identity_chars
+            )
             open_loops = context.get("open_loops", [])
             recent = context.get("recent_turns", [])
             seen = {
@@ -1008,6 +1043,7 @@ class MnemosyneMemoryProvider(_MemoryProviderBase):
                 "skip_contexts": sorted(settings.get("skip_contexts") or []),
                 "ignore_patterns": list(settings.get("ignore_patterns") or []),
                 "prefetch_total_chars": settings.get("prefetch_total_chars"),
+                "prefetch_identity_chars": settings.get("prefetch_identity_chars"),
                 "include_raw_tool_capture": bool(settings.get("include_raw_tool_capture")),
                 "open_loops_max_age_days": settings.get("open_loops_max_age_days"),
             }

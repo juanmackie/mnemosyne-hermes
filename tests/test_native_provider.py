@@ -253,6 +253,7 @@ def test_config_read_is_read_only_and_minimal_yaml_fallback(
         "      - user\n"
         "      - delegation\n"
         "    prefetch_total_chars: 321\n"
+        "    prefetch_identity_chars: 222\n"
     )
     cfg.write_text(text, encoding="utf-8")
     before = (cfg.read_bytes(), cfg.stat().st_mtime_ns)
@@ -265,6 +266,7 @@ def test_config_read_is_read_only_and_minimal_yaml_fallback(
     assert settings["profile_isolation"] is True
     assert settings["sync_roles"] == ["user", "delegation"]
     assert settings["prefetch_total_chars"] == 321
+    assert settings["prefetch_identity_chars"] == 222
     assert (cfg.read_bytes(), cfg.stat().st_mtime_ns) == before
     assert sorted(path.name for path in home.iterdir()) == ["config.yaml"]
 
@@ -676,6 +678,41 @@ def test_prefetch_default_and_env_budget(tmp_path: Path, monkeypatch: pytest.Mon
     assert 0 < len(env_context) <= 64
     assert env_provider.get_prefetch_diagnostics()["truncated"] is True
     env_provider.shutdown()
+
+
+def test_prefetch_identity_budget_leaves_room_for_other_sections(tmp_path: Path):
+    provider, _ = _make_provider(tmp_path, prefetch_identity_chars=30)
+    for i in range(6):
+        _call(
+            provider,
+            "mnemosyne_remember",
+            content=f"identity filler {i} " + "x" * 40,
+            kind="identity",
+            scope="global",
+            importance=1,
+        )
+    _call(
+        provider,
+        "mnemosyne_remember",
+        content="Pinned identity fact",
+        kind="identity",
+        scope="global",
+        importance=10,
+    )
+    _call(
+        provider,
+        "mnemosyne_remember",
+        content="The billing service uses SQLite",
+        kind="fact",
+        scope="global",
+    )
+
+    context = provider.prefetch("billing SQLite")
+    assert "Pinned identity fact" in context
+    assert "identity filler" not in context
+    assert "## Relevant Memories" in context
+    assert "The billing service uses SQLite" in context
+    provider.shutdown()
 
 
 def test_prefetch_empty_store_reports_no_status(tmp_path: Path):
