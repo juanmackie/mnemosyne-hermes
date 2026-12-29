@@ -796,6 +796,21 @@ class MnemosyneMemoryProvider(_MemoryProviderBase):
 
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
+    def _mirror_candidates(self) -> list[dict[str, Any]]:
+        conn_getter = getattr(self._storage, "_conn", None)
+        if callable(conn_getter):
+            rows = (
+                conn_getter()
+                .execute(
+                    "SELECT id, metadata_json FROM memories "
+                    "WHERE namespace = ? AND context = 'hermes_native_memory'",
+                    (DEFAULT_NAMESPACE,),
+                )
+                .fetchall()
+            )
+            return [{"id": row[0], "metadata_json": row[1]} for row in rows]
+        return self._storage.list_memories(DEFAULT_NAMESPACE, limit=1000)
+
     def _retire_mirror(
         self,
         *,
@@ -809,7 +824,7 @@ class MnemosyneMemoryProvider(_MemoryProviderBase):
             return False
         previous_hash = self._sha256(previous_content) if previous_content is not None else None
         retired = 0
-        for row in self._storage.list_memories(DEFAULT_NAMESPACE, limit=1000):
+        for row in self._mirror_candidates():
             row_id = row.get("id")
             if exclude_id is not None and row_id == exclude_id:
                 continue

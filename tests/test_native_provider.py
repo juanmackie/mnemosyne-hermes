@@ -841,6 +841,27 @@ def test_on_memory_write_entry_id_retires_exact_mirror_across_sessions(tmp_path:
     provider.shutdown()
 
 
+def test_on_memory_write_retires_mirror_older_than_1000_ordinary_rows(tmp_path: Path):
+    provider, _ = _make_provider(tmp_path)
+    provider.on_memory_write(
+        "add", "old fact", metadata={"target": "memory", "entry_id": "entry-old"}
+    )
+    conn = provider._storage._conn()
+    conn.executemany(
+        "INSERT INTO memories "
+        "(id, content, namespace, importance, context, created_at, kind, scope, session_id, source) "
+        "VALUES (?, ?, ?, 5, NULL, ?, 'fact', 'session', ?, 'user')",
+        [
+            (f"filler-{i}", f"ordinary {i}", "default", 9_000_000_000.0 + i, "s1")
+            for i in range(1050)
+        ],
+    )
+    conn.commit()
+    provider.on_memory_write("remove", "", metadata={"target": "memory", "entry_id": "entry-old"})
+    assert provider._storage.count() == 1050
+    provider.shutdown()
+
+
 # --------------------------------------------------------------------------- #
 # 7. Config read surfaces and lifecycle
 # --------------------------------------------------------------------------- #
